@@ -147,28 +147,8 @@ jobs:
           $proc = Start-Process -FilePath $daemon -ArgumentList @("--no-tray", "--pipe", $pipe, "--data-dir", $dataDir) -PassThru
           try {
             Start-Sleep -Seconds 2
-            uv run --no-sync python -c "
-import sys, time
-from PySide6.QtCore import QCoreApplication
-from app.rs_bridge.ipc import DaemonIpcClient
-app = QCoreApplication(sys.argv)
-client = DaemonIpcClient(r'$pipe')
-client.start()
-t0 = time.monotonic()
-while not client.isConnected and time.monotonic() - t0 < 8.0:
-    app.processEvents()
-    time.sleep(0.05)
-assert client.isConnected, 'Failed to connect to packaged Rust daemon'
-fut = client.request('GetState')
-t1 = time.monotonic()
-while not fut.done() and time.monotonic() - t1 < 5.0:
-    app.processEvents()
-    time.sleep(0.05)
-res = fut.result(timeout=1.0)
-assert res['type'] == 'State', f'Unexpected reply: {res}'
-print('Packaged daemon GetState OK, appVersion=', res['data']['appVersion'])
-client.stop()
-"
+            uv run --no-sync python scripts/smoke_ipc.py --pipe $pipe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             & $daemon --shutdown --pipe $pipe --data-dir $dataDir | Out-Null
             if (-not $proc.WaitForExit(5000)) {
