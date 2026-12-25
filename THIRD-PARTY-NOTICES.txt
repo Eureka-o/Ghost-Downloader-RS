@@ -1,0 +1,17 @@
+THIRD-PARTY NOTICES
+===================
+
+Ghost-Downloader-RS is a fork of Ghost-Downloader-3 distributed under the GNU General Public License v3.0 (GPL-3.0). See LICENSE for the full license text.
+
+1. Ghost-Downloader-3
+   - Upstream: https://github.com/XiaoYouChR/Ghost-Downloader-3
+   - Copyright (C) XiaoYouChR and contributors
+   - License: GPL-3.0
+
+2. PyQt-Fluent-Widgets / PySide6-Fluent-Widgets (XiaoYouChR fork)
+   - Upstream: https://github.com/XiaoYouChR/PyQt-Fluent-Widgets
+   - License: GPL-3.0
+
+3. Rust Daemon & Core Crates (ghostdl-core, ghostdl-daemon)
+   - Original Rust engine components licensed under MIT OR Apache-2.0 / combined distribution under GPL-3.0.
+   - Major Rust crates include: tokio, reqwest (rustls-tls), tokio-tungstenite, serde, serde_json, sha2, windows-sys, embed-resource, chrono, uuid, thiserror, tracing.

@@ -121,6 +121,7 @@ class SettingPage(QWidget):
         self._categoryService = categoryService
         self._taskService = taskService
         self._updateService = updateService
+        self._isRemote = bool(getattr(taskService, "isRemote", False))
 
         self.scrollArea = FastScrollArea(self)
         self.container = QWidget(self.scrollArea)
@@ -141,11 +142,14 @@ class SettingPage(QWidget):
             self._initGeneralGroup,
             self._initNetworkGroup,
             self._initBrowserGroup,
-            self._initAria2Group,
+        ]
+        if not self._isRemote:
+            steps.append(self._initAria2Group)
+        steps.extend([
             self._initPersonalGroup,
             self._initSoftwareGroup,
             self._initAboutGroup,
-        ]
+        ])
         for pack in self._featureService.packs:
             if pack.config:
                 steps.append(lambda p=pack: self._initPackGroup(p))
@@ -174,7 +178,8 @@ class SettingPage(QWidget):
         self.downloadFolderPicker.setPath(cfg.downloadFolder.value)
         addCardWidget(self.downloadFolderCard, self.downloadFolderPicker)
 
-        self.categoryRulesCard = CategoryRulesCard(self._categoryService)
+        if not self._isRemote:
+            self.categoryRulesCard = CategoryRulesCard(self._categoryService)
 
         self.speedLimitationCard = SpinBoxSettingCard(
             FluentIcon.SPEED_OFF, self.tr("下载限速"),
@@ -183,49 +188,63 @@ class SettingPage(QWidget):
             singleStep=512, division=1 / 1024,
         )
 
-        self.generalGroup.addSettingCards([
+        generalCards = [
             RangeSettingCard(cfg.maxTaskNum, FluentIcon.TRAIN, self.tr("最大任务数"),
                              self.tr("最多能同时进行的任务数量")),
             RangeSettingCard(cfg.preBlockNum, FluentIcon.CLOUD, self.tr("预分配线程数"),
-                             self.tr("线程越多，下载越快。线程数大于 64 时，有触发反爬导致文件损坏的风险")),
+                             self.tr("线程越多，下载越快。线程数越高，触发站点限流的概率越大")),
             SwitchSettingCard(FluentIcon.SPEED_HIGH, self.tr("自动提速"),
-                              self.tr("AI 实时检测各线程效率并自动增加线程数以提高下载速度"),
+                              self.tr("实时检测各线程效率并自动增加线程数以提高下载速度"),
                               cfg.autoSpeedUp),
             SpinBoxSettingCard(FluentIcon.LIBRARY, self.tr("最小再分配大小"),
                                self.tr("每线程剩余量大于此值时, 有线程完成或自动提速条件满足会触发重新分配"),
                                " KB", cfg.maxReassignSize, singleStep=64),
             self.speedLimitationCard,
-            SwitchSettingCard(FluentIcon.HISTORY, self.tr("保留文件修改时间"),
-                              self.tr("下载完成后将文件的修改时间设为服务器提供的 Last-Modified 值"),
-                              cfg.shouldPreserveLastModified),
+        ]
+        if not self._isRemote:
+            generalCards.append(
+                SwitchSettingCard(FluentIcon.HISTORY, self.tr("保留文件修改时间"),
+                                  self.tr("下载完成后将文件的修改时间设为服务器提供的 Last-Modified 值"),
+                                  cfg.shouldPreserveLastModified),
+            )
+        generalCards.extend([
             self.downloadFolderCard,
             SwitchSettingCard(FluentIcon.HISTORY, self.tr("记住上次使用的下载路径"),
                               self.tr("新建任务默认使用上次下载的文件夹，无记录时使用默认下载路径"),
                               cfg.shouldUseLastFolder),
-            self.categoryRulesCard,
+        ])
+        if not self._isRemote:
+            generalCards.append(self.categoryRulesCard)
+        generalCards.append(
             ComboBoxSettingCard(cfg.nameConflict, FluentIcon.COPY, self.tr("同名文件"),
                                 self.tr("下载目录中已有同名文件时的处理方式"),
                                 texts=[self.tr("保留两者"), self.tr("覆盖"), self.tr("询问")]),
-            SwitchSettingCard(FluentIcon.BROOM, self.tr("自动移除缺失的任务"),
-                              self.tr("文件被删除、移走或所在磁盘未连接时，自动从列表中移除已完成的任务"),
-                              cfg.shouldRemoveMissingTasks),
-        ])
+        )
+        if not self._isRemote:
+            generalCards.append(
+                SwitchSettingCard(FluentIcon.BROOM, self.tr("自动移除缺失的任务"),
+                                  self.tr("文件被删除、移走或所在磁盘未连接时，自动从列表中移除已完成的任务"),
+                                  cfg.shouldRemoveMissingTasks),
+            )
+        self.generalGroup.addSettingCards(generalCards)
         self.addSettingGroup(self.generalGroup)
 
     def _initNetworkGroup(self) -> None:
         self.networkGroup = CollapsibleSettingCardGroup(self.tr("网络设置"), "network", self.container)
-        self.clientProfileCard = IdentitySettingCard()
-        self.networkGroup.addSettingCards([
-            ProxySettingCard(cfg.proxyServer, featureService=self._featureService),
-            SwitchSettingCard(FluentIcon.CONNECT, self.tr("使用系统 DNS"),
-                              self.tr("使用操作系统的 DNS 解析，兼容 TUN、VPN 和代理等网络环境"),
-                              cfg.shouldUseSystemDns),
-            SwitchSettingCard(FluentIcon.DEVELOPER_TOOLS, self.tr("下载时验证 SSL 证书"),
-                              self.tr("文件无法下载时，可尝试关闭该选项"),
-                              cfg.shouldVerifySsl),
-            self.clientProfileCard,
-            HeadersPresetSettingCard(),
-        ])
+        networkCards = [ProxySettingCard(cfg.proxyServer, featureService=self._featureService)]
+        if not self._isRemote:
+            self.clientProfileCard = IdentitySettingCard()
+            networkCards.extend([
+                SwitchSettingCard(FluentIcon.CONNECT, self.tr("使用系统 DNS"),
+                                  self.tr("使用操作系统的 DNS 解析，兼容 TUN、VPN 和代理等网络环境"),
+                                  cfg.shouldUseSystemDns),
+                SwitchSettingCard(FluentIcon.DEVELOPER_TOOLS, self.tr("下载时验证 SSL 证书"),
+                                  self.tr("文件无法下载时，可尝试关闭该选项"),
+                                  cfg.shouldVerifySsl),
+                self.clientProfileCard,
+            ])
+        networkCards.append(HeadersPresetSettingCard())
+        self.networkGroup.addSettingCards(networkCards)
         self.addSettingGroup(self.networkGroup)
 
     def _initBrowserGroup(self) -> None:
@@ -286,7 +305,7 @@ class SettingPage(QWidget):
         self.browserPortCard.setEnabled(not cfg.shouldAutoSelectBrowserPort.value)
 
         browserCards = [self.browserEnableCard]
-        if sys.platform != "darwin":
+        if sys.platform != "darwin" and not self._isRemote:
             self.urlSchemeCard = SwitchSettingCard(
                 FluentIcon.LINK, self.tr("允许浏览器扩展唤醒"),
                 self.tr("浏览器扩展可通过 ghostdownloader:// 协议启动桌面端"),
@@ -382,7 +401,7 @@ class SettingPage(QWidget):
                                   self.tr("下载时在菜单栏图标旁显示当前速度"),
                                   cfg.shouldShowMenuBarSpeed),
             ])
-        else:
+        elif not self._isRemote:
             personalCards.append(
                 SwitchSettingCard(FluentIcon.APPLICATION, self.tr("显示系统托盘图标"),
                                   self.tr("关闭后可重新启动程序再次打开主窗口"),
@@ -400,9 +419,20 @@ class SettingPage(QWidget):
         self.softwareGroup = CollapsibleSettingCardGroup(self.tr("应用"), "software", self.container)
         self.autoRunCard = SwitchSettingCard(
             FluentIcon.VPN, self.tr("开机启动"),
-            self.tr("在系统启动时静默运行 Ghost Downloader"),
+            self.tr("在系统启动时静默运行 Ghost-Downloader-RS" if self._isRemote else "在系统启动时静默运行 Ghost Downloader"),
             cfg.shouldRunAtLogin,
         )
+        closeModeCard = ComboBoxSettingCard(
+            cfg.closeMode, FluentIcon.POWER_BUTTON,
+            self.tr("关闭主窗口时"),
+            self.tr("设置关闭主窗口后程序继续在后台运行还是退出"),
+            texts=[self.tr("关闭时询问"), self.tr("继续在后台运行"), self.tr("退出程序")],
+        )
+        if self._isRemote:
+            self.softwareGroup.addSettingCards([self.autoRunCard, closeModeCard])
+            self.addSettingGroup(self.softwareGroup)
+            return
+
         from app.config.paths import APP_DATA_DIR, isPortable
         if isPortable():
             self.migrateCard = PushSettingCard(
@@ -432,12 +462,7 @@ class SettingPage(QWidget):
 
         softwareCards = [
             self.autoRunCard,
-            ComboBoxSettingCard(
-                cfg.closeMode, FluentIcon.POWER_BUTTON,
-                self.tr("关闭主窗口时"),
-                self.tr("设置关闭主窗口后程序继续在后台运行还是退出"),
-                texts=[self.tr("关闭时询问"), self.tr("继续在后台运行"), self.tr("退出程序")],
-            ),
+            closeModeCard,
             ComboBoxSettingCard(
                 cfg.noticeStyle, FluentIcon.RINGER, self.tr("通知方式"),
                 self.tr("下载完成、磁盘空间不足等提示的显示方式"),
@@ -472,30 +497,42 @@ class SettingPage(QWidget):
         self.feedbackCard = PrimaryPushSettingCard(
             self.tr("提供反馈"), FluentIcon.FEEDBACK,
             self.tr("提供反馈"),
-            self.tr("通过提供反馈来帮助我们改进 Ghost Downloader，也可查看日志排查问题"),
+            self.tr("通过提供反馈来帮助我们改进 Ghost-Downloader-RS，也可查看日志排查问题" if self._isRemote else "通过提供反馈来帮助我们改进 Ghost Downloader，也可查看日志排查问题"),
         )
         self.openLogButton = PushButton(self.tr("查看日志"), self.feedbackCard)
         addCardWidget(self.feedbackCard, self.openLogButton, spacing=8)
 
-        self.packInfoCard = PrimaryPushSettingCard(
-            self.tr("查看详情"), FluentIcon.IOT, self.tr("功能包"),
-            self.tr("管理已安装的功能包"),
-        )
-        self.aboutCard = PrimaryPushSettingCard(
-            self.tr("检查更新"), FluentIcon.INFO, self.tr("关于"),
-            f"© Copyright {YEAR}, {AUTHOR}. Version {VERSION}",
-        )
+        aboutCards = []
+        if self._updateService is not None and not self._isRemote:
+            self.packInfoCard = PrimaryPushSettingCard(
+                self.tr("查看详情"), FluentIcon.IOT, self.tr("功能包"),
+                self.tr("管理已安装的功能包"),
+            )
+            self.aboutCard = PrimaryPushSettingCard(
+                self.tr("检查更新"), FluentIcon.INFO, self.tr("关于"),
+                f"© Copyright {YEAR}, {AUTHOR}. Version {VERSION}",
+            )
+            aboutCards.extend([
+                SwitchSettingCard(FluentIcon.UPDATE, self.tr("在应用程序启动时检查更新"),
+                                  self.tr("新版本将更稳定，并具有更多功能"),
+                                  cfg.shouldCheckUpdateAtStartup),
+                self.aboutCard,
+                self.packInfoCard,
+            ])
+        else:
+            aboutCards.append(
+                SettingCard(
+                    FluentIcon.INFO, self.tr("关于"),
+                    f"Ghost-Downloader-RS v{VERSION} · © {YEAR} {AUTHOR} (based on Ghost-Downloader-3 GPL-3.0)",
+                ),
+            )
 
-        self.aboutGroup.addSettingCards([
-            SwitchSettingCard(FluentIcon.UPDATE, self.tr("在应用程序启动时检查更新"),
-                              self.tr("新版本将更稳定，并具有更多功能"),
-                              cfg.shouldCheckUpdateAtStartup),
-            self.aboutCard,
-            self.packInfoCard,
+        aboutCards.extend([
             self.feedbackCard,
-            HyperlinkCard(AUTHOR_URL, self.tr("打开作者的个人空间"), FluentIcon.PROJECTOR,
-                          self.tr("了解作者"), self.tr("发现更多 {} 的作品").format(AUTHOR)),
+            HyperlinkCard(AUTHOR_URL, self.tr("打开项目仓库"), FluentIcon.PROJECTOR,
+                          self.tr("项目主页"), self.tr("查看源码与发布说明")),
         ])
+        self.aboutGroup.addSettingCards(aboutCards)
         self.addSettingGroup(self.aboutGroup)
 
     def _initPackGroup(self, pack) -> None:
@@ -521,11 +558,15 @@ class SettingPage(QWidget):
         cfg.shouldAutoSelectBrowserPort.valueChanged.connect(self._onAutoSelectPortChanged)
         self._browserService.connectionChanged.connect(self._refreshBrowserStatus, owner=self)
         self._browserService.listenStateChanged.connect(self._refreshBrowserStatus, owner=self)
-        self._aria2RpcService.listenStateChanged.connect(self._refreshAria2Status, owner=self)
+        if hasattr(self._browserService, "tokenRegenerated"):
+            self._browserService.tokenRegenerated.connect(self._onTokenRegenerated, owner=self)
+        if not self._isRemote:
+            self._aria2RpcService.listenStateChanged.connect(self._refreshAria2Status, owner=self)
         if sys.platform == "darwin":
             cfg.shouldShowDockIcon.valueChanged.connect(self.showDockSpeedCard.setEnabled)
-        cfg.noticeStyle.valueChanged.connect(self._onNoticeStyleChanged)
-        if canShowPopup():
+        if hasattr(self, "taskPopupCard"):
+            cfg.noticeStyle.valueChanged.connect(self._onNoticeStyleChanged)
+        if hasattr(self, "clipboardAskCard"):
             cfg.isClipboardListenerEnabled.valueChanged.connect(self.clipboardAskCard.setEnabled)
 
         self.downloadFolderPicker.pathChanged.connect(self._onDownloadFolderChanged)
@@ -535,15 +576,20 @@ class SettingPage(QWidget):
         self.regenerateTokenButton.clicked.connect(self._onRegenerateTokenClicked)
         self.chromiumInstallCard.clicked.connect(self._onChromiumInstallClicked)
         self.exportExtensionButton.clicked.connect(self._onExportExtensionClicked)
-        if sys.platform != "darwin":
+        if hasattr(self, "urlSchemeCard"):
             self.urlSchemeCard.checkedChanged.connect(self._onUrlSchemeChanged)
-        self.autoRunCard.checkedChanged.connect(self._onRunAtLoginChanged)
-        self.commandLineToolCard.clicked.connect(self._onCommandLineToolClicked)
-        self.packInfoCard.clicked.connect(self._onPackInfoClicked)
-        self.aboutCard.clicked.connect(self._onAboutCardClicked)
+        if not self._isRemote:
+            self.autoRunCard.checkedChanged.connect(self._onRunAtLoginChanged)
+        if hasattr(self, "commandLineToolCard"):
+            self.commandLineToolCard.clicked.connect(self._onCommandLineToolClicked)
+        if hasattr(self, "packInfoCard"):
+            self.packInfoCard.clicked.connect(self._onPackInfoClicked)
+        if hasattr(self, "aboutCard"):
+            self.aboutCard.clicked.connect(self._onAboutCardClicked)
         self.feedbackCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(FEEDBACK_URL)))
         self.openLogButton.clicked.connect(self._onOpenLogClicked)
-        self.migrateCard.clicked.connect(self._onMigrateClicked)
+        if hasattr(self, "migrateCard"):
+            self.migrateCard.clicked.connect(self._onMigrateClicked)
 
     def _onNoticeStyleChanged(self, _value=None) -> None:
         self.taskPopupCard.setEnabled(cfg.noticeStyle.value == NoticeStyle.POPUP)
@@ -568,7 +614,14 @@ class SettingPage(QWidget):
                         duration=2000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
 
     def _onRegenerateTokenClicked(self) -> None:
+        if hasattr(self._browserService, "tokenRegenerated"):
+            self._browserService.regenerateToken()
+            return
         token = self._browserService.regenerateToken()
+        self._onTokenRegenerated(token)
+
+    def _onTokenRegenerated(self, token: str) -> None:
+        cfg.set(cfg.browserExtensionPairToken, token, save=False)
         QApplication.clipboard().setText(token)
         InfoBar.success(self.tr("已重新生成配对令牌"), self.tr("新令牌已复制到剪贴板"),
                         duration=2000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
@@ -608,6 +661,8 @@ class SettingPage(QWidget):
         self.browserEnableCard.setContent(text)
 
     def _refreshAria2Status(self, *_) -> None:
+        if not hasattr(self, "aria2EnableCard"):
+            return
         state = self._aria2RpcService.listenState
         if state.status == ListenStatus.OFF:
             text = self.tr("兼容 Aria2 JSON-RPC 协议，可接收外部工具发送的下载链接")
@@ -718,9 +773,9 @@ class SettingPage(QWidget):
         self._updateService.check()
 
     def _onOpenLogClicked(self) -> None:
-        from app.config.paths import APP_DATA_DIR
+        from app.config.paths import APP_DATA_DIR, LOGS_DIR
         from app.platform.desktop import revealInFolder
-        revealInFolder(f"{APP_DATA_DIR}/GhostDownloader.log")
+        revealInFolder(str(LOGS_DIR if self._isRemote else f"{APP_DATA_DIR}/GhostDownloader.log"))
 
     @property
     def searchPlaceholder(self) -> str:

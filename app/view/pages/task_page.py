@@ -241,6 +241,7 @@ class TaskPage(QWidget):
 
         self.rateLimitButton.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._onSpeedLimitChanged()
+        self.planButton.setVisible(self._plan is not None)
         if self._plan is not None:
             self.planButton.setChecked(self._plan.action is not None)
 
@@ -286,6 +287,8 @@ class TaskPage(QWidget):
         self._taskService.taskPaused.connect(self._onTaskStopped, owner=self)
         self._taskService.taskCompleted.connect(self._onTaskStopped, owner=self)
         self._taskService.taskFailed.connect(self._onTaskStopped, owner=self)
+        if hasattr(self._taskService, "taskChanged"):
+            self._taskService.taskChanged.connect(self._onTaskChanged, owner=self)
         self._taskService.seedingStarted.connect(self._onTickingStarted, owner=self)
         self._taskService.seedingStopped.connect(self._onTickingStopped, owner=self)
         self._taskService.checksumStarted.connect(self._onTickingStarted, owner=self)
@@ -754,6 +757,8 @@ class TaskPage(QWidget):
         if not self._cardRefreshTimer.isActive():
             self._cardRefreshTimer.start()
         self._onQueueChanged()
+        if self._filterMode != FilterMode.ALL or self._sortField != SortField.CREATED_AT:
+            self._refreshListTimer.start()
 
     def _onTaskStopped(self, task: Task) -> None:
         self._tickingIds.discard(task.taskId)
@@ -763,6 +768,17 @@ class TaskPage(QWidget):
         if not self._tickingIds:
             self._cardRefreshTimer.stop()
         self._onQueueChanged()
+        if self._filterMode != FilterMode.ALL or self._sortField != SortField.CREATED_AT:
+            self._refreshListTimer.start()
+
+    def _onTaskChanged(self, task: Task) -> None:
+        card = self._liveCards.get(task.taskId)
+        if card is not None:
+            card.refresh(force=True)
+        if self._filterMode != FilterMode.ALL or self._sortField in (
+            SortField.NAME, SortField.SIZE, SortField.COMPLETED_AT, SortField.QUEUE_POSITION,
+        ):
+            self._refreshListTimer.start()
 
     def _onTickingStarted(self, task: Task) -> None:
         self._tickingIds.add(task.taskId)

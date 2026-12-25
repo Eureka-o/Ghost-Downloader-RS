@@ -40,7 +40,13 @@ def toProfileLabel(value: str) -> str:
 
 
 def buildProfileMenu(parent: QWidget, onPick: Callable[[str], None], *, includeAuto: bool = True) -> RoundMenu:
-    from app.client import profileFamilies, profileVersions
+    try:
+        from app.client import profileFamilies, profileVersions
+    except ImportError:
+        def profileFamilies():
+            return ()
+        def profileVersions(_family):
+            return ()
 
     menu = RoundMenu(parent=parent)
 

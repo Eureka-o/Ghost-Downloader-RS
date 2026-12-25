@@ -1,0 +1,253 @@
+name: Build Windows (Ghost-Downloader-RS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release for current VERSION"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+jobs:
+  rust-gnu-check:
+    name: Rust GNU Toolchain Check
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust GNU target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
+
+      - name: Rust cache (GNU)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          prefix-key: "v1-gnu"
+
+      - name: Add MSYS2 MinGW64 to PATH
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\msys64\mingw64\bin") {
+            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Run Rust tests (GNU)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-gnu
+
+      - name: Build release daemon (GNU)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-gnu -p ghostdl-daemon
+
+  build-windows:
+    name: Build Windows x64 (Daemon + Fluent UI + Installer)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read app version
+        id: version
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v')) {
+            $tagVer = $env:GITHUB_REF_NAME.Substring(1)
+            Write-Host "Tag version: $tagVer (pyproject: $version)"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "VERSION=$version"
+
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache (MSVC)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          prefix-key: "v1-msvc"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.13 and slim UI dependencies
+        shell: pwsh
+        run: |
+          uv python install 3.13
+          uv sync --group build --group dev
+
+      - name: Run Rust workspace tests (MSVC)
+        shell: pwsh
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-msvc
+
+      - name: Verify Rust daemon dependency isolation
+        shell: pwsh
+        run: |
+          $tree = cargo tree --manifest-path rust/Cargo.toml -p ghostdl-daemon --target x86_64-pc-windows-msvc | Out-String
+          $banned = @("gpui", "blade-graphics", "wgpu", "openssl-sys", "ring ", "pyo3")
+          foreach ($b in $banned) {
+            if ($tree -match [regex]::Escape($b)) {
+              throw "Banned dependency '$b' leaked into ghostdl-daemon dependency tree!"
+            }
+          }
+          Write-Host "Rust daemon dependency isolation passed."
+
+      - name: Run headless Python bridge & Qt tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          uv run --no-sync pytest tests_rs -q
+
+      - name: Build release Rust daemon (MSVC)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc -p ghostdl-daemon
+
+      - name: Build Nuitka Fluent UI & stage distribution
+        shell: pwsh
+        run: |
+          uv run --no-sync python scripts/deploy.py --rust-exe rust/target/x86_64-pc-windows-msvc/release/Ghost-Downloader-RS.exe
+
+      - name: Packaged daemon IPC smoke test
+        shell: pwsh
+        run: |
+          $daemon = (Resolve-Path "dist/Ghost-Downloader-RS.dist/Ghost-Downloader-RS.exe").Path
+          $pipe = "\\.\pipe\GhostDownloaderRS.CISmoke.$PID"
+          $dataDir = Join-Path $env:RUNNER_TEMP "gdrs-ci-smoke"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $proc = Start-Process -FilePath $daemon -ArgumentList @("--no-tray", "--pipe", $pipe, "--data-dir", $dataDir) -PassThru
+          try {
+            Start-Sleep -Seconds 2
+            uv run --no-sync python -c "
+import sys, time
+from PySide6.QtCore import QCoreApplication
+from app.rs_bridge.ipc import DaemonIpcClient
+app = QCoreApplication(sys.argv)
+client = DaemonIpcClient(r'$pipe')
+client.start()
+t0 = time.monotonic()
+while not client.isConnected and time.monotonic() - t0 < 8.0:
+    app.processEvents()
+    time.sleep(0.05)
+assert client.isConnected, 'Failed to connect to packaged Rust daemon'
+fut = client.request('GetState')
+t1 = time.monotonic()
+while not fut.done() and time.monotonic() - t1 < 5.0:
+    app.processEvents()
+    time.sleep(0.05)
+res = fut.result(timeout=1.0)
+assert res['type'] == 'State', f'Unexpected reply: {res}'
+print('Packaged daemon GetState OK, appVersion=', res['data']['appVersion'])
+client.stop()
+"
+          } finally {
+            & $daemon --shutdown --pipe $pipe --data-dir $dataDir | Out-Null
+            if (-not $proc.WaitForExit(5000)) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Download Inno Setup translation files
+        shell: pwsh
+        run: |
+          uv run --no-sync python scripts/fetch_installer_languages.py
+
+      - name: Build official-style Inno Setup installer
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.8
+        with:
+          path: scripts/Ghost-Downloader-RS.iss
+          options: /DMyAppVersion=${{ steps.version.outputs.version }}
+
+      - name: Package portable ZIP, GPL source archive, and SHA256SUMS
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          $setup = "dist/Ghost-Downloader-RS-v$v-Windows-x64-Setup.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Installer not found at $setup"
+          }
+          Copy-Item $setup dist/release/
+          Compress-Archive -Path "dist/Ghost-Downloader-RS.dist\*" -DestinationPath "dist/release/Ghost-Downloader-RS-v$v-Windows-x64.zip" -Force
+          git archive --format=zip --prefix="Ghost-Downloader-RS-$v/" -o "dist/release/Ghost-Downloader-RS-v$v-Source.zip" HEAD
+          Push-Location dist/release
+          try {
+            $lines = Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 $_.Name).Hash.ToLowerInvariant()
+              "$h  $($_.Name)"
+            }
+            $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+            Get-Content SHA256SUMS.txt
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows x64 release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64
+          path: dist/release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, rust-gnu-check]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-Windows-x64
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${VERSION}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Ghost-Downloader-RS $TAG" \
+              --notes "Ghost-Downloader-RS $TAG — Official Ghost-Downloader-3 Fluent UI paired with an ultra-low-RAM Rust download daemon (GPL-3.0)." \
+              --latest
+          fi

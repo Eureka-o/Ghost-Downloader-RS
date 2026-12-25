@@ -83,7 +83,10 @@ ETA_FIELD = FieldSpec("eta", FluentIcon.STOP_WATCH, {TaskStatus.RUNNING: toEtaTe
 SIZE_FIELD = FieldSpec("size", FluentIcon.LIBRARY, {None: toSizeText})
 
 TOGGLE_BUTTON = ButtonSpec("toggle", FluentIcon.PLAY, N("TaskCard", "暂停/继续"), PrimaryToolButton, states={
-    TaskStatus.RUNNING: lambda t: ButtonState(icon=FluentIcon.PAUSE, enabled=t.canPause),
+    TaskStatus.RUNNING: lambda t: ButtonState(
+        icon=FluentIcon.PAUSE,
+        enabled=t.canPause and not getattr(t, "isTransitioning", False),
+    ),
     TaskStatus.COMPLETED: lambda t: ButtonState(
         icon=FluentIcon.PAUSE if t.isSeeding else None,
         enabled=t.canSeed and (not t.hasOutputFile or isExisting(t.outputPath))),
@@ -146,7 +149,9 @@ OPEN_FILE_BUTTON = ButtonSpec("openFile", FluentIcon.LINK, N("TaskCard", "打开
 })
 
 OPEN_FOLDER_BUTTON = ButtonSpec("openFolder", FluentIcon.FOLDER, N("TaskCard", "打开文件夹"))
-DELETE_BUTTON = ButtonSpec("delete", FluentIcon.CLOSE, N("TaskCard", "删除"), TransparentToolButton)
+DELETE_BUTTON = ButtonSpec("delete", FluentIcon.CLOSE, N("TaskCard", "删除"), TransparentToolButton, states={
+    None: lambda t: ButtonState(enabled=getattr(t, "rawStatus", "") != "canceling"),
+})
 
 
 class TaskCard(CardWidget):
@@ -190,6 +195,7 @@ class TaskCard(CardWidget):
         self._hasDragged = False
         self._dragStartPos = QPoint()
         self._lastStatus: TaskStatus | None = None
+        self._lastRawStatus: str = ""
 
         self.setFixedHeight(self.ROW_HEIGHT)
 
@@ -270,7 +276,9 @@ class TaskCard(CardWidget):
 
     def refresh(self, force: bool = False) -> None:
         checksumProgress = self._taskService.checksumProgress(self._task)
+        rawStatus = getattr(self._task, "rawStatus", "")
         if (not force and self._lastStatus == self._task.status
+                and self._lastRawStatus == rawStatus
                 and self._task.status != TaskStatus.RUNNING and not self._task.isSeeding
                 and checksumProgress is None):
             return
@@ -302,13 +310,24 @@ class TaskCard(CardWidget):
         self._refreshForStatus(task)
         self._refreshButtons()
         self._lastStatus = task.status
+        self._lastRawStatus = rawStatus
 
     def _refreshForStatus(self, task: Task) -> None:
         self._isFileMissing = False
 
         if task.status == TaskStatus.RUNNING:
             self.progressBar.setError(False)
-            self.statusLabel.hide()
+            rawStatus = getattr(task, "rawStatus", "")
+            transitionText = {
+                "probing": self.tr("正在探测..."),
+                "pausing": self.tr("正在暂停..."),
+                "finalizing": self.tr("正在合并..."),
+                "canceling": self.tr("正在取消..."),
+            }.get(rawStatus)
+            if transitionText:
+                self._setStatus(transitionText)
+            else:
+                self.statusLabel.hide()
             self.progressBar.show()
 
         elif task.status == TaskStatus.COMPLETED:
@@ -447,7 +466,9 @@ class TaskCard(CardWidget):
         detail = Action(FluentIcon.INFO, self.tr("任务详情"), self)
         detail.triggered.connect(self._openDrawer)
         menu.addAction(detail)
-        if self._task.status == TaskStatus.RUNNING and canShowPopup():
+        isRemote = getattr(self._taskService, "isRemote", False)
+        isTransitioning = getattr(self._task, "isTransitioning", False)
+        if not isRemote and self._task.status == TaskStatus.RUNNING and canShowPopup():
             showProgress = Action(FluentIcon.BACK_TO_WINDOW, self.tr("在单独弹窗中显示下载进度"), self)
             showProgress.triggered.connect(lambda: signalBus.taskPopupRequested.emit(self._task))
             menu.addAction(showProgress)
@@ -457,16 +478,18 @@ class TaskCard(CardWidget):
         copyUrl.triggered.connect(lambda: QApplication.instance().clipboardListener.setText(self._task.url))
         menu.addAction(copyUrl)
 
-        if self._task.canEdit and self._task.status != TaskStatus.COMPLETED:
+        if not isRemote and self._task.canEdit and self._task.status != TaskStatus.COMPLETED:
             edit = Action(FluentIcon.SETTING, self.tr("编辑任务参数..."), self)
             edit.triggered.connect(self._onEditClicked)
             menu.addAction(edit)
 
         moveToFront = Action(FluentIcon.UP, self.tr("移到最前"), self)
+        moveToFront.setEnabled(not isTransitioning)
         moveToFront.triggered.connect(lambda: self._taskService.moveToFront([self._task.taskId]))
         menu.addAction(moveToFront)
 
         redownload = Action(FluentIcon.UPDATE, self.tr("重新下载"), self)
+        redownload.setEnabled(not isTransitioning)
         redownload.triggered.connect(lambda: self._taskService.redownload(self._task))
         menu.addAction(redownload)
 

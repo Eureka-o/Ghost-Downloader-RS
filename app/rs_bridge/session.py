@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import gc
+from typing import Any
+
+from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtGui import QKeySequence, QPixmapCache, QShortcut
+from PySide6.QtWidgets import QApplication, QWidget
+from loguru import logger
+from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
+
+from app.config.cfg import cfg
+from app.platform.desktop import raiseWindow
+from app.rs_bridge.browser_service import RsBrowserService, RsPairRequest
+from app.rs_bridge.config_bridge import ConfigBridge
+from app.rs_bridge.feature_service import RsFeatureService
+from app.rs_bridge.ipc import DaemonIpcClient
+from app.rs_bridge.protocol import cmdRouteHandled, cmdShutdownDaemon
+from app.rs_bridge.speed_meter import RsSpeedMeter
+from app.rs_bridge.stubs import RsAria2Stub, RsCategoryService
+from app.rs_bridge.task import RsTask
+from app.rs_bridge.task_draft import RsTaskDraft
+from app.rs_bridge.task_service import RsTaskService
+
+
+class RsAppSession(QObject):
+    """Coordinates IPC lifecycle, hydration, non-activating browser routes, and exit."""
+
+    def __init__(
+        self,
+        application: QApplication,
+        ipc: DaemonIpcClient,
+        taskService: RsTaskService,
+        featureService: RsFeatureService,
+        browserService: RsBrowserService,
+        categoryService: RsCategoryService,
+        speedMeter: RsSpeedMeter,
+        configBridge: ConfigBridge,
+        coroutineRunner,
+        *,
+        windowFactory=None,
+    ) -> None:
+        super().__init__(application)
+        self._app = application
+        self._ipc = ipc
+        self._taskService = taskService
+        self._featureService = featureService
+        self._browserService = browserService
+        self._categoryService = categoryService
+        self._speedMeter = speedMeter
+        self._configBridge = configBridge
+        self._runner = coroutineRunner
+        self._windowFactory = windowFactory
+
+        self._window = None
+        self._mainEverShown = False
+        self._standaloneHost: QWidget | None = None
+        self._standaloneDraftDialog = None
+        self._standaloneDraft = None
+        self._pairDialog = None
+        self._queuedDraftIds: collections.deque[str] = collections.deque()
+        self._exiting = False
+
+        self._ipc.stateReceived.connect(self._onStateReceived)
+        self._ipc.eventReceived.connect(self._onEventReceived)
+        self._ipc.shuttingDown.connect(self._onDaemonShuttingDown)
+
+    @property
+    def window(self):
+        return self._window
+
+    def start(self) -> None:
+        self._ipc.start()
+
+    def _ensureWindow(self):
+        if self._window is not None:
+            return self._window
+        if self._windowFactory is not None:
+            win = self._windowFactory(self)
+        else:
+            from app.view.windows.main_window import MainWindow
+            win = MainWindow(
+                self._taskService,
+                self._featureService,
+                self._browserService,
+                RsAria2Stub(),
+                self._categoryService,
+                self._speedMeter,
+                self._runner,
+                None,
+                None,
+                session=self,
+            )
+            win.setupPacks()
+            QShortcut(QKeySequence.StandardKey.New, win).activated.connect(lambda: win.addUrls([]))
+        win.destroyed.connect(self._onWindowDestroyed)
+        self._window = win
+        return win
+
+    def _onWindowDestroyed(self, *_args) -> None:
+        self._window = None
+        from app.view.components.labels import IconBodyLabel
+        QPixmapCache.clear()
+        IconBodyLabel.clearCache()
+        gc.collect()
+
+    def _showMainWindow(self, *, activate: bool = True):
+        win = self._ensureWindow()
+        self._mainEverShown = True
+        win.show()
+        if activate:
+            raiseWindow(win)
+        return win
+
+    # ── Hydration & Push Dispatch ────────────────────────────────────────
+
+    def _onStateReceived(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        githubSites = state.get("githubSites")
+        if isinstance(githubSites, list):
+            self._featureService.githubConfig.setSites(githubSites)
+
+        config = state.get("config")
+        configRev = int(state.get("configRevision") or 0)
+        if isinstance(config, dict):
+            self._configBridge.applyRemote(config, configRev)
+
+        self._taskService.applySnapshot(
+            list(state.get("tasks") or []),
+            list(state.get("waitingOrder") or []),
+            int(state.get("totalSpeedBps") or 0),
+            state.get("activeCount"),
+        )
+        self._browserService.applyListenState(state.get("listenState"))
+        self._browserService.applyPairRequest(state.get("pendingPair"))
+        self._browserService.applyDrafts(list(state.get("drafts") or []), emitNew=False)
+
+        for pending in state.get("pendingRoutes") or []:
+            if isinstance(pending, dict):
+                routeId = pending.get("routeId")
+                route = pending.get("route")
+                if isinstance(route, dict):
+                    self.handleRoute(route, routeId=routeId)
+
+    def _onEventReceived(self, msgType: str, data: Any, _revision: Any) -> None:
+        if msgType == "TaskSnapshot" and isinstance(data, dict):
+            self._taskService.applySnapshot(
+                list(data.get("tasks") or []),
+                list(data.get("waitingOrder") or []),
+                int(data.get("totalSpeedBps") or 0),
+                data.get("activeCount"),
+            )
+        elif msgType == "PairRequestChanged":
+            self._browserService.applyPairRequest(data if isinstance(data, dict) else None)
+            if data is None and self._pairDialog is not None:
+                self._pairDialog.reject()
+        elif msgType == "DraftsChanged" and isinstance(data, list):
+            self._browserService.applyDrafts(data, emitNew=False)
+        elif msgType == "ListenStateChanged" and isinstance(data, dict):
+            self._browserService.applyListenState(data)
+        elif msgType == "ConfigChanged" and isinstance(data, dict):
+            config = data.get("config")
+            revision = int(data.get("revision") or 0)
+            if isinstance(config, dict):
+                self._configBridge.onConfigChanged(config, revision)
+        elif msgType == "ShowOrFocusUi" and isinstance(data, dict):
+            routeId = data.get("routeId")
+            route = data.get("route")
+            if isinstance(route, dict):
+                self.handleRoute(route, routeId=routeId)
+        elif msgType == "Toast" and isinstance(data, dict):
+            self._showToast(str(data.get("level") or "info"), str(data.get("message") or ""))
+
+    def _showToast(self, level: str, message: str) -> None:
+        if not message or self._window is None or not self._window.isVisible():
+            return
+        factory = {
+            "success": InfoBar.success,
+            "warning": InfoBar.warning,
+            "error": InfoBar.error,
+        }.get(level, InfoBar.info)
+        factory("Ghost-Downloader-RS", message, duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self._window)
+
+    # ── Route Handling ───────────────────────────────────────────────────
+
+    def handleRoute(self, route: dict[str, Any], *, routeId: int | None = None) -> None:
+        kind = str(route.get("kind") or "main")
+        targetId = route.get("id")
+        if kind == "main":
+            self._showMainWindow(activate=True)
+        elif kind == "settings":
+            win = self._showMainWindow(activate=True)
+            win.showSettings()
+        elif kind == "new_task":
+            win = self._showMainWindow(activate=True)
+            win.addUrls([])
+        elif kind == "draft" and targetId:
+            self._presentBrowserDraft(str(targetId))
+        elif kind == "pair" and targetId:
+            self._presentPairRequest(str(targetId))
+        else:
+            self._showMainWindow(activate=True)
+
+        if routeId is not None:
+            cmd, data = cmdRouteHandled(int(routeId))
+            self._ipc.request(cmd, data)
+
+    def _ensureStandaloneDraftDialog(self):
+        if self._standaloneDraftDialog is not None:
+            return self._standaloneDraftDialog
+        from app.view.dialogs.task_draft import TaskDraftDialog
+        if self._standaloneHost is None:
+            host = QWidget()
+            host.resize(800, 600)
+            self._standaloneHost = host
+        draft = RsTaskDraft(self._runner, self._featureService, self._taskService.add, ipc=self._ipc)
+        dialog = TaskDraftDialog(draft, self._featureService, self._categoryService, parent=self._standaloneHost)
+        draft.confirmationFinished.connect(lambda _ok: QTimer.singleShot(0, self, self._onStandaloneDraftClosed))
+        dialog.finished.connect(lambda *_: QTimer.singleShot(0, self, self._onStandaloneDraftClosed))
+        self._standaloneDraft = draft
+        self._standaloneDraftDialog = dialog
+        return dialog
+
+    def _presentBrowserDraft(self, draftId: str) -> None:
+        rawDraft = self._browserService.draftById(draftId)
+        if rawDraft is None:
+            logger.debug("Draft {} not found in current state", draftId)
+            return
+        task = RsTask.fromDraft(rawDraft)
+
+        # If main window is already visible, attach draft there without stealing focus.
+        if self._window is not None and self._window.isVisible():
+            self._window.addTasks([task], activate=False)
+            return
+
+        dialog = self._ensureStandaloneDraftDialog()
+        if self._standaloneDraft.hasActiveDraftId(draftId):
+            return
+        # Serialize drafts that share the same URL because draft items are keyed by URL.
+        if self._standaloneDraft.itemByUrl(task.url) is not None:
+            if draftId not in self._queuedDraftIds:
+                self._queuedDraftIds.append(draftId)
+            return
+        dialog.addParsedTasks([task])
+        dialog.showStandalone(activate=False)
+
+    def _onStandaloneDraftClosed(self) -> None:
+        if self._standaloneDraftDialog is not None and self._standaloneDraftDialog.isActive:
+            return
+        while self._queuedDraftIds:
+            nextId = self._queuedDraftIds.popleft()
+            if self._browserService.draftById(nextId) is not None:
+                self._presentBrowserDraft(nextId)
+                return
+        self._maybeAutoExitTempUi()
+
+    def _presentPairRequest(self, requestId: str) -> None:
+        req = self._browserService.pendingPair
+        if req is None or req.requestId != requestId:
+            return
+        if self._window is not None and self._window.isVisible():
+            self._window.onPairRequested(req, activate=False)
+            return
+        self._showNonActivatingPairDialog(req)
+
+    def _showNonActivatingPairDialog(self, req: RsPairRequest) -> None:
+        if self._pairDialog is not None:
+            self._pairDialog.reject()
+        content = self.tr(
+            "浏览器扩展正在请求连接到 Ghost-Downloader-RS。\n\n"
+            "来源: {0}\n扩展版本: {1}\n\n"
+            "仅在你刚刚点击扩展里的\"自动配对\"时允许。"
+        ).format(req.peerAddress, req.extensionVersion or self.tr("未知"))
+
+        dialog = Dialog(self.tr("浏览器扩展配对请求"), content, None)
+        dialog.setTitleBarVisible(False)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        dialog.yesButton.setText(self.tr("允许配对"))
+        dialog.cancelButton.setText(self.tr("拒绝"))
+        dialog.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        def onAccepted() -> None:
+            self._browserService.approvePair(req.requestId)
+
+        def onRejected() -> None:
+            self._browserService.rejectPair(req.requestId)
+
+        def onFinished(_code: int) -> None:
+            if self._pairDialog is dialog:
+                self._pairDialog = None
+            dialog.deleteLater()
+            QTimer.singleShot(0, self, self._maybeAutoExitTempUi)
+
+        dialog.accepted.connect(onAccepted)
+        dialog.rejected.connect(onRejected)
+        dialog.finished.connect(onFinished)
+        self._pairDialog = dialog
+        showNoActivate(dialog)
+
+    def _maybeAutoExitTempUi(self) -> None:
+        if self._exiting or self._mainEverShown:
+            return
+        if self._window is not None and self._window.isVisible():
+            return
+        if self._pairDialog is not None and self._pairDialog.isVisible():
+            return
+        if self._standaloneDraftDialog is not None and self._standaloneDraftDialog.isActive:
+            return
+        if self._queuedDraftIds:
+            return
+        self.closeUiToBackground()
+
+    # ── Shutdown & Background Close ──────────────────────────────────────
+
+    def _onDaemonShuttingDown(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._ipc.suppressReconnect()
+        cfg.save()
+        self._shutdownLocalAndQuit()
+
+    def closeUiToBackground(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._ipc.suppressReconnect()
+        cfg.save()
+        future = self._configBridge.flush()
+        self._waitBrieflyAndQuit(future)
+
+    def quitApplication(self) -> None:
+        if self._exiting:
+            return
+        self._exiting = True
+        self._ipc.suppressReconnect()
+        cfg.save()
+        cfgFuture = self._configBridge.flush()
+        if cfgFuture is not None:
+            try:
+                cfgFuture.result(timeout=0.8)
+            except Exception:
+                pass
+        cmd, data = cmdShutdownDaemon()
+        shutdownFuture = self._ipc.request(cmd, data, timeoutMs=2000)
+        self._waitBrieflyAndQuit(shutdownFuture)
+
+    def _waitBrieflyAndQuit(self, future: concurrent.futures.Future[Any] | None) -> None:
+        if future is not None:
+            try:
+                future.result(timeout=1.5)
+            except Exception:
+                pass
+        self._shutdownLocalAndQuit()
+
+    def _shutdownLocalAndQuit(self) -> None:
+        if self._standaloneDraftDialog is not None:
+            self._standaloneDraftDialog.deleteLater()
+            self._standaloneDraftDialog = None
+        if self._standaloneHost is not None:
+            self._standaloneHost.deleteLater()
+            self._standaloneHost = None
+        self._ipc.stop()
+        self._runner.stop()
+        self._app.quit()
+
+
+def showNoActivate(widget) -> None:
+    """Show a top-level Qt widget on Windows without stealing foreground focus."""
+    import sys
+    from PySide6.QtGui import QGuiApplication
+
+    widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    widget.show()
+    if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+        import ctypes
+        SW_SHOWNOACTIVATE = 4
+        ctypes.windll.user32.ShowWindow(int(widget.winId()), SW_SHOWNOACTIVATE)

@@ -40,3 +40,10 @@ output/
 
 # 浏览器扩展是独立的私有仓库
 /extension/
+
+# Rust 构建与本机私有 Cargo 配置
+rust/target/
+rust/.cargo/config.toml
+*.part
+*.ghd
+

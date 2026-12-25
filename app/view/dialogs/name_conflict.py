@@ -2,14 +2,28 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QDialog
 from qfluentwidgets import CheckBox, Dialog, PushButton
 
 from app.format import toReadableSize
 from app.platform.desktop import raiseWindow
-from app.services.name_conflict_queue import NameConflict, NameConflictQueue
-from app.services.task_service import NameConflictChoice
+
+if TYPE_CHECKING:
+    from app.services.name_conflict_queue import NameConflict, NameConflictQueue
+
+
+class _FallbackChoice:
+    KEEP_BOTH = "keepBoth"
+    OVERWRITE = "overwrite"
+
+
+try:
+    from app.services.task_service import NameConflictChoice
+except ImportError:
+    NameConflictChoice = _FallbackChoice  # type: ignore[misc,assignment]
 
 
 def toContentText(conflict: NameConflict) -> str:

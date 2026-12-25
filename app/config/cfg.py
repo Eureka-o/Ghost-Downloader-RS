@@ -243,7 +243,7 @@ class Config(QConfig):
     lastOutputFolder = ConfigItem(
         "GeneralDownload", "LastOutputFolder", "", serializer=PathSerializer(APP_DATA_DIR),
     )
-    maxTaskNum = RangeConfigItem("GeneralDownload", "MaxTaskNum", 3, RangeValidator(1, 10))
+    maxTaskNum = RangeConfigItem("GeneralDownload", "MaxTaskNum", 3, RangeValidator(1, 16))
     nameConflict = OptionsConfigItem(
         "GeneralDownload", "NameConflict", "keepBoth", OptionsValidator(["keepBoth", "overwrite", "ask"])
     )
@@ -253,14 +253,14 @@ class Config(QConfig):
         "GeneralDownload", "SpeedLimitation", 4194304, RangeValidator(1024, 104857600)
     )
     shouldVerifySsl = ConfigItem("GeneralDownload", "shouldVerifySsl", False, BoolValidator(), restart=True)
-    proxyServer = ConfigItem("GeneralDownload", "ProxyServer", "Auto", ProxyValidator())
+    proxyServer = ConfigItem("GeneralDownload", "ProxyServer", "Off", ProxyValidator())
     recentCustomProxy = ConfigItem("GeneralDownload", "RecentCustomProxy", "", RecentCustomProxyValidator())
-    preBlockNum = RangeConfigItem("GeneralDownload", "PreBlockNum", 8, RangeValidator(1, 256))
+    preBlockNum = RangeConfigItem("GeneralDownload", "PreBlockNum", 8, RangeValidator(1, 32))
     autoSpeedUp = ConfigItem("GeneralDownload", "AutoSpeedUp", True, BoolValidator())
     shouldPreserveLastModified = ConfigItem("GeneralDownload", "PreserveLastModified", False, BoolValidator())
     shouldDeleteFilesOnRemove = ConfigItem("GeneralDownload", "DeleteFilesOnRemove", False, BoolValidator())
     maxReassignSize = RangeConfigItem(
-        "GeneralDownload", "MaxReassignSize", 512, RangeValidator(64, 102400)
+        "GeneralDownload", "MaxReassignSize", 2048, RangeValidator(64, 102400)
     )
 
     # 分类
@@ -276,7 +276,7 @@ class Config(QConfig):
     shouldAutoSelectBrowserPort = ConfigItem("Browser", "AutoSelectPort", True, BoolValidator())
     browserExtensionPort = RangeConfigItem("Browser", "Port", 14370, RangeValidator(1024, 65535))
     shouldDraftTakenDownload = OptionsConfigItem(
-        "Browser", "EnableRaiseWindowWhenReceiveMsg", True, OptionsValidator([False, True])
+        "Browser", "EnableRaiseWindowWhenReceiveMsg", False, OptionsValidator([False, True])
     )
     isUrlSchemeRegistered = ConfigItem("Browser", "UrlSchemeRegistered", True, BoolValidator())
 
@@ -310,7 +310,7 @@ class Config(QConfig):
     language = LanguageConfigItem("Personalization", "Language", "Auto", restart=True)
 
     # 软件
-    shouldCheckUpdateAtStartup = ConfigItem("Software", "CheckUpdateAtStartUp", True, BoolValidator())
+    shouldCheckUpdateAtStartup = ConfigItem("Software", "CheckUpdateAtStartUp", False, BoolValidator())
     shouldRunAtLogin = ConfigItem("Software", "AutoRun", False, BoolValidator())
     closeMode = OptionsConfigItem(
         "Software", "CloseMode", CloseMode.ASK,
@@ -334,7 +334,16 @@ class Config(QConfig):
     )
 
     # OOBE
-    hasCompletedOobe = ConfigItem("Software", "HasCompletedOobe", False, BoolValidator())
+    hasCompletedOobe = ConfigItem("Software", "HasCompletedOobe", True, BoolValidator())
+
+    # Ghost-Downloader-RS acceleration bridge items (memory-only; daemon owns persistence)
+    githubEnabled = ConfigItem("GitHub", "Enabled", True, BoolValidator())
+    githubSite = ConfigItem("GitHub", "SelectedSite", "__auto__")
+    githubCustomSite = ConfigItem("GitHub", "CustomSite", "")
+    hfEnabled = ConfigItem("HuggingFace", "Enabled", True, BoolValidator())
+    hfMirror = ConfigItem("HuggingFace", "Mirror", "https://hf-mirror.com")
+    hfCustomMirror = ConfigItem("HuggingFace", "CustomMirror", "")
+    hfAllowTokenOnMirror = ConfigItem("HuggingFace", "AllowTokenOnMirror", False, BoolValidator())
 
     # UI 状态
     expandedSettingGroups = ConfigItem("UI", "ExpandedSettingGroups", [], StringListValidator())
@@ -358,6 +367,41 @@ class Config(QConfig):
           "isEnabled": True}],
         IdentityPresetListValidator(), JsonConfigSerializer(list, list),
     )
+
+    _UI_ONLY_KEYS = frozenset({
+        ("Personalization", "BackgroundEffect"),
+        ("Personalization", "DpiScale"),
+        ("Personalization", "Language"),
+        ("Software", "CloseMode"),
+        ("Software", "Geometry"),
+        ("Software", "ClipboardListener"),
+        ("Software", "ClipboardRequest"),
+        ("Software", "ClipboardIgnoredPacks"),
+        ("GeneralDownload", "RecentFolders"),
+        ("GeneralDownload", "LastOutputFolder"),
+        ("GeneralDownload", "UseLastFolder"),
+        ("GeneralDownload", "DeleteFilesOnRemove"),
+        ("UI", "ExpandedSettingGroups"),
+        ("UI", "SettingGroupOrder"),
+        ("UI", "DraftPinned"),
+        ("Network", "HeadersPresets"),
+        ("Network", "CurrentHeadersPreset"),
+    })
+
+    def save(self):
+        # Persist only UI-local preferences so daemon-owned settings and secrets never touch UserConfig.json.
+        raw = self.toDict()
+        filtered: dict[str, dict] = {}
+        for group, name in self._UI_ONLY_KEYS:
+            section = raw.get(group)
+            if isinstance(section, dict) and name in section:
+                filtered.setdefault(group, {})[name] = section[name]
+        path = Path(self.file)
+        if not str(path) or str(path) == ".":
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(filtered, f, ensure_ascii=False, indent=4)
 
     def set(self, item, value, save=True, copy=True):
         isDefaultChanged = item is self.downloadFolder and item.value != value

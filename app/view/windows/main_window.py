@@ -18,14 +18,13 @@ from qfluentwidgets.common.style_sheet import updateStyleSheet
 from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
 
 from app.config.cfg import CloseMode, cfg
-from app.config.constants import DONATE_URL, FEEDBACK_URL
-from app.config.paths import APP_DATA_DIR
+from app.config.constants import APP_NAME, DONATE_URL, FEEDBACK_URL
+from app.config.paths import APP_DATA_DIR, LOGS_DIR
 from app.platform.desktop import raiseWindow, revealInFolder
 from app.services.task_draft import TaskDraft
 from app.i18n import toLocalizedError
 from app.models.task import TaskError, TaskOptions, TaskStatus
 from app.signal_bus import signalBus
-from app.services.update_service import UpdateState
 from app.view.components.labels import IconBodyLabel
 from app.view.pages.task_page import TaskPage
 
@@ -94,6 +93,8 @@ class MainWindow(MSFluentWindow):
         plan: Plan,
         updateService: UpdateService | None = None,
         parent: QWidget | None = None,
+        *,
+        session=None,
     ) -> None:
         self._isGeometryRestored = False
         self._isBackgroundEffectDirty = False
@@ -110,13 +111,19 @@ class MainWindow(MSFluentWindow):
         self._speedMeter = speedMeter
         self._updateService = updateService
         self._plan = plan
+        self._session = session
         self.setMicaEffectEnabled(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         self._pages: dict[str, QWidget] = {}
         self._searchTexts: dict[str, str] = {}
         self._progressToast = None
-        self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
+        if getattr(self._taskService, "isRemote", False):
+            from app.rs_bridge.task_draft import RsTaskDraft
+            ipc = getattr(self._session, "_ipc", None) or getattr(self._taskService, "_ipc", None)
+            self._draft = RsTaskDraft(self._coroutineRunner, self._featureService, self._taskService.add, ipc=ipc)
+        else:
+            self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
         self.searchEdit = SearchLineEdit(self.titleBar)
 
         self._initWidget()
@@ -125,7 +132,7 @@ class MainWindow(MSFluentWindow):
 
     def _initWidget(self) -> None:
         self.setWindowIcon(QIcon(":/image/logo.png"))
-        self.setWindowTitle("Ghost Downloader")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 540)
         if sys.platform == "darwin" and cfg.backgroundEffect.value != "None":
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -247,6 +254,8 @@ class MainWindow(MSFluentWindow):
 
         if self._updateService is not None:
             self._updateService.changed.connect(self._onUpdateChanged, owner=self)
+        if hasattr(self._taskService, "commandFailed"):
+            self._taskService.commandFailed.connect(self._onCommandFailed, owner=self)
 
         if sys.platform == "win32":
             cfg.backgroundEffect.valueChanged.connect(self._setBackgroundEffectWin)
@@ -263,23 +272,24 @@ class MainWindow(MSFluentWindow):
         if not dialog.isVisible():
             dialog.showMask()
 
-    def addTasks(self, tasks: list[Task], error: TaskError | None = None) -> None:
+    def addTasks(self, tasks: list[Task], error: TaskError | None = None, *, activate: bool = True) -> None:
         self._draftDialog.addParsedTasks(tasks, error)
-        self._openDraftDialog()
+        self._openDraftDialog(activate=activate)
 
     def _onDraftParseFailed(self, url: str, error: TaskError) -> None:
         self._openDraftDialog()
 
-    def _openDraftDialog(self) -> None:
+    def _openDraftDialog(self, *, activate: bool = True) -> None:
         dialog = self._draftDialog
         if dialog.isActive:
             return
         if sys.platform == "darwin":
             self.show()
-            raiseWindow(self)
+            if activate:
+                raiseWindow(self)
             dialog.showMask()
         else:
-            dialog.showStandalone()
+            dialog.showStandalone(activate=activate)
 
     def _add(self, task: Task) -> None:
         try:
@@ -295,12 +305,27 @@ class MainWindow(MSFluentWindow):
             parent=self,
         )
 
-    def onPairRequested(self, request: PairRequest) -> None:
+    def onPairRequested(self, request: PairRequest, *, activate: bool = True) -> None:
         content = self.tr(
-            "浏览器扩展正在请求连接到 Ghost Downloader。\n\n"
-            "来源: {0}\n扩展版本: {1}\n\n"
+            "浏览器扩展正在请求连接到 {0}。\n\n"
+            "来源: {1}\n扩展版本: {2}\n\n"
             "仅在你刚刚点击扩展里的\"自动配对\"时允许。"
-        ).format(request.peerAddress, request.extensionVersion or self.tr("未知"))
+        ).format(APP_NAME, request.peerAddress, request.extensionVersion or self.tr("未知"))
+
+        if not activate:
+            from qfluentwidgets import Dialog
+            from app.rs_bridge.session import showNoActivate
+
+            dialog = Dialog(self.tr("浏览器扩展配对请求"), content, None)
+            dialog.setTitleBarVisible(False)
+            dialog.yesButton.setText(self.tr("允许配对"))
+            dialog.cancelButton.setText(self.tr("拒绝"))
+            dialog.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            dialog.accepted.connect(lambda: self._browserService.approvePair(request.requestId))
+            dialog.rejected.connect(lambda: self._browserService.rejectPair(request.requestId))
+            dialog.finished.connect(dialog.deleteLater)
+            showNoActivate(dialog)
+            return
 
         dialog = MessageBox(self.tr("浏览器扩展配对请求"), content, self)
         dialog.yesButton.setText(self.tr("允许配对"))
@@ -312,6 +337,15 @@ class MainWindow(MSFluentWindow):
         else:
             self._browserService.rejectPair(request.requestId)
         dialog.deleteLater()
+
+    def _onCommandFailed(self, error: TaskError) -> None:
+        InfoBar.error(
+            self.tr("操作失败"),
+            toLocalizedError(error),
+            duration=4000,
+            position=InfoBarPosition.BOTTOM_RIGHT,
+            parent=self,
+        )
 
     def onBrowserListenFailed(self, error: TaskError) -> None:
         self._onListenFailed(self.tr("浏览器扩展服务无法启动"), error)
@@ -389,6 +423,7 @@ class MainWindow(MSFluentWindow):
         self._coroutineRunner.submit(fetchBestAssetUrl(), done=onUrl, owner=self)
 
     def _onUpdateChanged(self, info) -> None:
+        from app.services.update_service import UpdateState
         if info.targetId != "app":
             return
         if info.state not in (UpdateState.DOWNLOADING, UpdateState.READY, UpdateState.FAILED):
@@ -462,7 +497,8 @@ class MainWindow(MSFluentWindow):
         dialog.show()
 
     def _openLogFolder(self) -> None:
-        revealInFolder(f"{APP_DATA_DIR}/GhostDownloader.log")
+        target = LOGS_DIR if getattr(self._taskService, "isRemote", False) else f"{APP_DATA_DIR}/GhostDownloader.log"
+        revealInFolder(str(target))
 
     def _onSpeedChanged(self, _speed: int) -> None:
         from app.platform.taskbar import setWindowsProgress
@@ -549,7 +585,12 @@ class MainWindow(MSFluentWindow):
             self._macVisualEffectView.removeFromSuperview()
             self._macVisualEffectView = None
         event.accept()
-        if mode == CloseMode.QUIT:
+        if self._session is not None:
+            if mode == CloseMode.QUIT:
+                self._session.quitApplication()
+            else:
+                self._session.closeUiToBackground()
+        elif mode == CloseMode.QUIT:
             QApplication.quit()
 
     def setVisible(self, visible: bool) -> None:

@@ -206,6 +206,15 @@ class HeaderCard(QWidget):
 
     def _toStatusText(self, speed: int, received: int) -> str:
         if self._task.status == TaskStatus.RUNNING:
+            rawStatus = getattr(self._task, "rawStatus", "")
+            transitionText = {
+                "probing": self.tr("正在探测..."),
+                "pausing": self.tr("正在暂停..."),
+                "finalizing": self.tr("正在合并..."),
+                "canceling": self.tr("正在取消..."),
+            }.get(rawStatus)
+            if transitionText:
+                return transitionText
             if self._task.fileSize > 0 and speed > 0:
                 remaining = toDurationText(int((self._task.fileSize - received) / speed))
                 return self.tr("速度 {0}/s，已下载 {1} / {2}，剩余 {3}").format(
@@ -256,6 +265,8 @@ class InfoCard(DetailCard):
             self.bodyLayout.addWidget(row)
 
     def refresh(self) -> None:
+        self.urlRow.setValue(self._task.url)
+        self.pathRow.setValue(self._task.outputPath)
         self.sizeRow.setVisible(self._task.fileSize > 0)
         self.sizeRow.setValue(toReadableSize(self._task.fileSize))
         self.completedRow.setVisible(bool(self._task.completedAt))
@@ -575,6 +586,8 @@ class TaskDrawer(MaskDialogBase):
             self._taskService.seedingStopped,
         ):
             signal.connect(self._onTaskStateChanged, owner=self)
+        if hasattr(self._taskService, "taskChanged"):
+            self._taskService.taskChanged.connect(self._onTaskStateChanged, owner=self)
 
     def _activeTab(self) -> DetailTab | None:
         widget = self.stackedWidget.currentWidget()
@@ -614,6 +627,7 @@ class TaskDrawer(MaskDialogBase):
     def _onTaskStateChanged(self, task: Task) -> None:
         if task is not self._task:
             return
+        self.headerCard.nameText.setText(task.name)
         if task.status == TaskStatus.COMPLETED:
             self.headerCard.refreshIcon()
         self._refreshVisible()

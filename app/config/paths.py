@@ -16,20 +16,36 @@ EXECUTABLE_PATH = (
 EXECUTABLE_DIR = (
     Path(sys.executable).resolve().parent
     if "__compiled__" in globals()
-    else Path(".")
+    else Path(__file__).resolve().parents[2]
 )
 
 APP_DIR = EXECUTABLE_DIR.parent.parent if sys.platform == "darwin" else EXECUTABLE_DIR
+ASSETS_DIR = EXECUTABLE_DIR / "app" / "assets"
+RESOURCES_RCC = ASSETS_DIR / "resources.rcc"
 
-APP_DATA_DIR = (
-    EXECUTABLE_DIR / "GhostDownloader"
-    if (EXECUTABLE_DIR / "GhostDownloader").is_dir()
-    else Path(QStandardPaths.writableLocation(
+
+def _resolveRsDataDir() -> Path:
+    override = os.environ.get("GHOSTDL_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    for i, arg in enumerate(sys.argv[1:], start=1):
+        if arg == "--data-dir" and i + 1 < len(sys.argv):
+            return Path(sys.argv[i + 1]).expanduser()
+        if arg.startswith("--data-dir="):
+            return Path(arg.split("=", 1)[1]).expanduser()
+    localAppData = os.environ.get("LOCALAPPDATA", "").strip()
+    if localAppData:
+        return Path(localAppData) / "GhostDownloaderRS"
+    return Path(QStandardPaths.writableLocation(
         QStandardPaths.StandardLocation.GenericDataLocation
-    )) / "GhostDownloader"
-)
+    )) / "GhostDownloaderRS"
 
-PORTABLE_DIR = EXECUTABLE_DIR / "GhostDownloader"
+
+RS_DATA_DIR = _resolveRsDataDir()
+APP_DATA_DIR = RS_DATA_DIR / "ui"
+LOGS_DIR = RS_DATA_DIR / "logs"
+
+PORTABLE_DIR = EXECUTABLE_DIR / "GhostDownloaderRS"
 
 SEED_FEATURES_DIR = EXECUTABLE_DIR / "features"
 FEATURES_DIR = (
@@ -37,14 +53,12 @@ FEATURES_DIR = (
     if "__compiled__" not in globals()
     else APP_DATA_DIR / "features"
 )
-USER_DATA_DIR = Path(QStandardPaths.writableLocation(
-    QStandardPaths.StandardLocation.GenericDataLocation
-)) / "GhostDownloader"
+USER_DATA_DIR = RS_DATA_DIR
 
 DOWNLOAD_DIR = Path(QStandardPaths.writableLocation(
     QStandardPaths.StandardLocation.DownloadLocation
 ))
-EXTENSION_DIR = APP_DATA_DIR / "browser_extension"
+EXTENSION_DIR = RS_DATA_DIR / "browser_extension"
 
 
 def isPortable() -> bool:

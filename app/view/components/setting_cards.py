@@ -965,7 +965,11 @@ class RuntimeCard(SettingCard):
         self._runtimeStatusService.refreshStatus(self._runtime)
 
     def updateStatus(self, status) -> None:
-        from app.update import isNewer
+        try:
+            from app.update import isNewer
+        except ImportError:
+            def isNewer(_a: str, _b: str) -> bool:
+                return False
 
         self.refreshButton.setEnabled(not status.isBusy and not status.isInstalling)
         isInstalled = bool(status.path)

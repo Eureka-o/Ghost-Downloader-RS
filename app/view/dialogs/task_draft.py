@@ -205,20 +205,25 @@ class TaskDraftDialog(MessageBoxBase):
         self.draftGroup.refreshRequested.connect(self._draft.refreshFailed)
         self._draft.itemsChanged.connect(self._onItemsChanged, owner=self)
         self._draft.itemsCleared.connect(self._onCleared, owner=self)
+        if hasattr(self._draft, "confirmingChanged"):
+            self._draft.confirmingChanged.connect(self._onConfirmingChanged, owner=self)
+        if hasattr(self._draft, "confirmationFinished"):
+            self._draft.confirmationFinished.connect(self._onConfirmationFinished, owner=self)
 
         self.downloadButton.clicked.connect(self._accept)
         self.downloadButton.dropDownClicked.connect(lambda: self._accept(autoStart=False))
         self.batchButton.clicked.connect(self._onBatchClicked)
         self.importButton.clicked.connect(self._onImportClicked)
 
-    def showStandalone(self) -> None:
+    def showStandalone(self, *, activate: bool = True) -> None:
         if not self.isActive:
             self.optionGroup.reset()
 
         if self._isStandalone and self._standaloneWrapper.isVisible():
-            raiseWindow(self._standaloneWrapper)
-            self.urlEdit.setFocus()
-            self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+            if activate:
+                raiseWindow(self._standaloneWrapper)
+                self.urlEdit.setFocus()
+                self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
             return
 
         if self.isVisible() and not self._isStandalone:
@@ -229,14 +234,17 @@ class TaskDraftDialog(MessageBoxBase):
         if not self._isStandalone:
             self._toStandalone()
 
-        raiseWindow(self._standaloneWrapper)
-
-        if not self.urlEdit.toPlainText().strip():
-            urls = self._clipboardUrls()
-            if urls:
-                self.urlEdit.appendPlainText("\n".join(urls))
-        self.urlEdit.setFocus()
-        self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+        if activate:
+            raiseWindow(self._standaloneWrapper)
+            if not self.urlEdit.toPlainText().strip():
+                urls = self._clipboardUrls()
+                if urls:
+                    self.urlEdit.appendPlainText("\n".join(urls))
+            self.urlEdit.setFocus()
+            self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+        else:
+            from app.rs_bridge.session import showNoActivate
+            showNoActivate(self._standaloneWrapper)
 
     def showMask(self) -> int:
         if not self.isActive:
@@ -283,6 +291,9 @@ class TaskDraftDialog(MessageBoxBase):
 
     def done(self, code: int, autoStart=True) -> None:
         if code == QDialog.DialogCode.Accepted:
+            if hasattr(self._draft, "confirmationFinished"):
+                self._draft.confirm(autoStart=autoStart)
+                return
             self._draft.confirm(autoStart=autoStart)
             if self._draft.urls():
                 self.urlEdit.setPlainText("\n".join(self._draft.urls()))
@@ -291,6 +302,20 @@ class TaskDraftDialog(MessageBoxBase):
         else:
             self._draft.clear()
 
+        self._finishClose(code)
+
+    def _onConfirmingChanged(self, confirming: bool) -> None:
+        self.downloadButton.setEnabled(not confirming)
+        self.progressBar.setVisible(confirming)
+
+    def _onConfirmationFinished(self, allSucceeded: bool) -> None:
+        if not allSucceeded:
+            self.urlEdit.setPlainText("\n".join(self._draft.urls()))
+            return
+        addRecentFolder(str(self.optionGroup.options()["outputFolder"]))
+        self._finishClose(QDialog.DialogCode.Accepted)
+
+    def _finishClose(self, code: int) -> None:
         self.urlEdit.clear()
         self._parseTimer.stop()
         self.draftGroup.clear()

@@ -1,0 +1,30 @@
+# Ghost-Downloader-RS Rust workspace.
+# Incorporates ghostdl-core and ghostdl-daemon (MIT licensed upstream) within the GPL-3.0 Ghost-Downloader-RS repository.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/ghostdl-core",
+    "crates/ghostdl-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ghostdl-core = { path = "crates/ghostdl-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.101", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.ghostdl-daemon]
+opt-level = "s"
