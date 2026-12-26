@@ -147,7 +147,7 @@ jobs:
             "Modified source: https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
             "Built on $([DateTime]::UtcNow.ToString('yyyy-MM-dd')) UTC. See LICENSE for GPL v3."
             "Keep this folder to use a separate portable profile. Exit any other Ghost instance first."
-            "本版按需加载功能包，优化了后台内存占用。请解压到独立目录，保留本文件夹。"
+            "本版按需加载功能包，优化了后台内存占用。请使用独立目录，保留本文件夹。"
             "启动前退出其他 Ghost 实例。使用官方更新可能会替换本版的改动。"
           ) | Set-Content "$env:PORTABLE_DIR/GhostDownloader/README.txt" -Encoding utf8
           $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
@@ -167,5 +167,67 @@ jobs:
           path: |
             ${{ steps.package.outputs.zip }}
             ${{ steps.package.outputs.zip }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Compile the per-user Windows installer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $programs = [Environment]::GetFolderPath('ProgramFilesX86')
+          $compiler = Get-ChildItem "$programs/Inno Setup */ISCC.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (-not $compiler) {
+            choco install innosetup -y --no-progress
+            $compiler = Get-ChildItem "$programs/Inno Setup */ISCC.exe" | Sort-Object FullName | Select-Object -Last 1
+          }
+          if (-not $compiler) { throw 'Inno Setup compiler not found.' }
+          uv run --no-sync python scripts/fetch_installer_languages.py
+          $env:GITHUB_SHA | Set-Content build/installer/on-demand.install -Encoding ascii
+          $version = uv run --offline --no-sync python -c "from app.config.constants import VERSION; print(VERSION)"
+          $template = Get-Content -Raw -Encoding utf8 scripts/Ghost-Downloader-3.iss
+          $template.Replace('APPLICATION_VERSION', $version).Replace('APPLICATION_ARCHITECTURES', 'x64compatible and not arm64') |
+            Set-Content scripts/Ghost-Downloader-OnDemand.iss -Encoding utf8BOM
+          & $compiler.FullName /DOnDemandBuild scripts/Ghost-Downloader-OnDemand.iss
+
+      - name: Verify install, original directory protection and uninstall
+        timeout-minutes: 5
+        env:
+          PACKAGE: ${{ steps.package.outputs.name }}
+        run: |
+          $installer = Get-Item -LiteralPath "dist/$env:PACKAGE-Setup.exe"
+          $argsSilent = @('/VERYSILENT','/SP-','/SUPPRESSMSGBOXES','/NORESTART')
+          $other = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/Other Ghost"
+          $existing = Join-Path $other 'Ghost-Downloader-3.exe'
+          'Other installation' | Set-Content $existing
+          $blocked = Start-Process -FilePath $installer.FullName -ArgumentList ($argsSilent + ('/DIR="{0}"' -f $other)) -Wait -PassThru -WindowStyle Hidden
+          if ($blocked.ExitCode -eq 0 -or (Get-Content $existing -Raw).Trim() -ne 'Other installation') {
+            throw 'The installer did not protect the existing installation.'
+          }
+          $target = Join-Path $env:RUNNER_TEMP 'Test Ghost On-Demand'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList ($argsSilent + ('/DIR="{0}"' -f $target)) -Wait -PassThru -WindowStyle Hidden
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          if ((Get-Content "$target/on-demand.install" -Raw).Trim() -ne $env:GITHUB_SHA) { throw 'Missing installation marker.' }
+          $source = (Resolve-Path $env:PORTABLE_DIR).Path
+          $files = @(Get-ChildItem -LiteralPath $source -File -Recurse)
+          foreach ($file in $files) {
+            $installed = Join-Path $target ([IO.Path]::GetRelativePath($source, $file.FullName))
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+              throw "Installed file differs from the tested package: $installed"
+            }
+          }
+          'keep' | Set-Content "$target/GhostDownloader/test-profile.txt"
+          $uninstall = Start-Process -FilePath "$target/unins000.exe" -ArgumentList $argsSilent -Wait -PassThru -WindowStyle Hidden
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path "$target/Ghost-Downloader-3.exe") -or (Test-Path "$target/on-demand.install") -or
+              -not (Test-Path "$target/GhostDownloader/test-profile.txt")) { throw 'Uninstall or data retention failed.' }
+          "Verified $($files.Count) files, original directory protection and profile retention."
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content "$($installer.FullName).sha256" -Encoding ascii
+
+      - name: Upload tested installer and SHA256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}-Setup
+          path: |
+            dist/*-on-demand-Windows-x86_64-Setup.exe
+            dist/*-on-demand-Windows-x86_64-Setup.exe.sha256
           if-no-files-found: error
           compression-level: 0
