@@ -139,6 +139,20 @@ async def test_add_link_failing_after_confirm_returns_to_draft(engine, draft, pa
     assert engine.taskService.tasks == []
 
 
+async def test_confirmed_draft_closes_when_recent_folder_cannot_be_saved(engine, draft, pack, monkeypatch):
+    def locked(_folder):
+        raise PermissionError("configuration locked")
+
+    monkeypatch.setattr("app.services.task_draft.saveLastOutputFolder", locked)
+    pack.heldUrls.add(A)
+    draft.setUrls([A])
+    draft.confirm(autoStart=False)
+    pack.heldUrls.clear()
+    await waitUntil(lambda: not draft.hasPendingConfirmations())
+    assert [task.url for task in engine.taskService.tasks] == [A]
+    assert draft.urls() == []
+
+
 async def test_dismiss_waits_for_all_confirmed_links(draft, pack):
     finished = []
     draft.confirmationsFinished.connect(lambda: finished.append(draft.urls()))

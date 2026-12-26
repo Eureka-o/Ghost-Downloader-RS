@@ -216,8 +216,8 @@ class TaskStore:
                         logger.warning("无法还原任务，保留原记录 {}", record.get("taskId"))
                         continue
                     task = Task.fromDict(record)
-                    self._tasks[task.taskId] = task
                     self._setPlaceholders(task)
+                    self._tasks[task.taskId] = task
                     tasks.append(task)
                 except Exception as e:
                     self._unavailable.append(line + "\n")

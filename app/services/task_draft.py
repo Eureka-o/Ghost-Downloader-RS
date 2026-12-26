@@ -230,7 +230,10 @@ class TaskDraft:
             self._add(task, autoStart)
         except TaskError as e:
             return e
-        saveLastOutputFolder(folder)
+        try:
+            saveLastOutputFolder(folder)
+        except OSError as error:
+            logger.warning("任务已添加，无法保存最近下载目录: {}", error)
         return None
 
     def _finishConfirmation(self) -> None:
@@ -242,9 +245,11 @@ class TaskDraft:
         if item.confirmedOptions is not None:
             options = item.confirmedOptions
             item.confirmedOptions = None
-            if error := self._addTask(task, options, item.confirmedAutoStart):
-                self.addFailed.emit([task], error)
-            self._finishConfirmation()
+            try:
+                if error := self._addTask(task, options, item.confirmedAutoStart):
+                    self.addFailed.emit([task], error)
+            finally:
+                self._finishConfirmation()
             return
 
         if not item.parseId:
@@ -262,12 +267,14 @@ class TaskDraft:
             item.confirmedOptions = None
             item.parseId = ""
             logger.warning("后台确认任务解析失败 {}: {}", item.url, error)
-            if self.itemByUrl(item.url) is None:
-                item.error = toTaskError(error)
-                self._items.append(item)
-                self.parseFailed.emit(item.url, item.error)
-                self.itemsChanged.emit()
-            self._finishConfirmation()
+            try:
+                if self.itemByUrl(item.url) is None:
+                    item.error = toTaskError(error)
+                    self._items.append(item)
+                    self.parseFailed.emit(item.url, item.error)
+                    self.itemsChanged.emit()
+            finally:
+                self._finishConfirmation()
             return
 
         if not item.parseId:

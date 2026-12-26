@@ -212,8 +212,16 @@ class FeatureService:
         if not toScheme(url):
             return False
         options = TaskOptions(url=url)
-        if self._loader and not self._loader.preparePassive(options, cfg.clipboardIgnoredPacks.value):
-            return False
+        if self._loader:
+            names = self._loader.candidates(options)
+            if names and self._loader.allIgnored(names, cfg.clipboardIgnoredPacks.value):
+                # 如果普通文件也能接管，必须让包内解析器确认是否命中，才能决定是否回退。
+                if not self._matchesPassive(options):
+                    return False
+            self._loader.load(names)
+        return self._matchesPassive(options)
+
+    def _matchesPassive(self, options: TaskOptions) -> bool:
         parser = next((parser for parser in self._parsers if matchParser(parser, options)), None)
         return (parser is not None
                 and parser.pack.packId not in cfg.clipboardIgnoredPacks.value

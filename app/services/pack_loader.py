@@ -83,13 +83,8 @@ class PackLoader:
         except ValueError:
             return []
 
-    def preparePassive(self, options: TaskOptions, ignored: list[str]) -> bool:
-        names = self.candidates(options)
-        if names and all(self._manifests[name].route.packId in ignored for name in names):
-            # 关闭某类剪贴板接管后，不要再交给普通文件解析器。
-            return False
-        self.load(names)
-        return True
+    def allIgnored(self, names: list[str], ignored: list[str]) -> bool:
+        return all(self._manifests[name].route.packId in ignored for name in names)
 
     async def prepare(self, options: TaskOptions) -> None:
         names = self.candidates(options)

@@ -112,10 +112,24 @@ async def test_resume_restores_cross_pack_steps_and_preserves_missing_tasks(star
 async def test_ignored_clipboard_links_do_not_load_or_fall_back(startEngine, desktopPacks):
     features = startEngine(featuresDir=desktopPacks, settings={"clipboardIgnoredPacks": ["bili", "ftp"]}).featureService
     assert not features.matchPassive("ftp://example.org/file.zip")
-    assert not features.matchPassive("https://b23.tv/test.zip")
+    assert not features.matchPassive("https://b23.tv/example")
     assert packIds(features) == CORE
     assert features.match("ftp://example.org/file.zip")
     assert packIds(features) == CORE | {"ftp"}
+    assert not features.matchPassive("https://b23.tv/test.zip")
+    cfg.set(cfg.clipboardIgnoredPacks, [])
+
+
+async def test_disabled_parser_allows_http_fallback_before_and_after_import(startEngine, desktopPacks):
+    path = APP_DATA_DIR / "UserConfig.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["Arxiv"] = {"Enabled": False}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    cfg.load(path)
+    features = startEngine(featuresDir=desktopPacks, settings={"clipboardIgnoredPacks": ["arxiv"]}).featureService
+    url = "https://arxiv.org/pdf/1706.03762.pdf"
+    assert features.matchPassive(url)
+    assert features.matchPassive(url)
     cfg.set(cfg.clipboardIgnoredPacks, [])
 
 
