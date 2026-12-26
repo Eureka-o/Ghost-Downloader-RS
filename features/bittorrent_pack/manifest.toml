@@ -4,3 +4,14 @@ class = "BitTorrentPack"
 dependencies = []
 version = "1.4.3"
 gdMinVersion = "4.6.6"
+
+[onDemand]
+id = "bt"
+capturedLinks = "磁力链接"
+proxySchemes = ["socks5", "socks5h"]
+uriAssociation = true
+url = '^(?:magnet:|[a-f0-9]{40}$|[a-z2-7]{32}$)'
+fileImport = true
+suffixes = [".torrent"]
+contentTypes = ["application/x-bittorrent"]
+legacyTypes = ["BTTask", "BTTaskStep", "BTTorrentFileStep"]

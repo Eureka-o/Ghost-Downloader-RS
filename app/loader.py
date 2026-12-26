@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -41,7 +42,7 @@ def seedPacks(seedDir: Path, targetDir: Path) -> None:
         logger.info("种子 Pack 已同步: {} {}", packDir.name, seedManifest.version)
 
 
-def loadPacks(featuresDir: Path, services: PackServices | None = None) -> list[FeaturePack]:
+def findPacks(featuresDir: Path, seedDir: Path | None = None) -> list[PackManifest]:
     from app.config.constants import VERSION
     from app.update import parseVersion
 
@@ -62,10 +63,18 @@ def loadPacks(featuresDir: Path, services: PackServices | None = None) -> list[F
             if appVersion < parseVersion(m.gdMinVersion):
                 logger.warning("跳过 FeaturePack {}：需要 GD ≥ {}，当前 {}", m.name, m.gdMinVersion, VERSION)
                 continue
+        # 同版本的官方包不会被 seedPacks 覆盖。只借用随应用发布的匹配规则，不替换用户文件。
+        if m.route is None and seedDir and seedDir != featuresDir and (seedDir / m.name).is_dir():
+            seed = PackManifest.fromDir(seedDir / m.name)
+            if seed and seed.className == m.className and seed.version == m.version:
+                m = replace(m, route=seed.route)
         manifests.append(m)
 
-    ordered = orderedByDependency(manifests)
-    return [pack for m in ordered if (pack := loadManifest(m, services)) is not None]
+    return orderedByDependency(manifests)
+
+
+def loadPacks(featuresDir: Path, services: PackServices | None = None) -> list[FeaturePack]:
+    return [pack for m in findPacks(featuresDir) if (pack := loadManifest(m, services)) is not None]
 
 
 def orderedByDependency(manifests: list[PackManifest]) -> list[PackManifest]:

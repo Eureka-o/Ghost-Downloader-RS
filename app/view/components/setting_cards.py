@@ -282,12 +282,9 @@ class ProxySettingCard(CollapsibleSettingCard):
         self.ipEdit.setError(shouldMarkError and bool(ip) and not HOST_PATTERN.match(ip))
         self.portEdit.setError(shouldMarkError and bool(port) and not PORT_PATTERN.match(port))
 
-        incompatible = [
-            p.packId.upper() for p in self._featureService.packs
-            if p.proxySchemes is not None and not (activeSchemes & p.proxySchemes)
-        ] if activeSchemes else []
+        incompatible = self._featureService.incompatiblePacks(activeSchemes) if self._featureService else []
         if incompatible:
-            names = self.tr("、").join(incompatible)
+            names = self.tr("、").join(name.upper() for name in incompatible)
             self._compatLabel.setText(
                 self.tr("{0} 不支持当前代理协议，将直连；使用 SOCKS5 可兼容全部下载方式").format(names)
             )
@@ -325,10 +322,10 @@ class ProxySettingCard(CollapsibleSettingCard):
 
 class ClipboardSettingCard(CollapsibleSettingCard):
 
-    def __init__(self, packs: list, parent=None):
+    def __init__(self, sources: dict[str, tuple[str, str]], parent=None):
         super().__init__(FluentIcon.PASTE, self.tr("剪贴板监听"),
                          self.tr("自动检测剪贴板中的下载链接"), parent=parent)
-        self._packs = [pack for pack in packs if pack.capturedLinks]
+        self._sources = sources
         self._initWidget()
         self._initLayout()
         self._bind()
@@ -343,10 +340,10 @@ class ClipboardSettingCard(CollapsibleSettingCard):
         self.packWidget.setEnabled(cfg.isClipboardListenerEnabled.value)
         self.packLayout = QVBoxLayout(self.packWidget)
         self.checkBoxes = {}
-        for pack in self._packs:
-            checkBox = CheckBox(QCoreApplication.translate(type(pack).__name__, pack.capturedLinks), self.packWidget)
-            checkBox.setChecked(pack.packId not in cfg.clipboardIgnoredPacks.value)
-            self.checkBoxes[pack.packId] = checkBox
+        for packId, (context, caption) in self._sources.items():
+            checkBox = CheckBox(QCoreApplication.translate(context, caption), self.packWidget)
+            checkBox.setChecked(packId not in cfg.clipboardIgnoredPacks.value)
+            self.checkBoxes[packId] = checkBox
 
     def _initLayout(self) -> None:
         self.addWidget(self.switchButton)
@@ -371,29 +368,36 @@ class ClipboardSettingCard(CollapsibleSettingCard):
         self.packWidget.setEnabled(isEnabled)
 
     def _onPackToggled(self) -> None:
-        cfg.set(cfg.clipboardIgnoredPacks,
-                [packId for packId, checkBox in self.checkBoxes.items() if not checkBox.isChecked()])
+        ignored = [packId for packId in cfg.clipboardIgnoredPacks.value if packId not in self.checkBoxes]
+        ignored.extend(packId for packId, checkBox in self.checkBoxes.items() if not checkBox.isChecked())
+        cfg.set(cfg.clipboardIgnoredPacks, ignored)
 
 
 class AssociationCard(CollapsibleSettingCard):
 
-    def __init__(self, packs: list, parent=None):
+    def __init__(self, featureService, parent=None):
         super().__init__(
             FluentIcon.LINK,
             self.tr("文件与协议关联"),
             self.tr("选择交给 Ghost Downloader 打开的本地文件类型与链接协议"),
             parent=parent,
         )
-        self._packs = packs
-        self._initWidget()
-        self._initLayout()
-        self._bind()
+        self._featureService = featureService
+        self._isMounted = False
+
+    def setExpand(self, isExpand: bool) -> None:
+        if isExpand and not self._isMounted:
+            self._initWidget()
+            self._initLayout()
+            self._bind()
+            self._isMounted = True
+        super().setExpand(isExpand)
 
     def _initWidget(self) -> None:
         self.itemWidget = QWidget(self.view)
         self.itemLayout = QVBoxLayout(self.itemWidget)
         self._items: list[tuple[CheckBox, ConfigItem]] = []
-        for pack in self._packs:
+        for pack in self._featureService.loadAssociations():
             if pack.config is None:
                 continue
             context = type(pack).__name__

@@ -56,6 +56,7 @@ class TaskStore:
     def __init__(self, deleteRecoverably: Callable[[Path], bool]):
         self._tasks: dict[str, Task] = {}
         self._loaded = False
+        self._unavailable: list[str] = []
         self._path = APP_DATA_DIR / "tasks.jsonl"
         self._deleteRecoverably = deleteRecoverably
         self._placeholders: dict[str, Placeholders] = {}
@@ -180,7 +181,7 @@ class TaskStore:
         if not self._loaded:
             return
 
-        lines: list[str] = []
+        lines = list(self._unavailable)
         for task in self._tasks.values():
             try:
                 lines.append(json.dumps(task.toDict(), ensure_ascii=False) + "\n")
@@ -196,8 +197,8 @@ class TaskStore:
         except Exception as e:
             logger.opt(exception=e).error("failed to write tasks.jsonl")
 
-    def loadSaved(self) -> list[Task]:
-
+    def loadSaved(self, prepare: Callable[[dict], bool] | None = None) -> list[Task]:
+        self._unavailable.clear()
         tasks: list[Task] = []
         if not self._path.exists():
             self._loaded = True
@@ -209,11 +210,17 @@ class TaskStore:
                 if not line:
                     continue
                 try:
-                    task = Task.fromDict(json.loads(line))
+                    record = json.loads(line)
+                    if prepare and not prepare(record):
+                        self._unavailable.append(line + "\n")
+                        logger.warning("无法还原任务，保留原记录 {}", record.get("taskId"))
+                        continue
+                    task = Task.fromDict(record)
                     self._tasks[task.taskId] = task
                     self._setPlaceholders(task)
                     tasks.append(task)
                 except Exception as e:
+                    self._unavailable.append(line + "\n")
                     logger.opt(exception=e).error("failed to parse task record")
 
         self._loaded = True
@@ -519,10 +526,10 @@ class TaskService:
             if task.canPause and (self._queue.isRunning(task.taskId) or self._queue.isWaiting(task.taskId)):
                 self.pause(task)
 
-    def resumeSaved(self) -> None:
+    def resumeSaved(self, prepare: Callable[[dict], bool] | None = None) -> None:
         running: list[Task] = []
         waiting: list[Task] = []
-        for task in self._store.loadSaved():
+        for task in self._store.loadSaved(prepare):
             # 不可续传的 Step 若被退出打断，重来会覆盖已写入的数据
             for step in task.steps:
                 if step.status in {TaskStatus.RUNNING, TaskStatus.PAUSED} and not step.canPause and step.receivedBytes > 0:

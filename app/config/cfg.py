@@ -359,6 +359,31 @@ class Config(QConfig):
         IdentityPresetListValidator(), JsonConfigSerializer(list, list),
     )
 
+    def load(self, file=None, config=None):
+        super().load(file, config)
+        self.retainSettings()
+
+    def retainSettings(self) -> None:
+        # QConfig 保存时只枚举已经注册的项，读入原始值以保留尚未导入的包配置。
+        try:
+            saved = json.loads(self.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        self._savedFile = self.file
+        self._savedSettings = saved if isinstance(saved, dict) else {}
+
+    def toDict(self, serialize=True):
+        current = super().toDict(serialize)
+        if not serialize or getattr(self, "_savedFile", None) != self.file:
+            return current
+        result = self._savedSettings.copy()
+        for group, values in current.items():
+            if isinstance(values, dict) and isinstance(result.get(group), dict):
+                result[group] = result[group] | values
+            else:
+                result[group] = values
+        return result
+
     def set(self, item, value, save=True, copy=True):
         isDefaultChanged = item is self.downloadFolder and item.value != value
         super().set(item, value, save=save, copy=copy)

@@ -35,6 +35,11 @@ class CoroutineRunner:
     def start(self) -> None:
         self._thread.start()
 
+    async def run(self, work: Coroutine):
+        if asyncio.get_running_loop() is self._loop:
+            return await work
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, self._loop))
+
     def submit(
         self,
         work: Coroutine,

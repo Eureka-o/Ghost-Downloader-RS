@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QTextCursor, QTextOption
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qframelesswindow import FramelessDialog
@@ -128,6 +128,7 @@ class StandaloneWrapper(FramelessDialog):
 
 
 class TaskDraftDialog(MessageBoxBase):
+    dismissed = Signal()
 
     def __init__(self, draft: TaskDraft, featureService, categoryService, parent=None):
         super().__init__(parent)
@@ -156,6 +157,10 @@ class TaskDraftDialog(MessageBoxBase):
     def isActive(self) -> bool:
         return self.isVisible() or (self._isStandalone and self._standaloneWrapper.isVisible())
 
+    @property
+    def canRelease(self) -> bool:
+        return not self.isActive and not self._draft.hasPendingConfirmations()
+
     def _initWidget(self) -> None:
         self.hide()
         self._standaloneWrapper.setWindowTitle(self.titleLabel.text())
@@ -163,8 +168,7 @@ class TaskDraftDialog(MessageBoxBase):
         self.urlEdit.setPlaceholderText(self.tr("添加多个下载链接时，请确保每行只有一个下载链接"))
         self.urlEdit.setWordWrapMode(QTextOption.WrapMode.NoWrap)
         self.progressBar.hide()
-        self._fileTypes = self._featureService.fileTypes()
-        self.importButton.setVisible(bool(self._fileTypes))
+        self.importButton.setVisible(self._featureService.hasFileTypes())
 
         self.buttonLayout.removeWidget(self.yesButton)
         self.yesButton.hide()
@@ -200,6 +204,7 @@ class TaskDraftDialog(MessageBoxBase):
         self.urlEdit.textChanged.connect(self._parseTimer.start)
 
         self._draft.parsingBusyChanged.connect(self.progressBar.setVisible, owner=self)
+        self._draft.confirmationsFinished.connect(self._onDismissed, owner=self)
         self._draft.parseSucceeded.connect(self._onParseSucceeded, owner=self)
         self._draft.parseFailed.connect(self._onParseFailed, owner=self)
         self.draftGroup.refreshRequested.connect(self._draft.refreshFailed)
@@ -300,6 +305,11 @@ class TaskDraftDialog(MessageBoxBase):
             self._standaloneWrapper.hide()
         else:
             super().done(code)
+        self._onDismissed()
+
+    def _onDismissed(self) -> None:
+        if self.canRelease:
+            self.dismissed.emit()
 
     def validate(self) -> bool:
         self._parseTimer.stop()
@@ -442,11 +452,12 @@ class TaskDraftDialog(MessageBoxBase):
         dialog.deleteLater()
 
     def _onImportClicked(self) -> None:
-        globs = [f"*{ext}" for ft in self._fileTypes for ext in ft.extensions]
+        fileTypes = self._featureService.fileTypes()
+        globs = [f"*{ext}" for ft in fileTypes for ext in ft.extensions]
         nameFilters = [self.tr("所有可导入文件 ({0})").format(" ".join(globs))]
         nameFilters += [
             f"{ft.displayName} ({' '.join(f'*{ext}' for ext in ft.extensions)})"
-            for ft in self._fileTypes
+            for ft in fileTypes
         ]
         paths, _ = QFileDialog.getOpenFileNames(self._dialogParent(), self.tr("导入文件"), "", ";;".join(nameFilters))
         if paths:

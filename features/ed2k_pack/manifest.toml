@@ -4,3 +4,12 @@ class = "ED2kPack"
 dependencies = []
 version = "2.1.2"
 gdMinVersion = "4.6.6"
+
+[onDemand]
+id = "ed2k"
+capturedLinks = "eD2k 链接"
+proxySchemes = ["socks5", "socks5h"]
+uriAssociation = true
+hasRuntimes = true
+url = '^ed2k://'
+legacyTypes = ["ED2kTask", "ED2kTaskStep"]

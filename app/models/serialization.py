@@ -19,6 +19,15 @@ def _typeByName(registry: dict[str, type], typeName: str, fallback: type) -> typ
     return fallback
 
 
+def canRestore(record: dict) -> bool:
+    # 缺失类型时不能按基类还原再保存，否则会丢失功能包定义的字段。
+    for obj, base in [(record, Task), *((step, TaskStep) for step in record.get("steps", []))]:
+        name = obj.get("type")
+        if name and name != base.__name__ and _typeByName(base._registry, name, base) is base:
+            return False
+    return True
+
+
 def toDict(obj: Any) -> Any:
     if isinstance(obj, TaskStatus):
         return obj.name

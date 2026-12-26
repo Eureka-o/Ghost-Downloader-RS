@@ -257,6 +257,7 @@ async def startEngine(config, fileWatcher, recycleBin):
         platform: str = "desktop",
         *,
         settings: dict[str, Any] | None = None,
+        featuresDir: Path | None = None,
     ) -> Engine:
         stop()
         if settings:
@@ -270,7 +271,10 @@ async def startEngine(config, fileWatcher, recycleBin):
         coroutineRunner.start()
         engine = Engine(coroutineRunner, fileWatcher, CRX_PATH.read_bytes, recycleBin.delete)
         services = PackServices(coroutineRunner=coroutineRunner, speedMeter=engine.speedMeter)
-        engine.featureService.register(FakePack(services))
+        if featuresDir is None:
+            engine.featureService.register(FakePack(services))
+        else:
+            engine.featureService.load(services, featuresDir, featuresDir)
         engine.start()
         running.append((engine, hasQuit))
         return engine

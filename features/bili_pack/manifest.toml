@@ -4,3 +4,10 @@ class = "BilibiliPack"
 dependencies = ["http_pack", "ffmpeg_pack"]
 version = "1.4.5"
 gdMinVersion = "4.6.0"
+
+[onDemand]
+id = "bili"
+capturedLinks = "哔哩哔哩视频、番剧"
+hosts = ["bilibili.com", "b23.tv", "bili2233.cn"]
+excludedHostPrefixes = ["api."]
+legacyTypes = ["BilibiliTask", "BilibiliCoverStep", "BilibiliVideoStep", "BilibiliAudioStep", "BilibiliMergeStep", "BilibiliSubtitleStep", "BilibiliDanmakuStep"]

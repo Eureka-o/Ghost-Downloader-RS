@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,7 +77,7 @@ class PackConfig:
                 PackConfig._items[attrValue.key] = attrValue
 
     @classmethod
-    def load(cls) -> None:
+    def load(cls, config: PackConfig | None = None) -> None:
         if not cls._items:
             return
         try:
@@ -84,14 +85,20 @@ class PackConfig:
                 data = json.load(f)
         except Exception:
             return
-        for k, v in data.items():
-            if not isinstance(v, dict):
-                if k in cls._items:
-                    cls._items[k].deserializeFrom(v)
-            else:
-                for name, value in v.items():
-                    if (key := k + "." + name) in cls._items:
-                        cls._items[key].deserializeFrom(value)
+        if not isinstance(data, dict):
+            return
+        items = cls._items if config is None else {
+            item.key: item for item in vars(type(config)).values() if isinstance(item, ConfigItem)
+        }
+        for group, values in data.items():
+            pairs = ((group + "." + name, v) for name, v in values.items()) if isinstance(values, dict) else [(group, values)]
+            for key, value in pairs:
+                if key not in items:
+                    continue
+                try:
+                    items[key].deserializeFrom(value)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    logger.warning("功能包设置无效，保留默认值: {}", key)
 
     def settingGroups(self, parent: QWidget) -> list[CollapsibleSettingCardGroup]:
         return []
@@ -200,6 +207,80 @@ class PackServices:
 
 
 @dataclass(frozen=True)
+class PackRoute:
+    """只做粗筛。最终是否接管、优先级和回退仍由包内解析器决定。"""
+    packId: str
+    url: re.Pattern | None = None
+    hosts: tuple[str, ...] = ()
+    excludedHostPrefixes: tuple[str, ...] = ()
+    suffixes: tuple[str, ...] = ()
+    contentTypes: tuple[str, ...] = ()
+    needsRange: bool = False
+    merge: bool = False
+    fileImport: bool = False
+    uriAssociation: bool = False
+    hasRuntimes: bool = False
+    capturedLinks: str = ""
+    proxySchemes: tuple[str, ...] = ()
+    legacyTypes: tuple[str, ...] = ()
+
+    @classmethod
+    def fromDict(cls, raw: dict) -> PackRoute:
+        def strings(key: str) -> tuple[str, ...]:
+            values = raw.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+                raise ValueError(key)
+            return tuple(values)
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
+            raise ValueError("id")
+        for flag in ("needsRange", "merge", "fileImport", "uriAssociation", "hasRuntimes"):
+            if flag in raw and not isinstance(raw[flag], bool):
+                raise ValueError(flag)
+        if not isinstance(raw.get("capturedLinks", ""), str):
+            raise ValueError("capturedLinks")
+        return cls(
+            packId=raw["id"],
+            url=re.compile(raw["url"], re.IGNORECASE) if "url" in raw else None,
+            hosts=strings("hosts"),
+            excludedHostPrefixes=strings("excludedHostPrefixes"),
+            suffixes=strings("suffixes"),
+            contentTypes=strings("contentTypes"),
+            needsRange=raw.get("needsRange", False),
+            merge=raw.get("merge", False),
+            fileImport=raw.get("fileImport", False),
+            uriAssociation=raw.get("uriAssociation", False),
+            hasRuntimes=raw.get("hasRuntimes", False),
+            capturedLinks=raw.get("capturedLinks", ""),
+            proxySchemes=strings("proxySchemes"),
+            legacyTypes=strings("legacyTypes"),
+        )
+
+    def matches(self, options: TaskOptions, host: str) -> bool:
+        from app.models.task import MergeTaskOptions, ResourceTaskOptions
+        if self.merge and isinstance(options, MergeTaskOptions):
+            return True
+        if self.url and self.url.search(options.url.strip()):
+            return True
+        if not host.startswith(self.excludedHostPrefixes) and any(host == h or host.endswith("." + h) for h in self.hosts):
+            return True
+        if not self.suffixes and not self.contentTypes:
+            return False
+        file = options.file
+        if self.needsRange:
+            return bool(file and file.canUseRangeRequests and file.fileSize > 0
+                        and file.matchType(self.suffixes, self.contentTypes))
+        if self.fileImport and options.url.lower().startswith("file:"):
+            from urllib.parse import unquote, urlparse
+            if unquote(urlparse(options.url).path).lower().endswith(self.suffixes):
+                return True
+        if isinstance(options, ResourceTaskOptions) and Path(options.name).suffix.lower() in self.suffixes:
+            return True
+        return bool(file and (Path(file.name).suffix.lower() in self.suffixes
+                              or file.contentType in self.contentTypes))
+
+
+@dataclass(frozen=True)
 class PackManifest:
     name: str
     className: str
@@ -208,6 +289,7 @@ class PackManifest:
     dependencies: tuple[str, ...]
     version: str
     gdMinVersion: str
+    route: PackRoute | None = None
 
     @classmethod
     def fromDir(cls, packDir: Path) -> PackManifest | None:
@@ -259,6 +341,13 @@ class PackManifest:
         if not isinstance(gdMinVersion, str):
             gdMinVersion = ""
 
+        route = None
+        if "onDemand" in raw:
+            try:
+                route = PackRoute.fromDict(raw["onDemand"])
+            except (ValueError, TypeError, re.error) as e:
+                logger.warning("按需规则无效，改为启动时加载 {}: {}", packDir.name, e)
+
         return cls(
             name=packDir.name,
             className=className,
@@ -267,6 +356,7 @@ class PackManifest:
             dependencies=tuple(deps),
             version=version,
             gdMinVersion=gdMinVersion,
+            route=route,
         )
 
 

@@ -33,12 +33,14 @@ class TaskDraft:
     itemsChanged = Signal()
     itemsCleared = Signal()
     addFailed = Signal(list, object)
+    confirmationsFinished = Signal()
 
     def __init__(self, coroutineRunner, featureService, add: Callable[[Task, bool], bool]):
         self._coroutineRunner = coroutineRunner
         self._featureService = featureService
         self._add = add
         self._items: list[DraftItem] = []
+        self._pendingConfirmations = 0
         self._baseOptions: dict[str, Any] = {}
 
     def urls(self) -> list[str]:
@@ -62,6 +64,9 @@ class TaskDraft:
 
     def canConfirm(self) -> bool:
         return any(item.parseId or item.task is not None for item in self._items)
+
+    def hasPendingConfirmations(self) -> bool:
+        return self._pendingConfirmations > 0
 
     def update(self, url: str, mutate: Callable[[Task], None]) -> None:
         item = self.itemByUrl(url)
@@ -187,6 +192,7 @@ class TaskDraft:
             elif item.parseId:
                 item.confirmedOptions = self._buildOptions(item)
                 item.confirmedAutoStart = autoStart
+                self._pendingConfirmations += 1
 
         for item in self._items:
             if item.parseId and item.confirmedOptions is None:
@@ -227,12 +233,18 @@ class TaskDraft:
         saveLastOutputFolder(folder)
         return None
 
+    def _finishConfirmation(self) -> None:
+        self._pendingConfirmations -= 1
+        if not self._pendingConfirmations:
+            self.confirmationsFinished.emit()
+
     def _onParsed(self, task: Task, item: DraftItem) -> None:
         if item.confirmedOptions is not None:
             options = item.confirmedOptions
             item.confirmedOptions = None
             if error := self._addTask(task, options, item.confirmedAutoStart):
                 self.addFailed.emit([task], error)
+            self._finishConfirmation()
             return
 
         if not item.parseId:
@@ -255,6 +267,7 @@ class TaskDraft:
                 self._items.append(item)
                 self.parseFailed.emit(item.url, item.error)
                 self.itemsChanged.emit()
+            self._finishConfirmation()
             return
 
         if not item.parseId:

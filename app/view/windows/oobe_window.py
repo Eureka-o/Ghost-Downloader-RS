@@ -645,6 +645,7 @@ class AdvancedOptionsPage(QWidget):
     def __init__(self, featureService, parent=None):
         super().__init__(parent)
         self._featureService = featureService
+        self._hasLoadedAssociations = False
         self._initWidget()
         self._initLayout()
 
@@ -710,6 +711,14 @@ class AdvancedOptionsPage(QWidget):
         layout.addLayout(listLayout)
         layout.addStretch(1)
 
+    def loadAssociations(self) -> None:
+        if self._hasLoadedAssociations or self.fileAssocCard is None:
+            return
+        self._featureService.loadAssociations()
+        self.fileAssocCard.switch.setChecked(self._featureService.isFileAssociationEnabled())
+        self.uriSchemeCard.switch.setChecked(self._featureService.isUriSchemeAssociationEnabled())
+        self._hasLoadedAssociations = True
+
     def save(self) -> None:
         if self.runAtLoginCard.isChecked() != cfg.shouldRunAtLogin.value:
             setRunAtLogin(self.runAtLoginCard.isChecked())
@@ -719,7 +728,7 @@ class AdvancedOptionsPage(QWidget):
 
         cfg.set(cfg.isCategoryEnabled, self.categoryCard.isChecked())
 
-        if self.fileAssocCard is not None:
+        if self._hasLoadedAssociations:
             for pack in self._featureService.packs:
                 config = pack.config
                 if config is not None and config.associateFileTypes is not None:
@@ -919,6 +928,8 @@ class OobeWindow(FluentWidget):
             self.browserExtensionPage.refreshListenState()
         elif self._currentIndex == 3:
             self.runtimeInstallPage.mount()
+        elif self._currentIndex == 4:
+            self.advancedOptionsPage.loadAssociations()
 
     def _onBackClicked(self) -> None:
         if self._currentIndex <= 0:

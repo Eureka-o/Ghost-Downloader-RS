@@ -44,7 +44,7 @@ class Engine:
         self.aria2RpcService = Aria2RpcService(coroutineRunner, self.featureService.parse, self.taskService.add)
 
     def start(self) -> None:
-        self.taskService.resumeSaved()
+        self.taskService.resumeSaved(self.featureService.prepareSaved)
         self.featureService.activate()
         self.browserService.start()
         self.aria2RpcService.start()

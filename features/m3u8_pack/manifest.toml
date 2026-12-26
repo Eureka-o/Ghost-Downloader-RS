@@ -4,3 +4,16 @@ class = "M3U8Pack"
 dependencies = ["ffmpeg_pack"]
 version = "1.5.3"
 gdMinVersion = "4.5.0"
+
+[onDemand]
+id = "m3u8"
+capturedLinks = "M3U8 / DASH 流媒体"
+hasRuntimes = true
+url = '\.m3u|\.mpd|\.ism/manifest|\.ismc|/v2/playlist/.*/playlist\.json'
+fileImport = true
+suffixes = [".m3u8", ".m3u", ".mpd", ".ismc"]
+contentTypes = [
+    "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl",
+    "audio/mpegurl", "audio/x-mpegurl", "application/dash+xml", "application/vnd.ms-sstr+xml",
+]
+legacyTypes = ["M3U8Task", "M3U8TaskStep", "M3U8SubtitleStep"]

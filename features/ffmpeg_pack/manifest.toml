@@ -4,3 +4,12 @@ class = "FFmpegPack"
 dependencies = ["http_pack"]
 version = "1.2.3"
 gdMinVersion = "4.5.0"
+
+[onDemand]
+id = "ffmpeg"
+hasRuntimes = true
+merge = true
+needsRange = true
+suffixes = [".mp4", ".m4v", ".mov", ".webm"]
+contentTypes = ["video/mp4", "video/x-m4v", "video/quicktime", "video/webm"]
+legacyTypes = ["FFmpegResourceStep", "FFmpegStep", "FFmpegTask"]

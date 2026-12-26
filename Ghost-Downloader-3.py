@@ -12,6 +12,7 @@ from app.config.paths import APP_DATA_DIR
 if TYPE_CHECKING:
     from app.platform.application import Application
     from app.platform.instance import PrimaryInstance
+    from app.view.windows.main_window import MainWindow
 
 
 def _exceptionHook(exceptionType, value, tb):
@@ -45,6 +46,8 @@ def setupEnvironment() -> None:
     elif sys.platform == "darwin":
         patchMacFrameless()
     qconfig.load(f"{APP_DATA_DIR}/UserConfig.json", cfg)
+    # 初始化分类和浏览器配对时就可能保存设置，此时尚未加载任何功能包。
+    cfg.retainSettings()
 
     if cfg.dpiScale.value != 0:
         os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"
@@ -54,9 +57,9 @@ def setupEnvironment() -> None:
 
 
 def startApp(application: Application, primaryInstance: PrimaryInstance, isSilent: bool = False) -> None:
-    from PySide6.QtGui import QIcon
+    from PySide6.QtCore import QLocale, QTimer, Qt
+    from PySide6.QtGui import QIcon, QPixmapCache
     from app.config.cfg import cfg
-    from app.view.dialogs.name_conflict import NameConflictPrompt
     from app.view.shell.clipboard_listener import ClipboardListener
     from app.signal_bus import signalBus
     from app.services.port_listener import ListenStatus
@@ -70,7 +73,6 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
 
     sys.excepthook = exceptionHook
 
-    from PySide6.QtCore import QLocale, Qt
     from app.platform.desktop import buildFontFamilies
     localeName = cfg.language.value
     locale = QLocale() if localeName == "Auto" else QLocale(localeName)
@@ -105,7 +107,17 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
     cfg.isClipboardListenerEnabled.valueChanged.connect(application.clipboardListener.setEnabled)
     application.clipboardListener.setEnabled(cfg.isClipboardListenerEnabled.value)
 
-    application.nameConflictPrompt = NameConflictPrompt(engine.nameConflictQueue)
+    def onFirstNameConflict(conflict):
+        if conflict is None:
+            return
+        from app.view.dialogs.name_conflict import NameConflictPrompt
+        queue = engine.nameConflictQueue
+        application.nameConflictPrompt = NameConflictPrompt(queue)
+        queue.conflictChanged.disconnect(onFirstNameConflict)
+        # This emission started before the new listener was connected.
+        application.nameConflictPrompt._onConflictChanged(conflict)
+
+    engine.nameConflictQueue.conflictChanged.connect(onFirstNameConflict)
 
     from app.platform.windows import emptyWorkingSet
 
@@ -115,35 +127,54 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         if window is None and taskService.runningCount() == 0:
             emptyWorkingSet()
 
-    def onWindowDestroyed():
-        nonlocal window
-        window = None
-        from PySide6.QtGui import QPixmapCache
-        from app.view.components.labels import IconBodyLabel
-        QPixmapCache.clear()
-        IconBodyLabel.clearCache()
+    def clearIconCache(*_):
+        labels = sys.modules.get("app.view.components.labels")
+        if labels is not None:
+            labels.IconBodyLabel.clearCache()
+
+    def collectWindowUi():
+        if window is None:
+            QPixmapCache.clear()
+            clearIconCache()
         gc.collect()
         emptyWorkingSetIfIdle()
+
+    def scheduleWindowCollection():
+        # A draft's standalone wrapper is itself deleted via deleteLater().
+        QTimer.singleShot(0, application, collectWindowUi)
+
+    def onWindowDestroyed(windowId):
+        nonlocal window
+        if id(window) == windowId:
+            window = None
+        QTimer.singleShot(0, application, scheduleWindowCollection)
+
+    def onDraftDismissed(windowId):
+        nonlocal window
+        if id(window) == windowId and window.releaseDraftHost():
+            window = None
 
     def createWindow() -> MainWindow:
         nonlocal window
         from app.view.windows.main_window import MainWindow
-        window = MainWindow(taskService, featureService, browserService, engine.aria2RpcService, engine.categoryService, speedMeter, coroutineRunner, plan, updateService)
-        window.destroyed.connect(onWindowDestroyed)
+        window = MainWindow(taskService, featureService, browserService, engine.aria2RpcService,
+                            engine.categoryService, speedMeter, coroutineRunner, plan, updateService)
+        windowId = id(window)
+        window.destroyed.connect(lambda: onWindowDestroyed(windowId))
+        window.draftDismissed.connect(lambda: onDraftDismissed(windowId), Qt.ConnectionType.QueuedConnection)
         return window
 
     def show() -> MainWindow:
-        if window is None:
-            createWindow().setupPacks()
-        window.show()
+        w = window if window is not None else createWindow()
+        w.setupPacks()
+        w.show()
         from app.platform.desktop import raiseWindow
-        raiseWindow(window)
-        return window
+        raiseWindow(w)
+        return w
 
     def onTaskDraftRequested(tasks, error):
-        if window is None:
-            createWindow().setupPacks()
-        window.addTasks(tasks, error)
+        w = window if window is not None else createWindow()
+        w.addTasks(tasks, error)
 
     def onExtensionUpdated(version):
         from qfluentwidgets import InfoBar, InfoBarPosition
@@ -210,8 +241,7 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         splash.finish()
 
     from qfluentwidgets import qconfig
-    from app.view.components.labels import IconBodyLabel
-    qconfig.themeChanged.connect(IconBodyLabel.clearCache)
+    qconfig.themeChanged.connect(clearIconCache)
 
     if sys.platform != "darwin":
         signalBus.activationRequested.connect(show)
@@ -241,9 +271,6 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         from app.platform.taskbar import setLauncherProgress
         speedMeter.speedChanged.connect(lambda _: setLauncherProgress(taskService.overallProgress()))
 
-    from app.platform.desktop_notification import (
-        buildClipboardRequest, buildPairRequest, buildParseFailed,
-    )
     from app.view.shell.notifier import Notifier
 
     activate = signalBus.activationRequested.emit
@@ -252,19 +279,35 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         isWindowAway=lambda: window is None or not window.isVisible() or window.isMinimized(),
     )
     signalBus.taskPopupRequested.connect(notifier.openTaskPopup)
-    engine.aria2RpcService.parseFailed.connect(
-        lambda url, error: notifier.send(buildParseFailed(url, error, activate)))
-    application.clipboardListener.urlsDetected.connect(lambda urls: notifier.request(
-        "clipboard",
-        buildClipboardRequest(urls, lambda: show().addUrls(urls)) if cfg.isClipboardRequestEnabled.value else None,
-        lambda: show().addUrls(urls),
-    ))
-    browserService.pairRequestChanged.connect(lambda req: notifier.request(
-        "pair",
-        buildPairRequest(req, lambda: browserService.approvePair(req.requestId),
-                         lambda: browserService.rejectPair(req.requestId)) if req else None,
-        (lambda: show().onPairRequested(req)) if req else None,
-    ))
+    def onRpcParseFailed(url, error):
+        from app.platform.desktop_notification import buildParseFailed
+        notifier.send(buildParseFailed(url, error, activate))
+
+    def onClipboardUrlsDetected(urls):
+        def addUrls():
+            show().addUrls(urls)
+
+        def buildRequest():
+            from app.platform.desktop_notification import buildClipboardRequest
+            return buildClipboardRequest(urls, addUrls)
+
+        notifier.request("clipboard", buildRequest if cfg.isClipboardRequestEnabled.value else None, addUrls)
+
+    def onPairRequestChanged(request):
+        if request is None:
+            notifier.request("pair", None)
+            return
+
+        def buildRequest():
+            from app.platform.desktop_notification import buildPairRequest
+            return buildPairRequest(request, lambda: browserService.approvePair(request.requestId),
+                                    lambda: browserService.rejectPair(request.requestId))
+
+        notifier.request("pair", buildRequest, lambda: show().onPairRequested(request))
+
+    engine.aria2RpcService.parseFailed.connect(onRpcParseFailed)
+    application.clipboardListener.urlsDetected.connect(onClipboardUrlsDetected)
+    browserService.pairRequestChanged.connect(onPairRequestChanged)
 
     taskService.tasksAllCompleted.connect(emptyWorkingSetIfIdle)
 

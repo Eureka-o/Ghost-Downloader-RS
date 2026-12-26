@@ -121,6 +121,7 @@ class SettingPage(QWidget):
         self._categoryService = categoryService
         self._taskService = taskService
         self._updateService = updateService
+        self._shownPacks: set[str] = set()
 
         self.scrollArea = FastScrollArea(self)
         self.container = QWidget(self.scrollArea)
@@ -447,7 +448,7 @@ class SettingPage(QWidget):
             SwitchSettingCard(FluentIcon.VOLUME, self.tr("下载完成提示音"),
                               self.tr("下载完成时播放提示音，关闭通知方式时同样生效"), cfg.isNoticeSoundEnabled),
             *([self.taskPopupCard] if NoticeStyle.POPUP in cfg.noticeStyle.options else []),
-            ClipboardSettingCard(self._featureService.packs),
+            ClipboardSettingCard(self._featureService.clipboardSources()),
         ]
         if canShowPopup():
             self.clipboardAskCard = SwitchSettingCard(
@@ -458,7 +459,7 @@ class SettingPage(QWidget):
             self.clipboardAskCard.setEnabled(cfg.isClipboardListenerEnabled.value)
             softwareCards.append(self.clipboardAskCard)
         if sys.platform != "darwin":
-            self.associationCard = AssociationCard(self._featureService.packs)
+            self.associationCard = AssociationCard(self._featureService)
             softwareCards.append(self.associationCard)
         softwareCards.extend([
             self.commandLineToolCard,
@@ -481,6 +482,10 @@ class SettingPage(QWidget):
             self.tr("查看详情"), FluentIcon.IOT, self.tr("功能包"),
             self.tr("管理已安装的功能包"),
         )
+        self.loadSettingsButton = PushButton(self.tr("加载全部功能包设置"), self.packInfoCard)
+        addCardWidget(self.packInfoCard, self.loadSettingsButton, spacing=8)
+        self.loadSettingsButton.setVisible(self._featureService.hasPendingPacks())
+        self.loadSettingsButton.clicked.connect(self._loadPackSettings)
         self.aboutCard = PrimaryPushSettingCard(
             self.tr("检查更新"), FluentIcon.INFO, self.tr("关于"),
             f"© Copyright {YEAR}, {AUTHOR}. Version {VERSION}",
@@ -499,8 +504,18 @@ class SettingPage(QWidget):
         self.addSettingGroup(self.aboutGroup)
 
     def _initPackGroup(self, pack) -> None:
+        self._shownPacks.add(pack.packId)
         for group in pack.config.settingGroups(self.container):
             self.addSettingGroup(group)
+
+    def _loadPackSettings(self) -> None:
+        self._featureService.loadSettings()
+        for pack in self._featureService.packs:
+            if pack.config and pack.packId not in self._shownPacks:
+                self._initPackGroup(pack)
+        self.loadSettingsButton.hide()
+        restoreGroupOrder(self.vBoxLayout, self.aboutGroup.objectName())
+        self.groupNav.refresh()
 
     def _initLayout(self) -> None:
         self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
@@ -692,6 +707,7 @@ class SettingPage(QWidget):
 
     def _onPackInfoClicked(self) -> None:
         from app.view.dialogs.pack_info import PackInfoDialog
+        self._loadPackSettings()
         dialog = PackInfoDialog(self._featureService.packs, self._updateService, self.window())
         dialog.exec()
         dialog.deleteLater()
@@ -727,6 +743,8 @@ class SettingPage(QWidget):
         return self.tr("搜索设置")
 
     def setSearchText(self, text: str) -> None:
+        if text.strip() and not self.loadSettingsButton.isHidden():
+            self._loadPackSettings()
         hasMatch = False
         for group in groupsIn(self.vBoxLayout):
             group.setSearchText(text)

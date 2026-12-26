@@ -133,9 +133,27 @@ async def test_add_link_failing_after_confirm_returns_to_draft(engine, draft, pa
     pack.heldUrls.clear()
 
     await waitUntil(lambda: failures == [A])
+    assert not draft.hasPendingConfirmations()
     assert draft.urls() == [A]
     assert draft.failCount() == 1
     assert engine.taskService.tasks == []
+
+
+async def test_dismiss_waits_for_all_confirmed_links(draft, pack):
+    finished = []
+    draft.confirmationsFinished.connect(lambda: finished.append(draft.urls()))
+    pack.heldUrls.update((A, B))
+    pack.failingUrls.add(B)
+    draft.setUrls([A, B])
+    draft.confirm(autoStart=False)
+    assert draft.hasPendingConfirmations()
+    pack.heldUrls.remove(B)
+    await waitUntil(lambda: draft.urls() == [B])
+    assert draft.hasPendingConfirmations()
+    assert not finished
+    pack.heldUrls.clear()
+    await waitUntil(lambda: not draft.hasPendingConfirmations())
+    assert finished == [[B]]
 
 
 @pytest.mark.parametrize(("autoStart", "status"), [(True, TaskStatus.COMPLETED), (False, TaskStatus.PAUSED)])

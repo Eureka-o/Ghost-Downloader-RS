@@ -5,7 +5,7 @@ from collections.abc import Callable
 from functools import cached_property
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, QUrl, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QUrl, QTimer, Signal, Qt
 from PySide6.QtGui import QColor, QIcon, QDesktopServices, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -21,13 +21,11 @@ from app.config.cfg import CloseMode, cfg
 from app.config.constants import DONATE_URL, FEEDBACK_URL
 from app.config.paths import APP_DATA_DIR
 from app.platform.desktop import raiseWindow, revealInFolder
-from app.services.task_draft import TaskDraft
 from app.i18n import toLocalizedError
 from app.models.task import TaskError, TaskOptions, TaskStatus
 from app.signal_bus import signalBus
 from app.services.update_service import UpdateState
 from app.view.components.labels import IconBodyLabel
-from app.view.pages.task_page import TaskPage
 
 if sys.platform == "darwin":
     import Cocoa
@@ -81,6 +79,7 @@ class DropOverlay(QWidget):
 
 
 class MainWindow(MSFluentWindow):
+    draftDismissed = Signal()
 
     def __init__(
         self,
@@ -96,6 +95,7 @@ class MainWindow(MSFluentWindow):
         parent: QWidget | None = None,
     ) -> None:
         self._isGeometryRestored = False
+        self._hasSetupPacks = False
         self._isBackgroundEffectDirty = False
         self._macVisualEffectView = None
         self.searchEdit = None
@@ -116,7 +116,6 @@ class MainWindow(MSFluentWindow):
         self._pages: dict[str, QWidget] = {}
         self._searchTexts: dict[str, str] = {}
         self._progressToast = None
-        self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
         self.searchEdit = SearchLineEdit(self.titleBar)
 
         self._initWidget()
@@ -153,9 +152,10 @@ class MainWindow(MSFluentWindow):
             routeKey="SettingPage", icon=FluentIcon.SETTING, text=self.tr("设置"),
             onClick=self.showSettings, position=NavigationItemPosition.BOTTOM,
         )
-        self.showTasks()
 
     def setupPacks(self) -> None:
+        if self._hasSetupPacks:
+            return
         for PageClass in self._featureService.pages():
             routeKey = PageClass.__name__
             self.navigationInterface.addItem(
@@ -166,8 +166,10 @@ class MainWindow(MSFluentWindow):
                 ),
                 position=NavigationItemPosition.TOP,
             )
+        self._hasSetupPacks = True
 
     def showTasks(self) -> None:
+        from app.view.pages.task_page import TaskPage
         self._showPage("TaskPage", lambda: TaskPage(
             self._taskService, self._featureService,
             self._categoryService, self._speedMeter, self._plan, parent=self,
@@ -237,8 +239,6 @@ class MainWindow(MSFluentWindow):
             self.searchEdit.selectAll()
 
     def _bind(self) -> None:
-        self._draft.addFailed.connect(self.addTasks, owner=self)
-        self._draft.parseFailed.connect(self._onDraftParseFailed, owner=self)
         cfg.themeChanged.connect(self._setTheme)
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._onSystemColorSchemeChanged)
         self.searchEdit.textChanged.connect(self._onSearchTextChanged)
@@ -267,6 +267,12 @@ class MainWindow(MSFluentWindow):
         self._draftDialog.addParsedTasks(tasks, error)
         self._openDraftDialog()
 
+    def releaseDraftHost(self) -> bool:
+        if self._isGeometryRestored or not self._draftDialog.canRelease:
+            return False
+        self.deleteLater()
+        return True
+
     def _onDraftParseFailed(self, url: str, error: TaskError) -> None:
         self._openDraftDialog()
 
@@ -275,6 +281,7 @@ class MainWindow(MSFluentWindow):
         if dialog.isActive:
             return
         if sys.platform == "darwin":
+            self.setupPacks()
             self.show()
             raiseWindow(self)
             dialog.showMask()
@@ -289,11 +296,17 @@ class MainWindow(MSFluentWindow):
 
     @cached_property
     def _draftDialog(self) -> TaskDraftDialog:
+        from app.services.task_draft import TaskDraft
         from app.view.dialogs.task_draft import TaskDraftDialog
-        return TaskDraftDialog(
-            self._draft, self._featureService, self._categoryService,
+        draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
+        draft.addFailed.connect(self.addTasks, owner=self)
+        draft.parseFailed.connect(self._onDraftParseFailed, owner=self)
+        dialog = TaskDraftDialog(
+            draft, self._featureService, self._categoryService,
             parent=self,
         )
+        dialog.dismissed.connect(self.draftDismissed)
+        return dialog
 
     def onPairRequested(self, request: PairRequest) -> None:
         content = self.tr(
@@ -556,6 +569,8 @@ class MainWindow(MSFluentWindow):
         # 主窗口隐藏时 setGeometry 不传给原生窗口，事件循环一跑就被改回，所以在首次显示前设置
         if visible and not self._isGeometryRestored:
             self._isGeometryRestored = True
+            if not self._pages:
+                self.showTasks()
             rect = QRect(*cfg.geometry.value)
             if rect.isValid() and QApplication.screenAt(rect.center()) is not None:
                 self.setGeometry(rect)

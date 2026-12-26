@@ -84,7 +84,7 @@ class RemoteFile:
     lastModified: str = ""
     contentType: str = ""
 
-    def matchType(self, suffixes: set[str], contentTypes: set[str]) -> bool:
+    def matchType(self, suffixes: set[str] | tuple[str, ...], contentTypes: set[str] | tuple[str, ...]) -> bool:
         suffix = Path(self.name).suffix.lower()
         if suffix and suffix not in WEB_PAGE_SUFFIXES:
             return suffix in suffixes

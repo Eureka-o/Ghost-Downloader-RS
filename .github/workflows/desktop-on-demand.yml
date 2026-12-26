@@ -1,0 +1,171 @@
+name: Desktop On-Demand Packs (Windows x64)
+
+on:
+  push:
+    branches:
+      - desktop/on-demand-packs
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    if: ${{ github.repository == 'Eureka-o/Ghost-Downloader-RS' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PORTABLE_DIR: dist/Ghost-Downloader-3.dist
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.13.0'
+
+      - name: Set up locked build and test dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv python install 3.13
+          uv sync --locked
+
+      - name: Build Windows sysio C extension
+        run: uv run --no-sync python scripts/build_sysio.py
+
+      - name: Run offline tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          New-Item -ItemType Directory -Path GhostDownloader -Force | Out-Null
+          uv run --offline --no-sync python -m pytest -q -m 'not network'
+
+      - name: Build standalone desktop app
+        run: uv run --no-sync python scripts/deploy.py
+
+      - name: Build x64 updater and ghd
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $updaterBuild = Join-Path $env:RUNNER_TEMP build-updater
+          $ghdBuild = Join-Path $env:RUNNER_TEMP build-ghd
+          cmake -S tools/updater -B $updaterBuild -A x64
+          cmake --build $updaterBuild --config Release
+          Copy-Item "$updaterBuild/Release/updater.exe" $env:PORTABLE_DIR
+
+          cmake -S tools/ghd -B $ghdBuild -A x64
+          cmake --build $ghdBuild --config Release
+          New-Item -ItemType Directory -Force "$env:PORTABLE_DIR/bin" | Out-Null
+          Copy-Item "$ghdBuild/Release/ghd.exe" "$env:PORTABLE_DIR/bin"
+
+      - name: Add verified HDiffPatch runtime
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP hdiffpatch.zip
+          $extracted = Join-Path $env:RUNNER_TEMP hdiffpatch
+          $expectedHash = '77f141386e5d8f785c1c846e10fbbc19b6c05aa00e3f59cc44670fb3f0e2ae94'
+          Invoke-WebRequest -Uri 'https://github.com/sisong/HDiffPatch/releases/download/v5.1.3/hdiffpatch_v5.1.3_bin_windows64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw 'HDiffPatch archive SHA256 mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+          Copy-Item "$extracted/windows64/hpatchz.exe" $env:PORTABLE_DIR
+
+      - name: Check the compiled app in an isolated portable directory
+        timeout-minutes: 3
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $testDir = Join-Path $env:RUNNER_TEMP ghost-smoke
+          Copy-Item -LiteralPath $env:PORTABLE_DIR -Destination $testDir -Recurse
+          $data = New-Item -ItemType Directory -Path "$testDir/GhostDownloader"
+          @{
+            Software = @{ CheckUpdateAtStartUp = $false; ClipboardListener = $false }
+            Browser = @{ EnableBrowserExtension = $false }
+            ED2k = @{ ShouldRefreshLists = $false }
+            BitTorrent = @{ AutoRefreshWebTrackers = $false }
+          } | ConvertTo-Json | Set-Content "$data/UserConfig.json" -Encoding utf8
+          $process = Start-Process "$testDir/Ghost-Downloader-3.exe" -ArgumentList '--silence' -WorkingDirectory $testDir -PassThru -WindowStyle Hidden
+          try {
+            $log = "$data/GhostDownloader.log"
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($process.HasExited) { throw "Startup failed with exit code $($process.ExitCode)." }
+              if ((Test-Path $log) -and (Select-String -Path $log -Pattern '加载 FeaturePack: huggingface_pack' -Quiet)) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            $tasks = & "$testDir/bin/ghd.exe" tasks | ConvertFrom-Json
+            if ($null -eq $tasks.result -or $tasks.result.Count -ne 0) { throw 'Expected a clean portable profile.' }
+            $expected = @('http_pack', 'github_pack', 'huggingface_pack')
+            $loaded = @(Select-String -Path $log -Pattern '加载 FeaturePack: (\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+            if (Compare-Object $expected $loaded) { throw "Unexpected startup packs: $loaded" }
+            $probe = & "$testDir/bin/ghd.exe" probe 'ed2k://|file|sample.bin|1024|0123456789ABCDEF0123456789ABCDEF|/' | ConvertFrom-Json
+            if ($probe.result.fileSize -ne 1024 -or $probe.result.name -ne 'sample.bin') { throw 'Probe failed.' }
+            $loaded = @(Select-String -Path $log -Pattern '加载 FeaturePack: (\w+)' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+            if (Compare-Object ($expected + 'ed2k_pack') $loaded) { throw "Unexpected probe packs: $loaded" }
+            "Startup and offline probe passed. Loaded packs: $loaded"
+          } finally {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            if (Test-Path $log) { Get-Content $log -Tail 30 }
+          }
+
+      - name: Verify and archive portable build
+        id: package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $expectedPacks = @(
+            'arxiv_pack', 'bili_pack', 'bittorrent_pack', 'ed2k_pack', 'ffmpeg_pack',
+            'ftp_pack', 'github_pack', 'http_pack', 'huggingface_pack', 'm3u8_pack',
+            'wrapped_link_pack', 'yt_dlp_pack', 'zip_pack'
+          )
+          $actualPacks = @(Get-ChildItem "$env:PORTABLE_DIR/features" -Directory | Select-Object -ExpandProperty Name)
+          if ($actualPacks.Count -ne $expectedPacks.Count -or (Compare-Object $expectedPacks $actualPacks)) {
+            throw "Unexpected bundled packs: $($actualPacks -join ', ')"
+          }
+
+          $required = @('Ghost-Downloader-3.exe', 'updater.exe', 'hpatchz.exe', 'bin/ghd.exe')
+          $required += $expectedPacks | ForEach-Object { "features/$_/manifest.toml" }
+          foreach ($file in $required) {
+            if (-not (Test-Path -LiteralPath "$env:PORTABLE_DIR/$file" -PathType Leaf)) {
+              throw "Missing portable package file: $file"
+            }
+          }
+          if ((Test-Path -LiteralPath "$env:PORTABLE_DIR/GhostDownloader") -or
+              (Get-ChildItem $env:PORTABLE_DIR -Filter UserConfig.json -File -Recurse -Force)) {
+            throw 'User data found in portable package staging.'
+          }
+
+          $version = uv run --offline --no-sync python -c "from app.config.constants import VERSION; print(VERSION)"
+          $name = "Ghost-Downloader-v$version-on-demand-Windows-x86_64"
+          Copy-Item -LiteralPath LICENSE -Destination $env:PORTABLE_DIR
+          New-Item -ItemType Directory -Path "$env:PORTABLE_DIR/GhostDownloader" | Out-Null
+          @(
+            "Ghost Downloader $version — unofficial Windows build with on-demand packs"
+            "Upstream: https://github.com/XiaoYouChR/Ghost-Downloader-3"
+            "Modified source: https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+            "Built on $([DateTime]::UtcNow.ToString('yyyy-MM-dd')) UTC. See LICENSE for GPL v3."
+            "Keep this folder to use a separate portable profile. Exit any other Ghost instance first."
+            "本版按需加载功能包，优化了后台内存占用。请解压到独立目录，保留本文件夹。"
+            "启动前退出其他 Ghost 实例。使用官方更新可能会替换本版的改动。"
+          ) | Set-Content "$env:PORTABLE_DIR/GhostDownloader/README.txt" -Encoding utf8
+          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Push-Location $env:PORTABLE_DIR
+          7z a -tzip -mx=7 -m0=Deflate $archive '*'
+          Pop-Location
+          7z t $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "zip=$archive" >> $env:GITHUB_OUTPUT
+
+      - name: Upload portable package and SHA256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.zip }}.sha256
+          if-no-files-found: error
+          compression-level: 0

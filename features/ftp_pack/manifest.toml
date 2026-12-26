@@ -3,3 +3,11 @@ entry = "pack.py"
 class = "FtpPack"
 version = "1.2.5"
 gdMinVersion = "4.6.2"
+
+[onDemand]
+id = "ftp"
+capturedLinks = "FTP / FTPS 链接"
+proxySchemes = ["socks4", "socks4a", "socks5", "socks5h"]
+uriAssociation = true
+url = '^ftps?:'
+legacyTypes = ["FtpStep", "FtpTask"]

@@ -4,3 +4,11 @@ class = "YouTubePack"
 dependencies = ["http_pack", "ffmpeg_pack"]
 version = "1.5.2"
 gdMinVersion = "4.5.0"
+
+[onDemand]
+id = "ytdlp"
+capturedLinks = "YouTube 视频"
+proxySchemes = ["http", "socks4", "socks4a", "socks5", "socks5h"]
+hasRuntimes = true
+hosts = ["youtube.com", "youtu.be"]
+legacyTypes = ["YouTubeTask", "YouTubeExtractStep", "YouTubeResourceStep", "YouTubeSubtitleStep", "YouTubeMergeStep", "YouTubeCoverStep"]
