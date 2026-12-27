@@ -1,0 +1,220 @@
+use super::parse::Endpoint;
+use super::{CliError, Result};
+use ghostdl_core::IPC_PROTOCOL_VERSION;
+use ghostdl_core::ipc::{
+    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, default_ipc_pipe_name,
+    encode_ipc_frame, validate_ipc_frame_len,
+};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::time::{Instant, sleep, timeout};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError,
+};
+use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const IPC_TIMEOUT: Duration = Duration::from_secs(10);
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(100);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+impl Endpoint {
+    pub(super) fn name(&self) -> String {
+        if let Some(pipe) = &self.pipe {
+            pipe.clone()
+        } else if let Some(dir) = &self.data_dir {
+            let mut key = DefaultHasher::new();
+            dir.hash(&mut key);
+            format!(r"\\.\pipe\GhostDownloaderRS.Cli.{:016x}", key.finish())
+        } else {
+            default_ipc_pipe_name()
+        }
+    }
+
+    fn start(&self, name: &str) -> Result<()> {
+        let error = || CliError::new("daemon_start", "Could not start the background service.");
+        let exe = std::env::current_exe().map_err(|_| error())?;
+        let mut child = Command::new(exe);
+        child.arg("--silent");
+        if let Some(dir) = &self.data_dir {
+            child
+                .arg("--no-tray")
+                .arg("--pipe")
+                .arg(name)
+                .arg("--data-dir")
+                .arg(dir);
+        }
+        // Nothing from the transfer is passed to the child process invocation.
+        child
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| error())?;
+        Ok(())
+    }
+}
+
+pub(super) struct Client {
+    pipe: NamedPipeClient,
+    next_id: u64,
+}
+
+impl Client {
+    pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let name = endpoint.name();
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut startup = None;
+        let mut previous_missing = false;
+        let pipe = loop {
+            match ClientOptions::new()
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(&name)
+            {
+                Ok(pipe) => break pipe,
+                Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                    if startup.is_none() && previous_missing {
+                        if endpoint.no_start {
+                            return Err(CliError::new(
+                                "daemon_unavailable",
+                                "The background service is not running.",
+                            ));
+                        }
+                        if endpoint.pipe.is_some() && endpoint.data_dir.is_none() {
+                            return Err(CliError::new(
+                                "daemon_unavailable",
+                                "Provide --data-dir to start an isolated background service.",
+                            ));
+                        }
+                        if let Some(guard) = startup_guard(&name)? {
+                            endpoint.start(&name)?;
+                            startup = Some(guard);
+                        }
+                    }
+                    previous_missing = true;
+                }
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    previous_missing = false;
+                }
+                Err(_) => {
+                    return Err(CliError::new(
+                        "daemon_connection",
+                        "Could not open the local IPC pipe.",
+                    ));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(CliError::new(
+                    "daemon_unavailable",
+                    "The background service did not respond in time.",
+                ));
+            }
+            sleep(RETRY_INTERVAL).await;
+        };
+        let mut client = Self { pipe, next_id: 1 };
+        let hello = IpcClientMsg::Hello {
+            client_id: "cli".into(),
+            role: ClientRole::Launcher,
+        };
+        if !matches!(client.request(hello).await?, IpcServerMsg::HelloAck { .. }) {
+            return Err(protocol_error());
+        }
+        Ok(client)
+    }
+
+    pub(super) async fn request(&mut self, command: IpcClientMsg) -> Result<IpcServerMsg> {
+        let limit = match command {
+            IpcClientMsg::ProbeUrl { .. }
+            | IpcClientMsg::ProbeFtp { .. }
+            | IpcClientMsg::ListFiles { .. }
+            | IpcClientMsg::ListArchive { .. }
+            | IpcClientMsg::ListTorrent { .. } => INSPECT_TIMEOUT,
+            _ => IPC_TIMEOUT,
+        };
+        let request_id = self.next_id;
+        self.next_id += 1;
+        let frame = ClientFrame {
+            request_id,
+            version: IPC_PROTOCOL_VERSION,
+            command,
+        };
+        let request = async {
+            let bytes = encode_ipc_frame(&frame).map_err(|_| protocol_error())?;
+            self.pipe
+                .write_all(&bytes)
+                .await
+                .map_err(|_| disconnected())?;
+            self.pipe.flush().await.map_err(|_| disconnected())?;
+            loop {
+                let len = self.pipe.read_u32_le().await.map_err(|_| disconnected())?;
+                let len = validate_ipc_frame_len(len).map_err(|_| protocol_error())?;
+                let mut body = vec![0; len];
+                self.pipe
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|_| disconnected())?;
+                let frame: ServerFrame =
+                    serde_json::from_slice(&body).map_err(|_| protocol_error())?;
+                if frame.version != IPC_PROTOCOL_VERSION {
+                    return Err(protocol_error());
+                }
+                if frame.request_id == Some(request_id) {
+                    return Ok(frame.message);
+                }
+                if frame.request_id.is_some() {
+                    return Err(protocol_error());
+                }
+                if matches!(frame.message, IpcServerMsg::ShuttingDown) {
+                    return Err(disconnected());
+                }
+            }
+        };
+        timeout(limit, request).await.map_err(|_| {
+            CliError::new(
+                "daemon_timeout",
+                "The background service did not finish this request in time.",
+            )
+        })?
+    }
+}
+
+fn startup_guard(pipe: &str) -> Result<Option<OwnedHandle>> {
+    let mut key = DefaultHasher::new();
+    pipe.to_ascii_lowercase().hash(&mut key);
+    let name: Vec<_> = format!(r"Local\GhostDownloaderRS.Cli.Start.{:016x}", key.finish())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Hold a named handle until the daemon is listening. Other CLI processes
+    // racing to start the same endpoint can wait on the pipe instead.
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return Err(CliError::new(
+                "daemon_start",
+                "Could not reserve the local background service startup.",
+            ));
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = OwnedHandle::from_raw_handle(handle);
+        Ok((!exists).then_some(guard))
+    }
+}
+
+pub(super) fn protocol_error() -> CliError {
+    CliError::new(
+        "protocol",
+        "The background service sent an unexpected IPC reply.",
+    )
+}
+
+fn disconnected() -> CliError {
+    CliError::new("daemon_connection", "The local IPC connection closed.")
+}

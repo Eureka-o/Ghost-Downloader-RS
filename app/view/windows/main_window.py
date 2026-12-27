@@ -244,7 +244,8 @@ class MainWindow(MSFluentWindow):
             self.searchEdit.selectAll()
 
     def _bind(self) -> None:
-        self._draft.addFailed.connect(self.addTasks, owner=self)
+        if not getattr(self._taskService, "isRemote", False):
+            self._draft.addFailed.connect(self.addTasks, owner=self)
         self._draft.parseFailed.connect(self._onDraftParseFailed, owner=self)
         cfg.themeChanged.connect(self._setTheme)
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._onSystemColorSchemeChanged)
@@ -303,14 +304,16 @@ class MainWindow(MSFluentWindow):
         return TaskDraftDialog(
             self._draft, self._featureService, self._categoryService,
             parent=self,
+            isRemote=getattr(self._taskService, "isRemote", False),
         )
 
     def onPairRequested(self, request: PairRequest, *, activate: bool = True) -> None:
         content = self.tr(
-            "浏览器扩展正在请求连接到 {0}。\n\n"
-            "来源: {1}\n扩展版本: {2}\n\n"
+            "浏览器扩展正在请求连接到 Ghost Downloader。\n\n"
+            "来源: {0}\n扩展版本: {1}\n\n"
             "仅在你刚刚点击扩展里的\"自动配对\"时允许。"
-        ).format(APP_NAME, request.peerAddress, request.extensionVersion or self.tr("未知"))
+        ).replace("Ghost Downloader", APP_NAME)
+        content = content.format(request.peerAddress, request.extensionVersion or self.tr("未知"))
 
         if not activate:
             from qfluentwidgets import Dialog
@@ -550,6 +553,11 @@ class MainWindow(MSFluentWindow):
             self._refreshSearchEditGeometry()
 
     def closeEvent(self, event) -> None:
+        if self._session is not None and self._session.isExiting:
+            # A daemon shutdown has already saved state. A second interactive
+            # prompt would leave a disconnected Qt process in the background.
+            event.accept()
+            return
         for dialog in self.findChildren(MaskDialogBase):
             if dialog.isVisible():
                 dialog.reject()

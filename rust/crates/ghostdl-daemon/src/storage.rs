@@ -1,4 +1,5 @@
 use crate::win32;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ghostdl_core::config::AppConfig;
 use ghostdl_core::segment::{decode_and_validate_ghd, total_completed_bytes};
 use ghostdl_core::task::{DraftSummary, TaskRecord, TaskStatus};
@@ -9,6 +10,40 @@ use std::path::{Path, PathBuf};
 
 const MAX_GHD_SEGMENTS: usize = 512;
 
+// Keep session headers, signed links and redirect targets out of both the
+// final task JSON and its temporary file. This affects only persistence. IPC
+// and the small .ghd offset map keep their existing wire formats.
+#[derive(Serialize, Deserialize)]
+struct ProtectedRequest {
+    #[serde(rename = "protectedRequestV1")]
+    ciphertext: String,
+}
+
+fn encode_request<T: Serialize>(request: &T, protect: bool) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    if !protect {
+        return Ok(bytes);
+    }
+    let envelope = ProtectedRequest {
+        ciphertext: STANDARD.encode(win32::dpapi_protect(&bytes)?),
+    };
+    serde_json::to_vec(&envelope).map_err(|e| e.to_string())
+}
+
+fn decode_request<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Option<T> {
+    if let Ok(envelope) = serde_json::from_slice::<ProtectedRequest>(raw) {
+        let protected = STANDARD.decode(envelope.ciphertext).ok()?;
+        let plain = win32::dpapi_unprotect(&protected).ok()?;
+        return serde_json::from_slice(&plain).ok();
+    }
+    // Older profiles and ordinary direct links use the unwrapped format.
+    serde_json::from_slice(raw).ok()
+}
+
+fn has_private_url(url: &str) -> bool {
+    url.contains(['?', '@', '#'])
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SecretStorePayload {
     #[serde(default)]
@@ -18,6 +53,7 @@ struct SecretStorePayload {
 #[derive(Clone, Debug)]
 pub struct Storage {
     root: PathBuf,
+    profile_paths:bool,
 }
 
 impl Storage {
@@ -36,7 +72,20 @@ impl Storage {
             .map_err(|e| format!("create tasks dir failed: {e}"))?;
         fs::create_dir_all(root.join("drafts"))
             .map_err(|e| format!("create drafts dir failed: {e}"))?;
-        Ok(Self { root })
+        Ok(Self { root,profile_paths:false })
+    }
+
+    pub fn for_profile(profile:&crate::portable::LaunchProfile)->Result<Self,String>{
+        let mut storage=Self::open(profile.data_dir.clone())?;
+        storage.profile_paths=profile.instance_id.is_some();
+        Ok(storage)
+    }
+
+    fn encode_paths<'a,T:Clone>(&self, item:&'a T, encode:fn(&Path,&mut T)->Result<(),crate::portable::PortableError>)->Result<std::borrow::Cow<'a,T>,String>{
+        if !self.profile_paths{return Ok(std::borrow::Cow::Borrowed(item));}
+        let mut stored=item.clone();
+        encode(&self.root,&mut stored).map_err(|e|e.to_string())?;
+        Ok(std::borrow::Cow::Owned(stored))
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -91,10 +140,15 @@ impl Storage {
                 if raw_schema != Some(ghostdl_core::config::CONFIG_SCHEMA_VERSION as u64) {
                     changed = true;
                 }
-                AppConfig::from_json_with_migration(&bytes).unwrap_or_default()
+                AppConfig::from_json_with_migration(&bytes)
+                    .map_err(|_| "配置文件格式无效，请检查 config.json，原文件已保留".to_string())?
             }
-            Err(_) => AppConfig::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+            Err(error) => return Err(format!("无法读取配置文件，原文件已保留: {error}")),
         };
+        if self.profile_paths{
+            crate::portable::decode_config_paths(&self.root,&mut cfg).map_err(|e|e.to_string())?;
+        }
         cfg.normalize();
 
         if cfg.browser.pair_token.trim().len() < 22 {
@@ -115,7 +169,8 @@ impl Storage {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(config)
+        let stored=self.encode_paths(config,crate::portable::encode_config_paths)?;
+        let bytes = serde_json::to_vec_pretty(stored.as_ref())
             .map_err(|e| format!("serialize config failed: {e}"))?;
         atomic_write_bytes(&self.config_path(), &bytes)
     }
@@ -143,7 +198,13 @@ impl Storage {
     }
 
     pub fn save_task(&self, record: &TaskRecord) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(record)
+        let protect = record.options.ftp_login.is_some() || !record.headers.is_empty()
+            || record.options.media.as_ref().and_then(|m|m.audio_url.as_deref()).is_some_and(has_private_url)
+            || record.options.torrent.as_ref().is_some_and(|t| !t.trackers.is_empty())
+            || has_private_url(&record.source_url)
+            || record.resolved_url.as_deref().is_some_and(has_private_url);
+        let stored=self.encode_paths(record,crate::portable::encode_task_paths)?;
+        let bytes = encode_request(stored.as_ref(), protect)
             .map_err(|e| format!("serialize task {} failed: {e}", record.task_id))?;
         atomic_write_bytes(&self.task_path(&record.task_id), &bytes)
     }
@@ -165,10 +226,11 @@ impl Storage {
             let Ok(raw) = fs::read(&path) else {
                 continue;
             };
-            let Ok(mut record) = serde_json::from_slice::<TaskRecord>(&raw) else {
+            let Some(mut record) = decode_request::<TaskRecord>(&raw) else {
                 continue;
             };
 
+            if self.profile_paths && crate::portable::decode_task_paths(&self.root,&mut record).is_err(){continue;}
             let mut dirty = false;
             match record.status {
                 TaskStatus::Running
@@ -208,7 +270,9 @@ impl Storage {
             // Recompute received_bytes from validated .ghd sidecar when not completed.
             if record.status != TaskStatus::Completed {
                 if let Some(expected_size) = record.file_size {
-                    if record.supports_range && record.progress_path.exists() {
+                    // Even a sequential 200 response can reuse acknowledged
+                    // bytes from disk when a server ignores Range.
+                    if record.progress_path.exists() {
                         match fs::read(&record.progress_path) {
                             Ok(bytes) => {
                                 match decode_and_validate_ghd(
@@ -216,7 +280,9 @@ impl Storage {
                                     expected_size,
                                     MAX_GHD_SEGMENTS,
                                 ) {
-                                    Ok(segs) if record.partial_path.exists() => {
+                                    Ok(segs) if fs::metadata(&record.partial_path).is_ok_and(|meta| {
+                                        segs.iter().all(|s| s.completed() == 0 || s.pos <= meta.len())
+                                    }) => {
                                         let completed = total_completed_bytes(&segs);
                                         if record.received_bytes != completed {
                                             record.received_bytes = completed;
@@ -256,7 +322,8 @@ impl Storage {
     }
 
     pub fn save_draft(&self, draft: &DraftSummary) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(draft)
+        let stored=self.encode_paths(draft,crate::portable::encode_draft_paths)?;
+        let bytes = encode_request(stored.as_ref(), !draft.headers.is_empty() || has_private_url(&draft.url))
             .map_err(|e| format!("serialize draft {} failed: {e}", draft.draft_id))?;
         atomic_write_bytes(&self.draft_path(&draft.draft_id), &bytes)
     }
@@ -275,10 +342,11 @@ impl Storage {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = fs::read(&path) {
-                if let Ok(draft) = serde_json::from_slice::<DraftSummary>(&raw) {
-                    drafts.push(draft);
-                }
+            if let Ok(raw) = fs::read(&path)
+                && let Some(mut draft) = decode_request::<DraftSummary>(&raw)
+                && (!self.profile_paths || crate::portable::decode_draft_paths(&self.root,&mut draft).is_ok())
+            {
+                drafts.push(draft);
             }
         }
         drafts.sort_by(|a, b| b.created_at.cmp(&a.created_at));

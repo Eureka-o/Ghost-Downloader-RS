@@ -35,6 +35,8 @@ class DraftCard(QWidget):
         coroutineRunner: CoroutineRunner,
         probeConflict: Callable[[Task], str | None],
         parent: QWidget | None = None,
+        *,
+        reason: str = "",
     ):
         super().__init__(parent)
         self._task = task
@@ -54,6 +56,13 @@ class DraftCard(QWidget):
 
         self._initWidget()
         self._initLayout()
+        if reason:
+            self.reasonLabel = ElidedLabel(reason, self)
+            self.reasonLabel.setTextFormat(Qt.TextFormat.PlainText)
+            self.reasonLabel.setTextColor(QColor(157, 93, 0), QColor(255, 203, 107))
+            self.reasonLabel.setMaximumWidth(260)
+            setFont(self.reasonLabel, 12)
+            self.layout().addWidget(self.reasonLabel)
         self.layout().addWidget(self.editButton)
         self.layout().addWidget(self.categoryButton)
         self._bind()

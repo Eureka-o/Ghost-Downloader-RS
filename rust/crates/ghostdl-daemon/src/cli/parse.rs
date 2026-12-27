@@ -1,0 +1,427 @@
+use super::{CliError, Result};
+use ghostdl_core::task::{FtpLogin, TaskStatus};
+use reqwest::header::{HeaderName, HeaderValue};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MAX_INPUTS: usize = 256;
+const MAX_ARG: usize = 16_384;
+const MAX_ARGUMENTS: usize = 512;
+const MAX_LOGIN: u64 = 8192;
+const MAX_HEADERS: usize = 32;
+const MAX_HEADER_BYTES: usize = 16_384;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Verb {
+    Add,
+    Probe,
+    Tasks,
+    Task,
+    Pause,
+    Start,
+    Remove,
+    Wait,
+    RpcStatus,
+}
+
+impl Verb {
+    fn parse(arg: &str) -> Option<Self> {
+        Some(match arg {
+            "add" => Self::Add,
+            "probe" => Self::Probe,
+            "tasks" => Self::Tasks,
+            "task" => Self::Task,
+            "pause" => Self::Pause,
+            "start" => Self::Start,
+            "remove" => Self::Remove,
+            "wait" => Self::Wait,
+            "rpc-status" => Self::RpcStatus,
+            _ => return None,
+        })
+    }
+
+    fn is_transfer(self) -> bool {
+        matches!(self, Self::Add | Self::Probe)
+    }
+
+    fn usage(self) -> &'static str {
+        match self {
+            Self::Add => {
+                "add URL... [-o FOLDER] [--name NAME] [--select INDEXES] [-H HEADER] [--conflict keep|overwrite] [--archive|--files] [--ftp-login-stdin]"
+            }
+            Self::Probe => "probe URL [-H HEADER] [--archive|--files] [--ftp-login-stdin]",
+            Self::Tasks => "tasks [-s STATUS]",
+            Self::Task => "task TASK_ID",
+            Self::Pause => "pause TASK_ID...",
+            Self::Start => "start TASK_ID...",
+            Self::Remove => "remove TASK_ID... [--delete-files]",
+            Self::Wait => "wait TASK_ID... [--timeout SECONDS]",
+            Self::RpcStatus => "rpc-status",
+        }
+    }
+}
+
+pub(super) enum Invocation {
+    Text(String),
+    Request(Request),
+}
+
+#[derive(Default)]
+pub(super) struct Endpoint {
+    pub pipe: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    pub no_start: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub folder: Option<PathBuf>,
+    pub name: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub select: Option<Vec<usize>>,
+    pub overwrite: bool,
+    pub archive: bool,
+    pub files: bool,
+    pub ftp_stdin: bool,
+    pub ftp_login: Option<FtpLogin>,
+}
+
+pub(super) struct Request {
+    pub verb: Verb,
+    pub operands: Vec<String>,
+    pub endpoint: Endpoint,
+    pub transfer: Transfer,
+    pub status: Option<TaskStatus>,
+    pub delete_files: bool,
+    pub wait_timeout: Option<Duration>,
+}
+
+impl Request {
+    pub fn read_login(&mut self) -> Result<()> {
+        if !self.transfer.ftp_stdin {
+            return Ok(());
+        }
+        let input = io::stdin();
+        if input.is_terminal() {
+            return Err(CliError::usage("Redirect a JSON FTP login into stdin."));
+        }
+        let mut bytes = Vec::new();
+        input
+            .lock()
+            .take(MAX_LOGIN + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CliError::usage("Could not read an FTP login from stdin."))?;
+        let login = decode_login(&bytes);
+        bytes.fill(0);
+        self.transfer.ftp_login = Some(login?);
+        Ok(())
+    }
+}
+
+fn decode_login(bytes: &[u8]) -> Result<FtpLogin> {
+    let invalid =
+        || CliError::usage("Expected an FTP username and password as a JSON object on stdin.");
+    if bytes.len() as u64 > MAX_LOGIN {
+        return Err(invalid());
+    }
+    let login: FtpLogin =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .map_err(|_| invalid())?;
+    if login.username.trim().is_empty()
+        || login.username.len() + login.password.len() > 2048
+        || login
+            .username
+            .chars()
+            .chain(login.password.chars())
+            .any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    Ok(login)
+}
+
+pub(super) fn parse(args: &[String]) -> Option<Result<Invocation>> {
+    let (first, tail) = args.split_first()?;
+    match first.as_str() {
+        "help" => Some(match tail {
+            [] => Ok(Invocation::Text(help(None))),
+            [verb] => Verb::parse(verb)
+                .map(|verb| Invocation::Text(help(Some(verb))))
+                .ok_or_else(|| CliError::usage("Unknown help topic. Run Ghost-Downloader-RS.exe help.")),
+            _ => Err(CliError::usage("Use Ghost-Downloader-RS.exe help [COMMAND].")),
+        }),
+        "version" => Some(if tail.is_empty() {
+            Ok(Invocation::Text(format!(
+                "Ghost Downloader RS {}",
+                ghostdl_core::APP_VERSION
+            )))
+        } else {
+            Err(CliError::usage("Use Ghost-Downloader-RS.exe version."))
+        }),
+        first => Verb::parse(first).map(|verb| parse_request(verb, tail)),
+    }
+}
+
+fn parse_request(verb: Verb, args: &[String]) -> Result<Invocation> {
+    if args.len() > MAX_ARGUMENTS
+        || args
+            .iter()
+            .any(|arg| arg.len() > MAX_ARG || arg.contains('\0'))
+    {
+        return Err(CliError::usage(
+            "The command line exceeds the argument limits.",
+        ));
+    }
+    let mut request = Request {
+        verb,
+        operands: Vec::new(),
+        endpoint: Endpoint::default(),
+        transfer: Transfer::default(),
+        status: None,
+        delete_files: false,
+        wait_timeout: None,
+    };
+    let mut args = args.iter().map(String::as_str);
+    let mut options = true;
+    let mut seen = BTreeSet::new();
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') {
+            request.operands.push(arg.to_owned());
+            continue;
+        }
+        let (name, joined) = arg
+            .split_once('=')
+            .map_or((arg, None), |(name, value)| (name, Some(value)));
+        let name = match name {
+            "-o" => "--folder",
+            "-H" => "--header",
+            "-s" => "--status",
+            "-h" => "--help",
+            name => name,
+        };
+        if name != "--header" && !seen.insert(name) {
+            return Err(CliError::usage("An option was specified more than once."));
+        }
+        let mut value = || {
+            joined
+                .or_else(|| args.next().filter(|value| !value.starts_with('-')))
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| CliError::usage("An option is missing its value."))
+        };
+        match name {
+            "--help" if joined.is_none() => return Ok(Invocation::Text(help(Some(verb)))),
+            "--pipe" => request.endpoint.pipe = Some(pipe_name(value()?)?),
+            "--data-dir" => request.endpoint.data_dir = Some(absolute_path(value()?)?),
+            "--no-start" if joined.is_none() => request.endpoint.no_start = true,
+            "--folder" if verb == Verb::Add => {
+                request.transfer.folder = Some(absolute_path(value()?)?)
+            }
+            "--name" if verb == Verb::Add => {
+                let name = value()?.trim();
+                if name.is_empty()
+                    || name.chars().any(char::is_control)
+                    || name.contains(['/', '\\', ':'])
+                {
+                    return Err(CliError::usage("Use a plain file name with --name."));
+                }
+                request.transfer.name = Some(name.to_owned());
+            }
+            "--select" if verb == Verb::Add => request.transfer.select = Some(selection(value()?)?),
+            "--conflict" if verb == Verb::Add => {
+                request.transfer.overwrite = match value()? {
+                    "keep" => false,
+                    "overwrite" => true,
+                    _ => return Err(CliError::usage("Use keep or overwrite with --conflict.")),
+                };
+            }
+            "--header" if verb.is_transfer() => header(&mut request.transfer.headers, value()?)?,
+            "--archive" if verb.is_transfer() && joined.is_none() => {
+                request.transfer.archive = true
+            }
+            "--files" if verb.is_transfer() && joined.is_none() => request.transfer.files = true,
+            "--ftp-login-stdin" if verb.is_transfer() && joined.is_none() => {
+                request.transfer.ftp_stdin = true
+            }
+            "--status" if verb == Verb::Tasks => {
+                request.status = Some(
+                    serde_json::from_value(serde_json::Value::String(value()?.to_owned()))
+                        .map_err(|_| {
+                            CliError::usage("Unknown task status. Run Ghost-Downloader-RS.exe tasks --help.")
+                        })?,
+                );
+            }
+            "--delete-files" if verb == Verb::Remove && joined.is_none() => {
+                request.delete_files = true
+            }
+            "--timeout" if verb == Verb::Wait => {
+                let seconds = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| (1..=604_800).contains(seconds))
+                    .ok_or_else(|| {
+                        CliError::usage("Provide a timeout in seconds from 1 to 604800.")
+                    })?;
+                request.wait_timeout = Some(Duration::from_secs(seconds));
+            }
+            _ => {
+                return Err(CliError::usage(
+                    "Unknown option for this command. Run Ghost-Downloader-RS.exe help.",
+                ));
+            }
+        }
+    }
+    validate(&request)?;
+    Ok(Invocation::Request(request))
+}
+
+fn validate(request: &Request) -> Result<()> {
+    let count = request.operands.len();
+    let valid_count = match request.verb {
+        Verb::Probe | Verb::Task => count == 1,
+        Verb::Tasks | Verb::RpcStatus => count == 0,
+        _ => (1..=MAX_INPUTS).contains(&count),
+    };
+    if !valid_count {
+        return Err(CliError::usage(
+            "Incorrect number of arguments. Run Ghost-Downloader-RS.exe help.",
+        ));
+    }
+    if request.verb.is_transfer() {
+        let t = &request.transfer;
+        if count > 1 && (t.name.is_some() || t.select.is_some() || t.ftp_stdin) {
+            return Err(CliError::usage(
+                "--name, --select, and --ftp-login-stdin require one URL.",
+            ));
+        }
+        if t.archive && t.files {
+            return Err(CliError::usage("Choose either --archive or --files."));
+        }
+    } else if request.operands.iter().any(|id| !valid_task_id(id)) {
+        return Err(CliError::usage("Provide task IDs returned by Ghost Downloader RS."));
+    }
+    Ok(())
+}
+
+pub(super) fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+pub(super) fn absolute_path(raw: impl AsRef<Path>) -> Result<PathBuf> {
+    let path = std::path::absolute(raw)
+        .map_err(|_| CliError::usage("Could not resolve an absolute path."))?;
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| byte < 0x20)
+    {
+        return Err(CliError::usage("The path contains invalid characters."));
+    }
+    Ok(path)
+}
+
+const PIPE_PREFIX: &str = r"\\.\pipe\";
+
+fn pipe_name(value: &str) -> Result<String> {
+    let local = value.strip_prefix(PIPE_PREFIX).unwrap_or(value);
+    if local.is_empty()
+        || local.len() > 200
+        || !local
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(CliError::usage(
+            "Use a local Windows named pipe with --pipe.",
+        ));
+    }
+    Ok(format!("{PIPE_PREFIX}{local}"))
+}
+
+fn header(headers: &mut BTreeMap<String, String>, line: &str) -> Result<()> {
+    let invalid = || CliError::usage("Use -H with a valid HTTP header in NAME: VALUE form.");
+    let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+    let name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| invalid())?;
+    let name = name.as_str();
+    let value = value.trim();
+    HeaderValue::from_str(value).map_err(|_| invalid())?;
+    if matches!(
+        name,
+        "host"
+            | "proxy-authorization"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "range"
+            | "if-range"
+            | "accept-encoding"
+    ) {
+        return Err(CliError::usage("This HTTP header is managed by Ghost Downloader RS."));
+    }
+    headers.insert(name.to_owned(), value.to_owned());
+    if headers.len() > MAX_HEADERS
+        || headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            > MAX_HEADER_BYTES
+    {
+        return Err(CliError::usage(
+            "The request headers exceed the size limit.",
+        ));
+    }
+    Ok(())
+}
+
+fn selection(raw: &str) -> Result<Vec<usize>> {
+    let invalid =
+        || CliError::usage("Use comma-separated zero-based indexes from probe with --select.");
+    let mut indexes = BTreeSet::new();
+    let mut order = Vec::new();
+    for field in raw.split(',') {
+        if field.is_empty() || !field.trim().bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let index = field.trim().parse::<usize>().map_err(|_| invalid())?;
+        if indexes.insert(index) {
+            order.push(index);
+        }
+        if order.len() > MAX_INPUTS {
+            return Err(CliError::usage("Select at most 256 files per command."));
+        }
+    }
+    Ok(order)
+}
+
+fn help(verb: Option<Verb>) -> String {
+    let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n\n+JSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
+    if let Some(verb) = verb {
+        let details = match verb {
+            Verb::Add | Verb::Probe => {
+                "\n\n+--archive opens a remote ZIP file tree. --files opens a download collection.\n+Repeat -H for HTTP headers. Feed FTP credentials as redirected JSON with --ftp-login-stdin.\n+Indexes from probe are zero-based. Default name conflict policy is keep."
+            }
+            Verb::Tasks => {
+                "\n\nStatuses: waiting, probing, running, pausing, paused, finalizing, completed, failed, canceling."
+            }
+            Verb::Remove => {
+                "\n\nDefault removes only task records. --delete-files also removes task-owned files."
+            }
+            Verb::Wait => "\n\nExit 0 only when all specified tasks complete.",
+            _ => "",
+        };
+        return format!("Ghost-Downloader-RS.exe {}\n\n{shared}{details}", verb.usage());
+    }
+    format!(
+        "Ghost Downloader RS terminal commands\n\n  add          Create and start transfers\n  probe        Inspect a URL or file list\n  tasks        List tasks\n  task         Show a task\n  pause        Pause tasks\n  start        Resume paused or failed tasks\n  remove       Remove tasks\n  wait         Wait for terminal task states\n  rpc-status   Show aria2 RPC state\n  help         Show help for a command\n  version      Print the version\n\n{shared}"
+    )
+}

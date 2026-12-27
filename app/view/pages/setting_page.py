@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import sys
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QStackedLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -17,9 +17,12 @@ from app.view.components.scroll_area import FastScrollArea, PAGE_MARGIN
 from app.config.cfg import NoticeStyle, canShowPopup, cfg
 from app.i18n import toLanguageText, toLocalizedError
 from app.models.task import toTaskError
+from app.rs_bridge.protocol import (
+    cmdAssociations, cmdConfigureRpc, cmdRpcStatus, cmdStorageStatus, cmdSwitchStorage,
+)
 from app.services.port_listener import ListenStatus
 from app.config.constants import (
-    AUTHOR, AUTHOR_URL, CHROME_WEBSTORE_URL, EDGE_ADDONS_URL,
+    APP_NAME, AUTHOR, AUTHOR_URL, CHROME_WEBSTORE_URL, EDGE_ADDONS_URL,
     FEEDBACK_URL, FIREFOX_ADDONS_URL, VERSION, YEAR,
 )
 from app.view.components.category_settings import CategoryRulesCard
@@ -122,6 +125,16 @@ class SettingPage(QWidget):
         self._taskService = taskService
         self._updateService = updateService
         self._isRemote = bool(getattr(taskService, "isRemote", False))
+        self._ipc = (
+            getattr(taskService, "_ipc", None)
+            or getattr(browserService, "_ipc", None)
+            or getattr(featureService, "_ipc", None)
+        )
+        self._hydratingUrlScheme = False
+        self._hydratingRpc = False
+        self._storagePortable = False
+        self._storageSwitchable = False
+        self._storageDirectory = ""
 
         self.scrollArea = FastScrollArea(self)
         self.container = QWidget(self.scrollArea)
@@ -142,14 +155,11 @@ class SettingPage(QWidget):
             self._initGeneralGroup,
             self._initNetworkGroup,
             self._initBrowserGroup,
-        ]
-        if not self._isRemote:
-            steps.append(self._initAria2Group)
-        steps.extend([
+            self._initAria2Group,
             self._initPersonalGroup,
             self._initSoftwareGroup,
             self._initAboutGroup,
-        ])
+        ]
         for pack in self._featureService.packs:
             if pack.config:
                 steps.append(lambda p=pack: self._initPackGroup(p))
@@ -191,16 +201,27 @@ class SettingPage(QWidget):
         generalCards = [
             RangeSettingCard(cfg.maxTaskNum, FluentIcon.TRAIN, self.tr("最大任务数"),
                              self.tr("最多能同时进行的任务数量")),
-            RangeSettingCard(cfg.preBlockNum, FluentIcon.CLOUD, self.tr("预分配线程数"),
-                             self.tr("线程越多，下载越快。线程数越高，触发站点限流的概率越大")),
-            SwitchSettingCard(FluentIcon.SPEED_HIGH, self.tr("自动提速"),
-                              self.tr("实时检测各线程效率并自动增加线程数以提高下载速度"),
-                              cfg.autoSpeedUp),
-            SpinBoxSettingCard(FluentIcon.LIBRARY, self.tr("最小再分配大小"),
-                               self.tr("每线程剩余量大于此值时, 有线程完成或自动提速条件满足会触发重新分配"),
-                               " KB", cfg.maxReassignSize, singleStep=64),
-            self.speedLimitationCard,
         ]
+        if self._isRemote:
+            generalCards.extend(self._connectionCards())
+        else:
+            generalCards.extend([
+                RangeSettingCard(cfg.preBlockNum, FluentIcon.CLOUD, self.tr("预分配线程数"),
+                                 self.tr("线程越多，下载越快。线程数越高，触发站点限流的概率越大")),
+                SwitchSettingCard(FluentIcon.SPEED_HIGH, self.tr("自动提速"),
+                                  self.tr("实时检测各线程效率并自动增加线程数以提高下载速度"),
+                                  cfg.autoSpeedUp),
+            ])
+        generalCards.extend([
+            SpinBoxSettingCard(
+                FluentIcon.LIBRARY, self.tr("最小再分配大小"),
+                self.tr("最小分块大小（minSegmentBytes）；自动模式结合文件大小与该值从 1 智能调用至单任务上限")
+                if self._isRemote else
+                self.tr("每线程剩余量大于此值时, 有线程完成或自动提速条件满足会触发重新分配"),
+                " KB", cfg.maxReassignSize, singleStep=64,
+            ),
+            self.speedLimitationCard,
+        ])
         if not self._isRemote:
             generalCards.append(
                 SwitchSettingCard(FluentIcon.HISTORY, self.tr("保留文件修改时间"),
@@ -228,6 +249,31 @@ class SettingPage(QWidget):
             )
         self.generalGroup.addSettingCards(generalCards)
         self.addSettingGroup(self.generalGroup)
+
+    def _connectionCards(self) -> list[SettingCard]:
+        autoCard = SwitchSettingCard(
+            FluentIcon.SPEED_HIGH, self.tr("自动调节并发连接数"),
+            self.tr("默认开启，按文件大小和最小分块大小从 1 智能调用至单任务上限。\n"
+                    "关闭后使用固定目标，仍受文件大小和最小分块限制。"),
+            cfg.autoSpeedUp,
+        )
+        initialCard = RangeSettingCard(
+            cfg.preBlockNum, FluentIcon.CLOUD, self.tr("新任务默认连接数"),
+            self.tr("手动模式的固定目标；自动模式仍会结合文件大小和最小分块从 1 智能调节。"),
+        )
+        maxCard = SpinBoxSettingCard(
+            FluentIcon.LIBRARY, self.tr("单任务连接上限"),
+            self.tr("单个任务最多可使用的连接数；调低时会自动限制默认连接数上限。"),
+            configItem=cfg.maxWorkers, singleStep=1,
+        )
+        globalCard = SpinBoxSettingCard(
+            FluentIcon.CONNECT, self.tr("全局连接预算"),
+            self.tr("所有下载任务共享的连接数，至少等于单任务连接上限。"),
+            configItem=cfg.maxGlobalWorkers, singleStep=1,
+        )
+        maxCard.spinBox.editingFinished.connect(lambda: cfg.set(cfg.maxWorkers, maxCard.spinBox.value()))
+        globalCard.spinBox.editingFinished.connect(lambda: cfg.set(cfg.maxGlobalWorkers, globalCard.spinBox.value()))
+        return [autoCard, initialCard, maxCard, globalCard]
 
     def _initNetworkGroup(self) -> None:
         self.networkGroup = CollapsibleSettingCardGroup(self.tr("网络设置"), "network", self.container)
@@ -305,7 +351,7 @@ class SettingPage(QWidget):
         self.browserPortCard.setEnabled(not cfg.shouldAutoSelectBrowserPort.value)
 
         browserCards = [self.browserEnableCard]
-        if sys.platform != "darwin" and not self._isRemote:
+        if sys.platform != "darwin":
             self.urlSchemeCard = SwitchSettingCard(
                 FluentIcon.LINK, self.tr("允许浏览器扩展唤醒"),
                 self.tr("浏览器扩展可通过 ghostdownloader:// 协议启动桌面端"),
@@ -315,6 +361,7 @@ class SettingPage(QWidget):
         browserCards.extend([
             ComboBoxSettingCard(
                 cfg.shouldDraftTakenDownload, FluentIcon.CHAT, self.tr("收到外部任务时"),
+                self.tr("可直接开始浏览器下载，也可先弹窗确认保存位置和文件名。") if self._isRemote else
                 self.tr("浏览器扩展或 Aria2 RPC 发来任务时，按默认设置直接开始，或先弹窗修改保存位置、文件名等选项"),
                 texts=[self.tr("直接开始下载"), self.tr("弹窗确认后再下载")],
             ),
@@ -332,26 +379,28 @@ class SettingPage(QWidget):
         self.aria2EnableCard = SwitchSettingCard(
             FluentIcon.LINK, self.tr("启用 Aria2 RPC 兼容"), self.tr("兼容 Aria2 JSON-RPC 协议，可接收外部工具发送的下载链接"), cfg.isAria2RpcEnabled,
         )
-        self.aria2RpcGroup.addSettingCards([
-            self.aria2EnableCard,
-            SpinBoxSettingCard(
-                FluentIcon.GLOBE, self.tr("监听端口"),
-                self.tr("Aria2 RPC 默认端口为 16800"),
-                configItem=cfg.aria2RpcPort, singleStep=1, division=1,
-            ),
-            LineEditSettingCard(
-                FluentIcon.FINGERPRINT, self.tr("令牌"),
-                self.tr("若设置，客户端需传入 token 才可创建任务"),
-                configItem=cfg.aria2RpcToken,
-                placeholder=self.tr("可选"),
-                isPassword=True,
-            ),
-            SwitchSettingCard(
-                FluentIcon.VPN, self.tr("模拟浏览器指纹"),
-                self.tr("为通过 Aria2 RPC 接收的任务附加浏览器 TLS 指纹与请求头"),
-                cfg.aria2RpcEmulateFingerprint,
-            ),
-        ])
+        self.aria2PortCard = SpinBoxSettingCard(
+            FluentIcon.GLOBE, self.tr("监听端口"),
+            self.tr("Aria2 RPC 默认端口为 16800"),
+            configItem=cfg.aria2RpcPort, singleStep=1, division=1,
+        )
+        self.aria2TokenCard = LineEditSettingCard(
+            FluentIcon.FINGERPRINT, self.tr("令牌"),
+            self.tr("若设置，客户端需传入 token 才可创建任务"),
+            configItem=cfg.aria2RpcToken,
+            placeholder=self.tr("可选"),
+            isPassword=True,
+        )
+        aria2Cards = [self.aria2EnableCard, self.aria2PortCard, self.aria2TokenCard]
+        if not self._isRemote:
+            aria2Cards.append(
+                SwitchSettingCard(
+                    FluentIcon.VPN, self.tr("模拟浏览器指纹"),
+                    self.tr("为通过 Aria2 RPC 接收的任务附加浏览器 TLS 指纹与请求头"),
+                    cfg.aria2RpcEmulateFingerprint,
+                ),
+            )
+        self.aria2RpcGroup.addSettingCards(aria2Cards)
         self.addSettingGroup(self.aria2RpcGroup)
 
     def _initPersonalGroup(self) -> None:
@@ -401,7 +450,7 @@ class SettingPage(QWidget):
                                   self.tr("下载时在菜单栏图标旁显示当前速度"),
                                   cfg.shouldShowMenuBarSpeed),
             ])
-        elif not self._isRemote:
+        else:
             personalCards.append(
                 SwitchSettingCard(FluentIcon.APPLICATION, self.tr("显示系统托盘图标"),
                                   self.tr("关闭后可重新启动程序再次打开主窗口"),
@@ -417,9 +466,12 @@ class SettingPage(QWidget):
 
     def _initSoftwareGroup(self) -> None:
         self.softwareGroup = CollapsibleSettingCardGroup(self.tr("应用"), "software", self.container)
+        autoRunText = self.tr("在系统启动时静默运行 Ghost Downloader")
+        if self._isRemote:
+            autoRunText = autoRunText.replace("Ghost Downloader", APP_NAME)
         self.autoRunCard = SwitchSettingCard(
             FluentIcon.VPN, self.tr("开机启动"),
-            self.tr("在系统启动时静默运行 Ghost-Downloader-RS" if self._isRemote else "在系统启动时静默运行 Ghost Downloader"),
+            autoRunText,
             cfg.shouldRunAtLogin,
         )
         closeModeCard = ComboBoxSettingCard(
@@ -429,37 +481,28 @@ class SettingPage(QWidget):
             texts=[self.tr("关闭时询问"), self.tr("继续在后台运行"), self.tr("退出程序")],
         )
         if self._isRemote:
-            self.softwareGroup.addSettingCards([self.autoRunCard, closeModeCard])
-            self.addSettingGroup(self.softwareGroup)
-            return
-
-        from app.config.paths import APP_DATA_DIR, isPortable
-        if isPortable():
             self.migrateCard = PushSettingCard(
-                self.tr("切换到用户模式"), FluentIcon.SYNC,
+                self.tr("切换"), FluentIcon.SYNC,
                 self.tr("数据存储模式"),
-                self.tr("当前为 Portable 模式，数据保存在程序旁: {0}").format(APP_DATA_DIR),
+                self.tr("正在读取数据存储模式..."),
             )
+            self.migrateCard.button.setEnabled(False)
         else:
-            self.migrateCard = PushSettingCard(
-                self.tr("切换到 Portable 模式"), FluentIcon.SYNC,
-                self.tr("数据存储模式"),
-                self.tr("当前为用户模式，数据保存在: {0}").format(APP_DATA_DIR),
-            )
+            from app.config.paths import APP_DATA_DIR, isPortable
+            if isPortable():
+                self.migrateCard = PushSettingCard(
+                    self.tr("切换到用户模式"), FluentIcon.SYNC,
+                    self.tr("数据存储模式"),
+                    self.tr("当前为 Portable 模式，数据保存在程序旁: {0}").format(APP_DATA_DIR),
+                )
+            else:
+                self.migrateCard = PushSettingCard(
+                    self.tr("切换到 Portable 模式"), FluentIcon.SYNC,
+                    self.tr("数据存储模式"),
+                    self.tr("当前为用户模式，数据保存在: {0}").format(APP_DATA_DIR),
+                )
 
-        self.taskPopupCard = ComboBoxSettingCard(
-            cfg.taskPopupPlace, FluentIcon.SPEED_HIGH, self.tr("新建任务的下载进度"),
-            self.tr("选择新建任务下载进度的显示方式"),
-            texts=[self.tr("不显示"), self.tr("通过弹窗显示"), self.tr("显示于任务栏")],
-        )
-        self.taskPopupCard.setEnabled(cfg.noticeStyle.value == NoticeStyle.POPUP)
-
-        self.commandLineToolCard = PushSettingCard(
-            "", FluentIcon.COMMAND_PROMPT, self.tr("命令行工具"),
-            self.tr("安装后可在终端中使用 ghd 命令添加和管理任务"),
-        )
-        self._refreshCommandLineToolCard()
-
+        packs = self._featureService.packs if self._featureService is not None else []
         softwareCards = [
             self.autoRunCard,
             closeModeCard,
@@ -471,9 +514,17 @@ class SettingPage(QWidget):
             ),
             SwitchSettingCard(FluentIcon.VOLUME, self.tr("下载完成提示音"),
                               self.tr("下载完成时播放提示音，关闭通知方式时同样生效"), cfg.isNoticeSoundEnabled),
-            *([self.taskPopupCard] if NoticeStyle.POPUP in cfg.noticeStyle.options else []),
-            ClipboardSettingCard(self._featureService.packs),
         ]
+        if not self._isRemote and NoticeStyle.POPUP in cfg.noticeStyle.options:
+            self.taskPopupCard = ComboBoxSettingCard(
+                cfg.taskPopupPlace, FluentIcon.SPEED_HIGH, self.tr("新建任务的下载进度"),
+                self.tr("选择新建任务下载进度的显示方式"),
+                texts=[self.tr("不显示"), self.tr("通过弹窗显示"), self.tr("显示于任务栏")],
+            )
+            self.taskPopupCard.setEnabled(cfg.noticeStyle.value == NoticeStyle.POPUP)
+            softwareCards.append(self.taskPopupCard)
+
+        softwareCards.append(ClipboardSettingCard(packs))
         if canShowPopup():
             self.clipboardAskCard = SwitchSettingCard(
                 FluentIcon.CHAT, self.tr("复制链接后先询问"),
@@ -482,22 +533,29 @@ class SettingPage(QWidget):
             )
             self.clipboardAskCard.setEnabled(cfg.isClipboardListenerEnabled.value)
             softwareCards.append(self.clipboardAskCard)
-        if sys.platform != "darwin":
-            self.associationCard = AssociationCard(self._featureService.packs)
+        if sys.platform != "darwin" and not self._isRemote:
+            self.associationCard = AssociationCard(packs)
             softwareCards.append(self.associationCard)
-        softwareCards.extend([
-            self.commandLineToolCard,
-            self.migrateCard,
-        ])
+        if not self._isRemote:
+            self.commandLineToolCard = PushSettingCard(
+                "", FluentIcon.COMMAND_PROMPT, self.tr("命令行工具"),
+                self.tr("安装后可在终端中使用 ghd 命令添加和管理任务"),
+            )
+            self._refreshCommandLineToolCard()
+            softwareCards.append(self.commandLineToolCard)
+        softwareCards.append(self.migrateCard)
         self.softwareGroup.addSettingCards(softwareCards)
         self.addSettingGroup(self.softwareGroup)
 
     def _initAboutGroup(self) -> None:
         self.aboutGroup = CollapsibleSettingCardGroup(self.tr("关于"), "about", self.container)
+        feedbackText = self.tr("通过提供反馈来帮助我们改进 Ghost Downloader，也可查看日志排查问题")
+        if self._isRemote:
+            feedbackText = feedbackText.replace("Ghost Downloader", APP_NAME)
         self.feedbackCard = PrimaryPushSettingCard(
             self.tr("提供反馈"), FluentIcon.FEEDBACK,
             self.tr("提供反馈"),
-            self.tr("通过提供反馈来帮助我们改进 Ghost-Downloader-RS，也可查看日志排查问题" if self._isRemote else "通过提供反馈来帮助我们改进 Ghost Downloader，也可查看日志排查问题"),
+            feedbackText,
         )
         self.openLogButton = PushButton(self.tr("查看日志"), self.feedbackCard)
         addCardWidget(self.feedbackCard, self.openLogButton, spacing=8)
@@ -523,7 +581,7 @@ class SettingPage(QWidget):
             aboutCards.append(
                 SettingCard(
                     FluentIcon.INFO, self.tr("关于"),
-                    f"Ghost-Downloader-RS v{VERSION} · © {YEAR} {AUTHOR} (based on Ghost-Downloader-3 GPL-3.0)",
+                    f"{APP_NAME} v{VERSION} · © {YEAR} {AUTHOR} (based on Ghost-Downloader-3 GPL-3.0)",
                 ),
             )
 
@@ -548,7 +606,10 @@ class SettingPage(QWidget):
     def _finishInit(self) -> None:
         self._bind()
         self._refreshBrowserStatus()
-        self._refreshAria2Status()
+        if self._isRemote:
+            self._refreshRemoteSettings()
+        else:
+            self._refreshAria2Status()
         restoreGroupOrder(self.vBoxLayout, self.aboutGroup.objectName())
         self.groupNav.refresh()
 
@@ -560,7 +621,13 @@ class SettingPage(QWidget):
         self._browserService.listenStateChanged.connect(self._refreshBrowserStatus, owner=self)
         if hasattr(self._browserService, "tokenRegenerated"):
             self._browserService.tokenRegenerated.connect(self._onTokenRegenerated, owner=self)
-        if not self._isRemote:
+        if self._isRemote:
+            self.aria2EnableCard.checkedChanged.connect(self._onRemoteAria2Changed)
+            self.aria2PortCard.spinBox.editingFinished.connect(self._commitAria2Port)
+            self.aria2TokenCard.lineEdit.editingFinished.connect(self._onRemoteAria2Changed)
+            if self._ipc is not None and hasattr(self._ipc, "connected"):
+                self._ipc.connected.connect(self._refreshRemoteSettings)
+        else:
             self._aria2RpcService.listenStateChanged.connect(self._refreshAria2Status, owner=self)
         if sys.platform == "darwin":
             cfg.shouldShowDockIcon.valueChanged.connect(self.showDockSpeedCard.setEnabled)
@@ -684,7 +751,159 @@ class SettingPage(QWidget):
                 f.write(loadCrx())
                 f.close()
 
+    def _ipcRequest(self, cmd: str, data=None, *, onDone=None, onError=None) -> None:
+        if self._ipc is None:
+            return
+        future = self._ipc.request(cmd, data)
+
+        def finished(f) -> None:
+            QTimer.singleShot(0, self, lambda: self._handleIpcResult(f, onDone, onError))
+
+        future.add_done_callback(finished)
+
+    def _handleIpcResult(self, future, onDone, onError) -> None:
+        exc = future.exception()
+        if exc is not None:
+            if onError is not None:
+                onError(exc)
+            return
+        if onDone is not None:
+            result = future.result()
+            payload = result.get("data") if isinstance(result, dict) else None
+            onDone(payload)
+
+    @Slot()
+    def _refreshRemoteSettings(self, *_args) -> None:
+        if not self._isRemote or self._ipc is None:
+            return
+        if hasattr(self, "urlSchemeCard"):
+            cmd, data = cmdAssociations(None)
+            self._ipcRequest(cmd, data, onDone=self._applyRemoteAssociations)
+        if hasattr(self, "migrateCard"):
+            cmd, data = cmdStorageStatus()
+            self._ipcRequest(
+                cmd, data,
+                onDone=self._applyRemoteStorageStatus,
+                onError=self._onRemoteStorageStatusError,
+            )
+        if hasattr(self, "aria2EnableCard"):
+            cmd, data = cmdRpcStatus()
+            self._ipcRequest(cmd, data, onDone=self._applyRemoteRpcStatus)
+
+    def _setUrlSchemeChecked(self, enabled: bool) -> None:
+        if not hasattr(self, "urlSchemeCard"):
+            return
+        self._hydratingUrlScheme = True
+        try:
+            cfg.set(cfg.isUrlSchemeRegistered, enabled, save=False)
+            self.urlSchemeCard.setValue(enabled)
+        finally:
+            self._hydratingUrlScheme = False
+
+    def _applyRemoteAssociations(self, payload) -> None:
+        if not isinstance(payload, dict) or not hasattr(self, "urlSchemeCard"):
+            return
+        available = bool(payload.get("available", True))
+        selected = payload.get("selected") or []
+        self.urlSchemeCard.setEnabled(available)
+        self._setUrlSchemeChecked("app" in selected)
+
+    def _onRemoteUrlSchemeError(self, attempted: bool, exc: Exception) -> None:
+        self._setUrlSchemeChecked(not attempted)
+        InfoBar.error(
+            self.tr("协议关联设置失败"), toLocalizedError(toTaskError(exc)),
+            duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window(),
+        )
+
+    def _applyRemoteStorageStatus(self, payload) -> None:
+        if not isinstance(payload, dict) or not hasattr(self, "migrateCard"):
+            return
+        self._storagePortable = bool(payload.get("portable", False))
+        self._storageSwitchable = bool(payload.get("switchable", False))
+        self._storageDirectory = str(payload.get("directory") or "")
+        if self._storagePortable:
+            self.migrateCard.button.setText(self.tr("切换到用户模式"))
+            content = self.tr("当前为 Portable 模式，数据保存在程序旁: {0}").format(self._storageDirectory)
+        else:
+            self.migrateCard.button.setText(self.tr("切换到 Portable 模式"))
+            content = self.tr("当前为用户模式，数据保存在: {0}").format(self._storageDirectory)
+        self.migrateCard.setContent(content)
+        self.migrateCard.button.setEnabled(self._storageSwitchable)
+
+    def _onRemoteStorageStatusError(self, _exc: Exception) -> None:
+        if hasattr(self, "migrateCard"):
+            self.migrateCard.setContent(self.tr("无法获取数据存储模式"))
+            self.migrateCard.button.setEnabled(False)
+
+    def _applyRemoteRpcStatus(self, payload) -> None:
+        if not isinstance(payload, dict) or not hasattr(self, "aria2EnableCard"):
+            return
+        enabled = bool(payload.get("enabled", False))
+        port = max(1024, min(65535, int(payload.get("port") or cfg.aria2RpcPort.value)))
+        running = bool(payload.get("running", False))
+        self._hydratingRpc = True
+        try:
+            cfg.set(cfg.isAria2RpcEnabled, enabled, save=False)
+            cfg.set(cfg.aria2RpcPort, port, save=False)
+            self.aria2EnableCard.setValue(enabled)
+            self.aria2PortCard.spinBox.setValue(port)
+        finally:
+            self._hydratingRpc = False
+        if running:
+            text = self.tr("正在端口 {} 上监听").format(port)
+        elif enabled:
+            text = self.tr("已启用（端口 {}，当前未运行）").format(port)
+        else:
+            text = self.tr("兼容 Aria2 JSON-RPC 协议，可接收外部工具发送的下载链接")
+        self.aria2EnableCard.setContent(text)
+
+    @Slot()
+    def _commitAria2Port(self) -> None:
+        if hasattr(self, "aria2PortCard"):
+            cfg.set(cfg.aria2RpcPort, self.aria2PortCard.spinBox.value())
+            self._onRemoteAria2Changed()
+
+    @Slot()
+    def _onRemoteAria2Changed(self, *_args) -> None:
+        if self._hydratingRpc or not self._isRemote or self._ipc is None:
+            return
+        enabled = bool(self.aria2EnableCard.isChecked())
+        port = int(self.aria2PortCard.spinBox.value())
+        secret = str(self.aria2TokenCard.lineEdit.text() or "").strip() or None
+        cfg.set(cfg.isAria2RpcEnabled, enabled, save=False)
+        cfg.set(cfg.aria2RpcPort, port, save=False)
+        cfg.set(cfg.aria2RpcToken, secret or "", save=False)
+        cmd, data = cmdConfigureRpc(enabled, port, secret)
+
+        def onConfigured(payload) -> None:
+            if isinstance(payload, dict) and {"enabled", "port"} <= payload.keys():
+                self._applyRemoteRpcStatus(payload)
+            else:
+                stCmd, stData = cmdRpcStatus()
+                self._ipcRequest(stCmd, stData, onDone=self._applyRemoteRpcStatus)
+
+        def onFailed(exc: Exception) -> None:
+            InfoBar.error(
+                self.tr("Aria2 RPC 配置失败"), toLocalizedError(toTaskError(exc)),
+                duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window(),
+            )
+            stCmd, stData = cmdRpcStatus()
+            self._ipcRequest(stCmd, stData, onDone=self._applyRemoteRpcStatus)
+
+        self._ipcRequest(cmd, data, onDone=onConfigured, onError=onFailed)
+
     def _onUrlSchemeChanged(self, enabled: bool) -> None:
+        if self._hydratingUrlScheme:
+            return
+        if self._isRemote:
+            attempted = bool(enabled)
+            cmd, data = cmdAssociations(("app", attempted))
+            self._ipcRequest(
+                cmd, data,
+                onDone=self._applyRemoteAssociations,
+                onError=lambda exc: self._onRemoteUrlSchemeError(attempted, exc),
+            )
+            return
         from app.platform.file_association import registerUrlScheme, unregisterUrlScheme
         if enabled:
             registerUrlScheme()
@@ -728,6 +947,40 @@ class SettingPage(QWidget):
                       duration=5000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
 
     def _onMigrateClicked(self) -> None:
+        if self._isRemote:
+            targetPortable = not self._storagePortable
+            mode = self.tr("用户模式") if self._storagePortable else self.tr("Portable 模式")
+            dialog = MessageBox(
+                self.tr("切换数据存储模式"),
+                self.tr("确定要切换到{0}吗？\n\n数据将被复制到新位置，程序随后退出。请手动重新打开。").format(mode),
+                self.window(),
+            )
+            isConfirmed = dialog.exec()
+            dialog.deleteLater()
+            if not isConfirmed:
+                return
+            cmd, data = cmdSwitchStorage(portable=targetPortable, migrate=True)
+
+            def onSwitched(payload) -> None:
+                if isinstance(payload, dict) and "portable" in payload:
+                    self._applyRemoteStorageStatus(payload)
+                else:
+                    stCmd, stData = cmdStorageStatus()
+                    self._ipcRequest(stCmd, stData, onDone=self._applyRemoteStorageStatus)
+                InfoBar.success(
+                    self.tr("已切换数据存储模式"), self.tr("重启后生效"),
+                    duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window(),
+                )
+
+            def onFailed(exc: Exception) -> None:
+                InfoBar.error(
+                    self.tr("切换数据存储模式失败"), toLocalizedError(toTaskError(exc)),
+                    duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window(),
+                )
+
+            self._ipcRequest(cmd, data, onDone=onSwitched, onError=onFailed)
+            return
+
         from app.config.paths import isPortable, migrate, PORTABLE_DIR, USER_DATA_DIR
 
         target = USER_DATA_DIR if isPortable() else PORTABLE_DIR

@@ -23,7 +23,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
+use crate::scheduler::ConnectionPool;
 use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -111,7 +112,7 @@ async fn handle_mock_http(
     throttle_flag: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) {
-    let Some((_, headers)) = read_http_request(&mut stream).await else {
+    let Some((req_line, headers)) = read_http_request(&mut stream).await else {
         return;
     };
     let total = data.len();
@@ -152,6 +153,9 @@ async fn handle_mock_http(
     let mut resp = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {body_len}\r\nETag: {etag}\r\nConnection: close\r\n"
     );
+    if req_line.starts_with("GET /disposition ") {
+        resp.push_str("Content-Disposition: attachment; filename=\"paper.pdf\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n");
+    }
     if support_range {
         resp.push_str("Accept-Ranges: bytes\r\n");
     }
@@ -187,10 +191,11 @@ async fn handle_mock_http(
     }
 }
 
-fn make_test_record(dir: &std::path::Path, url: String, name: &str, workers: u16) -> TaskRecord {
+pub(crate) fn make_test_record(dir: &std::path::Path, url: String, name: &str, workers: u16) -> TaskRecord {
     let tid = win32::generate_id("tsk");
     TaskRecord {
         schema_version: 1,
+        options:Default::default(),
         task_id: tid.clone(),
         generation: 1,
         source_url: url,
@@ -248,13 +253,13 @@ async fn multi_segment_ranged_download_matches_sha256() {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let ctx = TaskRunContext {
         record: rec,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: cfg,
         clients: HttpClients::build(&ProxyConfig::default()).unwrap(),
         hf_token: None,
         storage,
         limiter: Arc::new(GlobalLimiter::new(None)),
-        worker_budget: Arc::new(Semaphore::new(8)),
+        worker_budget: Arc::new(ConnectionPool::new(8)),
         cancel: CancellationToken::new(),
         events_tx: ev_tx,
     };
@@ -311,11 +316,11 @@ async fn pause_persists_ghd_checkpoint_and_resume_completes_sha256() {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let clients = HttpClients::build(&ProxyConfig::default()).unwrap();
     let limiter = Arc::new(GlobalLimiter::new(None));
-    let budget = Arc::new(Semaphore::new(8));
+    let budget = Arc::new(ConnectionPool::new(8));
 
     let ctx = TaskRunContext {
         record: rec,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: cfg.clone(),
         clients: clients.clone(),
         hf_token: None,
@@ -362,7 +367,7 @@ async fn pause_persists_ghd_checkpoint_and_resume_completes_sha256() {
     let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
     let ctx2 = TaskRunContext {
         record: resume_rec,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: cfg,
         clients,
         hf_token: None,
@@ -406,13 +411,13 @@ async fn non_range_server_falls_back_to_sequential_and_matches_sha256() {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let ctx = TaskRunContext {
         record: rec,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: AppConfig::default(),
         clients: HttpClients::build(&ProxyConfig::default()).unwrap(),
         hf_token: None,
         storage,
         limiter: Arc::new(GlobalLimiter::new(None)),
-        worker_budget: Arc::new(Semaphore::new(4)),
+        worker_budget: Arc::new(ConnectionPool::new(4)),
         cancel: CancellationToken::new(),
         events_tx: ev_tx,
     };
@@ -492,6 +497,73 @@ async fn github_proxy_strips_auth_and_cookie_headers_on_hops() {
                 "header {forbidden} leaked on anonymous hop: {hdrs:?}"
             );
         }
+    }
+}
+
+#[test]
+fn custom_headers_stay_at_their_origin_even_with_default_mirrors() {
+    let default_cfg = AppConfig::default();
+    assert!(default_cfg.github.enabled && default_cfg.huggingface.enabled);
+    let original = Url::parse("https://example.org/private").unwrap();
+    let redirect = Url::parse("https://cdn.example.org/file").unwrap();
+    let headers = BTreeMap::from([
+        ("X-Company-Session".to_owned(), "private".to_owned()),
+        ("Referer".to_owned(), "https://example.org/account".to_owned()),
+    ]);
+    let same = build_hop_headers(&headers, &original, &original, &CredentialPolicy::OriginalOriginOnly(original.origin()), &[]);
+    assert!(same.contains_key("x-company-session"));
+    for policy in [CredentialPolicy::OriginalOriginOnly(original.origin()), CredentialPolicy::Anonymous] {
+        let out = build_hop_headers(&headers, &original, &redirect, &policy, &[]);
+        assert!(!out.contains_key("x-company-session") && !out.contains_key("referer"));
+        assert!(out.contains_key("user-agent"));
+        // The payload request starts on the final CDN host, unlike the initial probe.
+        let payload=build_hop_headers(&headers,&redirect,&redirect,&policy,&[("range","bytes=1-")]);
+        assert!(!payload.contains_key("x-company-session") && !payload.contains_key("referer"));
+        assert!(payload.contains_key("range"));
+    }
+    assert!(crate::http::parse_http_url("https://user@example.org/file").is_err());
+}
+
+#[tokio::test]
+async fn public_github_plan_chooses_one_mirror_without_network_io() {
+    let cfg=AppConfig::default();
+    let clients=HttpClients::build(&cfg.proxy).unwrap();
+    let url="https://github.com/owner/sample/releases/download/v1/test.zip";
+    let plan=tokio::time::timeout(Duration::from_millis(150),
+        crate::providers::plan_download(&clients,url,&BTreeMap::new(),&cfg,None,None)).await.unwrap().unwrap();
+    assert_eq!(plan.candidates.len(),2);
+    assert!(plan.candidates[0].is_mirror);
+    assert_eq!(plan.candidates[1].url,url);
+    assert!(!plan.candidates[1].is_mirror);
+}
+
+#[test]
+fn paper_and_wrapped_links_are_resolved_before_routing(){
+    use base64::Engine as _;
+    let settings=Default::default();
+    let translated=crate::link_packs::resolve("https://arxiv.org/abs/2501.12345",&settings).unwrap().unwrap();
+    assert!(translated.url.starts_with("https://arxiv.org/pdf/2501.12345"));
+    assert!(translated.filename.unwrap().ends_with(".pdf"));
+    let payload=base64::engine::general_purpose::STANDARD.encode(b"AAhttps://example.org/archive.zipZZ");
+    let result=crate::link_packs::resolve(&format!("thunder://{payload}"),&settings).unwrap().unwrap();
+    assert_eq!(result.url,"https://example.org/archive.zip");
+}
+
+#[tokio::test]
+async fn private_provider_links_never_start_a_mirror_race() {
+    let mut cfg = AppConfig::default();
+    cfg.github.enabled = true;
+    cfg.huggingface.enabled = true;
+    let clients = HttpClients::build(&cfg.proxy).unwrap();
+    for url in [
+        "https://github.com/test/project/releases/download/v1/file.zip?arbitrary_signature=value",
+        "https://huggingface.co/test/project/resolve/main/file.zip?authorization=value",
+    ] {
+        let plan = crate::providers::plan_download(&clients, url, &BTreeMap::new(), &cfg, None, None)
+            .await.unwrap();
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].url, url);
+        assert!(!plan.candidates[0].is_mirror);
     }
 }
 
@@ -622,7 +694,7 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
     let data_dir = tmp.path().join("data");
     let dl_dir = tmp.path().join("downloads");
     std::fs::create_dir_all(&dl_dir).unwrap();
-    let pipe_name = format!(r"\\.\pipe\GhostDL.Test.{}", win32::generate_id("p"));
+    let pipe_name = format!(r"\\.\pipe\GhostDownloaderRS.Test.{}", win32::generate_id("p"));
     let shutdown = CancellationToken::new();
 
     // Seed default download folder so created tasks write into temp dir.
@@ -650,6 +722,8 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
         pipe_name: pipe_name.clone(),
         enable_ui_launch: false,
         enable_autostart_sync: false,
+        allow_auto_exit: false,
+        idle_exit_delay: Duration::from_secs(15),
         ws_port_override: Some(0),
         startup_route: None,
         startup_urls: Vec::new(),
@@ -773,6 +847,19 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
 
     // --- WebSocket v2 protocol suite ---
     let mut seen_types = Vec::<String>::new();
+
+    // The unmodified 3.x background worker first runs fetch(..., {mode:
+    // "no-cors"}). A successful WebSocket handshake alone is insufficient.
+    let mut discovery = TcpStream::connect(("127.0.0.1", ws_port)).await.unwrap();
+    discovery.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r").await.unwrap();
+    tokio::task::yield_now().await;
+    discovery.write_all(b"\n\r\n").await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(1), discovery.read_to_string(&mut response))
+        .await.unwrap().unwrap();
+    assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"));
+    assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "");
+    assert!(!response.contains("Access-Control-Allow-Origin"));
 
     // 1. Origin rejection (403 Forbidden for normal web page origin).
     let evil_res = ws_connect(ws_port, Some("https://evil.example")).await;
@@ -981,6 +1068,12 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
     let reject_cases = vec![
         serde_json::json!({
             "type": "create_task",
+            "requestId": "c_unknown",
+            "source": "unknown",
+            "payload": { "url": format!("http://{http_addr}/unknown.bin") }
+        }),
+        serde_json::json!({
+            "type": "create_task",
             "requestId": "c_merge",
             "source": "resource_merge",
             "payload": {
@@ -1020,6 +1113,7 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
             if m["type"] == "create_task_result" {
                 assert_eq!(m["requestId"], req_id);
                 assert_eq!(m["status"], "rejected");
+                assert!(m["message"].as_str().is_some_and(|message| !message.is_empty()));
                 break;
             }
             // Ignore asynchronous task_snapshot updates from the live `c_ok` task.
@@ -1203,6 +1297,8 @@ async fn start_test_daemon(
     let storage = Storage::open(data_dir.clone()).unwrap();
     let mut cfg = storage.load_or_init_config().unwrap();
     cfg.download_folder = dl_dir;
+    // The isolated suite only owns its disposable test outputs. Never touch the system recycle bin.
+    cfg.recycle_deleted=false;
     cfg.max_active_tasks = max_active;
     cfg.auto_speedup = false;
     cfg.min_segment_bytes = 64 * 1024;
@@ -1215,6 +1311,8 @@ async fn start_test_daemon(
         pipe_name: pipe_name.clone(),
         enable_ui_launch: false,
         enable_autostart_sync: false,
+        allow_auto_exit: false,
+        idle_exit_delay: Duration::from_secs(15),
         ws_port_override: Some(0),
         startup_route: None,
         startup_urls: Vec::new(),
@@ -1405,6 +1503,8 @@ async fn cancel_unowned_file_preserves_existing_file_and_owned_file_is_deleted()
     assert!(matches!(ipc_recv_reply(&mut ipc, 3).await.message, IpcServerMsg::Ack));
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(std::fs::read(&existing).unwrap(), b"precious-user-data");
+    let data = Storage::open(tmp.path().join("data")).unwrap();
+    assert!(data.load_and_recover_tasks().is_empty(), "canceled task reappeared on restart");
 
     // 2. Task that finishes owns its output file, so Cancel deletes it.
     throttle.store(false, Ordering::Relaxed);
@@ -1460,7 +1560,66 @@ async fn cancel_unowned_file_preserves_existing_file_and_owned_file_is_deleted()
 }
 
 #[tokio::test]
+async fn removing_active_transfer_does_not_recreate_task_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    let data = tmp.path().join("data");
+    let (pipe, shutdown, daemon) = start_test_daemon(data.clone(), dl.clone(), 1).await;
+    let (addr, http_cancel) = start_mock_http_server(
+        Arc::new(make_payload(1_048_621)), true, Some(Duration::from_millis(25)),
+        Arc::new(AtomicBool::new(true)),
+    ).await;
+    let mut ipc = ipc_connect(&pipe).await;
+    ipc_send(&mut ipc, 1, IpcClientMsg::Hello {
+        client_id: "remove".into(), role: ClientRole::Ui,
+    }).await;
+    let _ = ipc_recv_reply(&mut ipc, 1).await;
+    ipc_send(&mut ipc, 2, IpcClientMsg::CreateTask(CreateTaskSpec {
+        url: format!("http://{addr}/active.bin"),
+        filename: Some("active.bin".into()), folder: Some(dl.clone()),
+        headers: BTreeMap::new(), workers: Some(1), conflict_policy: None,
+        draft_id: None, auto_start: true,
+    })).await;
+    let IpcServerMsg::Created { task_id, .. } = ipc_recv_reply(&mut ipc, 2).await.message else {
+        panic!("missing task id");
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            ipc_send(&mut ipc, 3, IpcClientMsg::GetState).await;
+            let IpcServerMsg::State(s) = ipc_recv_reply(&mut ipc, 3).await.message else { panic!() };
+            if s.tasks[0].received_bytes > 0 {
+                assert_eq!(s.tasks[0].status, TaskStatus::Running);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.unwrap();
+    ipc_send(&mut ipc, 4, IpcClientMsg::TaskAction {
+        task_id: task_id.clone(), action: TaskAction::Remove,
+    }).await;
+    assert!(matches!(ipc_recv_reply(&mut ipc, 4).await.message, IpcServerMsg::Ack));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+    http_cancel.cancel();
+    let db = Storage::open(data).unwrap();
+    assert!(!db.task_path(&task_id).exists(), "late checkpoint revived a removed download");
+    assert!(db.load_and_recover_tasks().is_empty());
+    assert!(!dl.join("active.bin").exists());
+}
+
+#[tokio::test]
 async fn redownload_waits_for_old_worker_and_isolates_generation() {
+    exercise_redownload(false).await;
+}
+
+#[tokio::test]
+async fn pausing_during_redownload_preserves_the_join_barrier() {
+    exercise_redownload(true).await;
+}
+
+async fn exercise_redownload(pause: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let dl_dir = tmp.path().join("dl");
     std::fs::create_dir_all(&dl_dir).unwrap();
@@ -1510,7 +1669,9 @@ async fn redownload_waits_for_old_worker_and_isolates_generation() {
     };
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    throttle.store(false, Ordering::Relaxed);
+    if !pause {
+        throttle.store(false, Ordering::Relaxed);
+    }
     ipc_send(
         &mut ipc,
         3,
@@ -1523,6 +1684,29 @@ async fn redownload_waits_for_old_worker_and_isolates_generation() {
     assert!(matches!(ipc_recv_reply(&mut ipc, 3).await.message, IpcServerMsg::Ack));
 
     let out = dl_dir.join("redown.bin");
+    if pause {
+        ipc_send(&mut ipc, 4, IpcClientMsg::TaskAction {
+            task_id: tid.clone(), action: TaskAction::Pause,
+        }).await;
+        assert!(matches!(ipc_recv_reply(&mut ipc, 4).await.message, IpcServerMsg::Ack));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                ipc_send(&mut ipc, 5, IpcClientMsg::GetState).await;
+                let IpcServerMsg::State(state) = ipc_recv_reply(&mut ipc, 5).await.message else { panic!() };
+                if state.tasks[0].status == TaskStatus::Paused {
+                    assert!(state.tasks[0].generation >= 2);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(!out.exists());
+        throttle.store(false, Ordering::Relaxed);
+        ipc_send(&mut ipc, 6, IpcClientMsg::TaskAction {
+            task_id: tid.clone(), action: TaskAction::Resume,
+        }).await;
+        assert!(matches!(ipc_recv_reply(&mut ipc, 6).await.message, IpcServerMsg::Ack));
+    }
     let mut completed = None;
     for i in 0..80 {
         ipc_send(&mut ipc, 100 + i, IpcClientMsg::GetState).await;
@@ -1540,6 +1724,25 @@ async fn redownload_waits_for_old_worker_and_isolates_generation() {
     assert!(t.generation >= 2);
     assert!(t.completed_at.is_some());
     assert_eq!(sha256_hex(&std::fs::read(&out).unwrap()), expected_sha);
+    assert_eq!(std::fs::read_dir(&dl_dir).unwrap().count(), 1);
+    let storage = Storage::open(tmp.path().join("data")).unwrap();
+    let saved = storage.load_and_recover_tasks();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].generation, t.generation);
+    assert_eq!(saved[0].status, TaskStatus::Completed);
+
+    let file_before = out.metadata().unwrap().modified().unwrap();
+    ipc_send(&mut ipc, 991, IpcClientMsg::HashFile { task_id: tid.clone() }).await;
+    match ipc_recv_reply(&mut ipc, 991).await.message {
+        IpcServerMsg::FileHash { task_id, sha256 } => {
+            assert_eq!(task_id, tid);
+            assert_eq!(sha256, expected_sha);
+        }
+        other => panic!("unexpected hash response {other:?}"),
+    }
+    assert_eq!(file_before, out.metadata().unwrap().modified().unwrap());
+    ipc_send(&mut ipc, 992, IpcClientMsg::HashFile { task_id: "missing".into() }).await;
+    assert!(matches!(ipc_recv_reply(&mut ipc, 992).await.message, IpcServerMsg::Error(_)));
 
     ipc_send(&mut ipc, 999, IpcClientMsg::ShutdownDaemon).await;
     let _ = ipc_recv_reply(&mut ipc, 999).await;
@@ -1566,7 +1769,7 @@ async fn conflict_policy_rename_skip_ask_and_zero_byte_files() {
 
     let clients = HttpClients::build(&ProxyConfig::default()).unwrap();
     let limiter = Arc::new(GlobalLimiter::new(None));
-    let budget = Arc::new(Semaphore::new(8));
+    let budget = Arc::new(ConnectionPool::new(8));
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
     let mut handles = Vec::new();
@@ -1575,7 +1778,7 @@ async fn conflict_policy_rename_skip_ask_and_zero_byte_files() {
         rec.conflict_policy = ConflictPolicy::Rename;
         handles.push(tokio::spawn(run_download_task(TaskRunContext {
             record: rec,
-            output_owned_flag: Arc::new(AtomicBool::new(false)),
+            files: Default::default(),
             config: cfg.clone(),
             clients: clients.clone(),
             hf_token: None,
@@ -1617,7 +1820,7 @@ async fn conflict_policy_rename_skip_ask_and_zero_byte_files() {
     z_rename.conflict_policy = ConflictPolicy::Rename;
     run_download_task(TaskRunContext {
         record: z_rename,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: cfg.clone(),
         clients: clients.clone(),
         hf_token: None,
@@ -1637,7 +1840,7 @@ async fn conflict_policy_rename_skip_ask_and_zero_byte_files() {
     let skip_id = skip_rec.task_id.clone();
     run_download_task(TaskRunContext {
         record: skip_rec,
-        output_owned_flag: Arc::new(AtomicBool::new(false)),
+        files: Default::default(),
         config: cfg,
         clients,
         hf_token: None,
@@ -1845,3 +2048,419 @@ async fn concurrent_ipc_during_slow_probe_never_blocks_control_commands() {
     slow_cancel.cancel();
     daemon.await.unwrap().unwrap();
 }
+
+async fn start_auto_exit_test_daemon(
+    data_dir: std::path::PathBuf,
+    dl_dir: std::path::PathBuf,
+    configure: impl FnOnce(&mut ghostdl_core::config::AppConfig),
+) -> (String, CancellationToken, tokio::task::JoinHandle<Result<Option<u16>, String>>) {
+    let storage = Storage::open(data_dir.clone()).unwrap();
+    let mut cfg = storage.load_or_init_config().unwrap();
+    cfg.download_folder = dl_dir;
+    cfg.recycle_deleted = false;
+    cfg.auto_speedup = false;
+    configure(&mut cfg);
+    storage.save_config(&cfg).unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\GhostDownloaderRS.Test.{}", win32::generate_id("p"));
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(run_daemon(CoordinatorOptions {
+        data_dir,
+        pipe_name: pipe_name.clone(),
+        enable_ui_launch: false,
+        enable_autostart_sync: false,
+        allow_auto_exit: true,
+        idle_exit_delay: Duration::from_millis(80),
+        ws_port_override: Some(0),
+        startup_route: None,
+        startup_urls: Vec::new(),
+        tray_rx: None,
+        tray_handle: None,
+        shutdown_token: shutdown.clone(),
+    }));
+    (pipe_name, shutdown, handle)
+}
+
+#[tokio::test]
+async fn auto_exit_waits_for_ui_and_task_then_exits_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let (pipe, _shut, daemon) =
+        start_auto_exit_test_daemon(tmp.path().join("data"), dl_dir.clone(), |cfg| {
+            cfg.auto_exit_idle = true;
+        })
+        .await;
+
+    let mut ipc = ipc_connect(&pipe).await;
+    ipc_send(
+        &mut ipc,
+        1,
+        IpcClientMsg::Hello {
+            client_id: "auto-exit-ui".into(),
+            role: ClientRole::Ui,
+        },
+    )
+    .await;
+    assert!(matches!(ipc_recv_reply(&mut ipc, 1).await.message, IpcServerMsg::HelloAck { .. }));
+
+    // Stays alive while UI is attached even with zero tasks.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(!daemon.is_finished());
+    ipc_send(&mut ipc, 2, IpcClientMsg::GetState).await;
+    assert!(matches!(ipc_recv_reply(&mut ipc, 2).await.message, IpcServerMsg::State(_)));
+
+    // Run a small loopback download to completion while UI stays attached.
+    let payload = Arc::new(make_payload(64 * 1024));
+    let (addr, http_cancel) = start_mock_http_server(
+        payload.clone(),
+        true,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    ipc_send(
+        &mut ipc,
+        3,
+        IpcClientMsg::CreateTask(CreateTaskSpec {
+            url: format!("http://{addr}/small.bin"),
+            filename: Some("small.bin".into()),
+            folder: Some(dl_dir.clone()),
+            headers: BTreeMap::new(),
+            workers: Some(1),
+            conflict_policy: Some(ConflictPolicy::Overwrite),
+            draft_id: None,
+            auto_start: true,
+        }),
+    )
+    .await;
+    let task_id = match ipc_recv_reply(&mut ipc, 3).await.message {
+        IpcServerMsg::Created { task_id, drafted: false, .. } => task_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let mut completed = false;
+    for req_id in 10..110 {
+        ipc_send(&mut ipc, req_id, IpcClientMsg::GetState).await;
+        if let IpcServerMsg::State(state) = ipc_recv_reply(&mut ipc, req_id).await.message {
+            if state.tasks.iter().any(|t| t.task_id == task_id && t.status == TaskStatus::Completed) {
+                completed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed, "task did not complete");
+    http_cancel.cancel();
+
+    // Still stays alive past idle_exit_delay while UI remains connected.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(!daemon.is_finished());
+
+    // Disconnecting the last UI client triggers clean auto-exit.
+    drop(ipc);
+    tokio::time::timeout(Duration::from_secs(1), daemon)
+        .await
+        .expect("daemon did not auto-exit after UI disconnected")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn auto_exit_respects_config_drafts_and_clipboard() {
+    // 1. auto_exit_idle = false keeps the daemon alive with no clients.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let (_pipe, shut, daemon) =
+            start_auto_exit_test_daemon(tmp.path().join("data"), dl_dir, |cfg| {
+                cfg.auto_exit_idle = false;
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!daemon.is_finished(), "daemon exited with auto_exit_idle=false");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+
+    // 2. clipboard_suggestions = true keeps the daemon alive with no clients.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let (_pipe, shut, daemon) =
+            start_auto_exit_test_daemon(tmp.path().join("data"), dl_dir, |cfg| {
+                cfg.clipboard_suggestions = true;
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!daemon.is_finished(), "daemon exited with clipboard_suggestions=true");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+
+    // 3. A pending draft keeps the daemon alive after UI disconnects.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::write(dl_dir.join("clash.bin"), b"existing").unwrap();
+        let (pipe, shut, daemon) =
+            start_auto_exit_test_daemon(tmp.path().join("data"), dl_dir.clone(), |cfg| {
+                cfg.auto_exit_idle = true;
+            })
+            .await;
+        let mut ipc = ipc_connect(&pipe).await;
+        ipc_send(
+            &mut ipc,
+            1,
+            IpcClientMsg::Hello {
+                client_id: "draft-ui".into(),
+                role: ClientRole::Ui,
+            },
+        )
+        .await;
+        assert!(matches!(ipc_recv_reply(&mut ipc, 1).await.message, IpcServerMsg::HelloAck { .. }));
+        ipc_send(
+            &mut ipc,
+            2,
+            IpcClientMsg::CreateTask(CreateTaskSpec {
+                url: "http://127.0.0.1:1/clash.bin".into(),
+                filename: Some("clash.bin".into()),
+                folder: Some(dl_dir),
+                headers: BTreeMap::new(),
+                workers: Some(1),
+                conflict_policy: Some(ConflictPolicy::Ask),
+                draft_id: None,
+                auto_start: true,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            ipc_recv_reply(&mut ipc, 2).await.message,
+            IpcServerMsg::Created { drafted: true, .. }
+        ));
+        drop(ipc);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!daemon.is_finished(), "daemon exited with a pending draft");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn app_state_idle_secs_tracks_idle_state_with_ws_session_connected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dl_dir = tmp.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let (pipe, shut, daemon) =
+        start_test_daemon(tmp.path().join("data"), dl_dir.clone(), 0).await;
+
+    let mut launcher = ipc_connect(&pipe).await;
+    ipc_send(
+        &mut launcher,
+        1,
+        IpcClientMsg::Hello {
+            client_id: "magicdeck-launcher".into(),
+            role: ClientRole::Launcher,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ipc_recv_reply(&mut launcher, 1).await.message,
+        IpcServerMsg::HelloAck { .. }
+    ));
+
+    // Idle with no UI, no tasks, no drafts -> Some(secs) and WS listener bound.
+    ipc_send(&mut launcher, 2, IpcClientMsg::GetState).await;
+    let initial = match ipc_recv_reply(&mut launcher, 2).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert!(initial.idle_secs.is_some(), "expected Some idle_secs when idle");
+    assert_eq!(
+        initial.listen_state.status,
+        ghostdl_core::ipc::ListenStatus::Listening
+    );
+    let ws_port = initial.listen_state.port.expect("WS listener must bind a real port");
+
+    // Connect an authenticated browser extension WS session; idle_secs MUST remain Some.
+    let mut ws = ws_connect(ws_port, Some("chrome-extension://testext"))
+        .await
+        .unwrap();
+    let hello = serde_json::json!({
+        "type": "hello",
+        "protocolVersion": 2,
+        "token": initial.config.browser.pair_token,
+        "extensionVersion": "3.0.2",
+        "clientKind": "chromium",
+        "installType": "normal"
+    });
+    ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+    assert_eq!(ws_recv_json(&mut ws, &mut Vec::new()).await["type"], "hello_ack");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    ipc_send(&mut launcher, 3, IpcClientMsg::GetState).await;
+    let with_ws = match ipc_recv_reply(&mut launcher, 3).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert!(
+        with_ws.idle_secs.is_some_and(|s| s >= 1),
+        "idle_secs should keep counting with an idle WS session connected, got {:?}",
+        with_ws.idle_secs
+    );
+
+    // Rejected WS CreateTask resets the idle grace window.
+    let bad_create = serde_json::json!({
+        "type": "create_task",
+        "requestId": "bad-reset",
+        "source": "resource",
+        "payload": { "url": "" }
+    });
+    ws.send(Message::Text(bad_create.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ws_recv_json(&mut ws, &mut Vec::new()).await["status"],
+        "rejected"
+    );
+    ipc_send(&mut launcher, 4, IpcClientMsg::GetState).await;
+    let after_ws_create = match ipc_recv_reply(&mut launcher, 4).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert!(
+        after_ws_create.idle_secs.is_none_or(|s| s == 0),
+        "WS CreateTask must reset idle_secs, got {:?}",
+        after_ws_create.idle_secs
+    );
+
+    // Pending draft -> idle_secs is None; dismissing draft restores Some.
+    std::fs::write(dl_dir.join("clash.bin"), b"existing").unwrap();
+    ipc_send(
+        &mut launcher,
+        5,
+        IpcClientMsg::CreateTask(CreateTaskSpec {
+            url: "http://127.0.0.1:1/clash.bin".into(),
+            filename: Some("clash.bin".into()),
+            folder: Some(dl_dir.clone()),
+            headers: BTreeMap::new(),
+            workers: Some(1),
+            conflict_policy: Some(ConflictPolicy::Ask),
+            draft_id: None,
+            auto_start: true,
+        }),
+    )
+    .await;
+    let draft_id = match ipc_recv_reply(&mut launcher, 5).await.message {
+        IpcServerMsg::Created {
+            drafted: true,
+            draft_id: Some(id),
+            ..
+        } => id,
+        other => panic!("expected drafted task, got {other:?}"),
+    };
+    ipc_send(&mut launcher, 6, IpcClientMsg::GetState).await;
+    let with_draft = match ipc_recv_reply(&mut launcher, 6).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert_eq!(with_draft.idle_secs, None);
+
+    ipc_send(&mut launcher, 7, IpcClientMsg::DismissDraft { draft_id }).await;
+    assert!(matches!(ipc_recv_reply(&mut launcher, 7).await.message, IpcServerMsg::Ack));
+    ipc_send(&mut launcher, 8, IpcClientMsg::GetState).await;
+    let after_dismiss = match ipc_recv_reply(&mut launcher, 8).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert!(after_dismiss.idle_secs.is_some());
+
+    // Attached UI -> idle_secs is None.
+    let mut ui = ipc_connect(&pipe).await;
+    ipc_send(
+        &mut ui,
+        1,
+        IpcClientMsg::Hello {
+            client_id: "test-ui".into(),
+            role: ClientRole::Ui,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ipc_recv_reply(&mut ui, 1).await.message,
+        IpcServerMsg::HelloAck { .. }
+    ));
+    ipc_send(&mut launcher, 9, IpcClientMsg::GetState).await;
+    let with_ui = match ipc_recv_reply(&mut launcher, 9).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert_eq!(with_ui.idle_secs, None);
+    drop(ui);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Active task -> idle_secs is None.
+    let payload = Arc::new(make_payload(64 * 1024));
+    let (addr, http_cancel) = start_mock_http_server(
+        payload,
+        true,
+        Some(Duration::from_millis(200)),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await;
+    ipc_send(
+        &mut launcher,
+        10,
+        IpcClientMsg::CreateTask(CreateTaskSpec {
+            url: format!("http://{addr}/slow.bin"),
+            filename: Some("slow.bin".into()),
+            folder: Some(dl_dir),
+            headers: BTreeMap::new(),
+            workers: Some(1),
+            conflict_policy: Some(ConflictPolicy::Overwrite),
+            draft_id: None,
+            auto_start: true,
+        }),
+    )
+    .await;
+    let task_id = match ipc_recv_reply(&mut launcher, 10).await.message {
+        IpcServerMsg::Created {
+            task_id,
+            drafted: false,
+            ..
+        } => task_id,
+        other => panic!("expected created task, got {other:?}"),
+    };
+    ipc_send(&mut launcher, 11, IpcClientMsg::GetState).await;
+    let with_task = match ipc_recv_reply(&mut launcher, 11).await.message {
+        IpcServerMsg::State(s) => s,
+        other => panic!("expected State, got {other:?}"),
+    };
+    assert_eq!(with_task.idle_secs, None);
+
+    ipc_send(
+        &mut launcher,
+        12,
+        IpcClientMsg::TaskAction {
+            task_id,
+            action: TaskAction::Cancel,
+        },
+    )
+    .await;
+    let _ = ipc_recv_reply(&mut launcher, 12).await;
+    http_cancel.cancel();
+
+    drop(ws);
+    shut.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
+include!("browser_regression_tests.rs");
+
+#[path = "direct_write_tests.rs"]
+mod direct_write;
+
+#[path = "control_tests.rs"]
+mod controls;

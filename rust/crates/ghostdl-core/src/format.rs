@@ -1,17 +1,18 @@
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.2} MB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+/// Decimal units are shared by the browser panel, preferences and task details.
+pub fn format_bytes(bytes:u64)->String {
+    const UNITS:[&str;7] = ["B","KB","MB","GB","TB","PB","EB"];
+    let mut n=bytes as f64;
+    let mut i=0;
+    while n>=1000.0 && i+1<UNITS.len() {n/=1000.0;i+=1;}
+    let value = if i==0 { bytes.to_string() } else {format!("{n:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()};
+    format!("{value} {}",UNITS[i])
+}
+
+#[test]
+fn decimal_units_match_network_rates(){
+    assert_eq!(format_bytes(999),"999 B");
+    assert_eq!(format_bytes(1_000_000_000),"1 GB");
+    assert_eq!(format_speed(1_500_000),"1.5 MB/s");
 }
 
 pub fn format_speed(bps: u64) -> String {

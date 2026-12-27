@@ -4,11 +4,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QCoreApplication, Qt, Slot
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QSizePolicy, QWidget
 from qfluentwidgets import (
-    Action, BodyLabel, FluentIcon, IconWidget, LineEdit, RoundMenu, Slider,
+    Action, BodyLabel, CaptionLabel, FluentIcon, IconWidget, LineEdit, RoundMenu, Slider,
     isDarkTheme,
 )
 
@@ -124,11 +124,39 @@ class OutputFolderCard(OptionCard):
         self.folderPicker.setPath(str(currentOutputFolder()))
 
 
+def recommendedSubworkerCount(
+    fileSize: int,
+    minSegmentBytes: int,
+    maxWorkers: int,
+    initialWorkers: int,
+    autoSpeedUp: bool,
+) -> int:
+    maxWorkers = max(1, int(maxWorkers))
+    initialWorkers = max(1, int(initialWorkers))
+    if fileSize <= 0:
+        return min(4, maxWorkers) if autoSpeedUp else min(initialWorkers, maxWorkers)
+    slots = max(1, int(fileSize) // max(1, int(minSegmentBytes)))
+    cap = max(1, min(maxWorkers, slots))
+    if not autoSpeedUp:
+        return max(1, min(initialWorkers, cap))
+    if slots <= 1:
+        return 1
+    if slots <= 3:
+        return min(2, cap)
+    if slots <= 7:
+        return min(3, cap)
+    return min(4, cap, initialWorkers)
+
+
 class SubworkerCountCard(OptionCard):
 
-    def __init__(self, parent: QWidget | None = None, *, initial: int = 0) -> None:
+    def __init__(self, parent: QWidget | None = None, *, initial: int = 0, isRemote: bool = False) -> None:
         super().__init__(parent)
-        self.setFixedHeight(50)
+        self._isRemote = isRemote
+        self._fileSizeHint = 0
+        self._userEdited = False
+        self._updatingSlider = False
+        self.setFixedHeight(56 if isRemote else 50)
         self.iconWidget = IconWidget(FluentIcon.CLOUD, self)
         self.iconWidget.setFixedSize(16, 16)
         self.titleLabel = BodyLabel(self.tr("预分配线程数"), self)
@@ -136,31 +164,112 @@ class SubworkerCountCard(OptionCard):
         self.valueLabel = BodyLabel(self)
 
         value = initial or cfg.preBlockNum.value
-        self.slider.setMinimumWidth(268)
+        self.slider.setMinimumWidth(120 if isRemote else 268)
         self.slider.setSingleStep(1)
-        self.slider.setRange(*cfg.preBlockNum.range)
-        self.slider.setValue(value)
-        self.valueLabel.setNum(value)
+        self.slider.setRange(1, cfg.maxWorkers.value if isRemote else cfg.preBlockNum.range[1])
+        self._setSliderValue(value)
+        self.valueLabel.setNum(self.slider.value())
         self.slider.valueChanged.connect(self._onValueChanged)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(24, 5, 24, 5)
-        layout.setSpacing(15)
+        if isRemote:
+            layout.setContentsMargins(18, 5, 18, 5)
+            layout.setSpacing(10)
+        else:
+            layout.setContentsMargins(24, 5, 24, 5)
+            layout.setSpacing(15)
         layout.addWidget(self.iconWidget)
-        layout.addWidget(self.titleLabel)
+        if isRemote:
+            self.modeLabel = CaptionLabel(self)
+            labels = QVBoxLayout()
+            labels.setSpacing(0)
+            labels.addWidget(self.titleLabel)
+            labels.addWidget(self.modeLabel)
+            layout.addLayout(labels)
+            self._updateModeLabel(cfg.autoSpeedUp.value)
+            cfg.autoSpeedUp.valueChanged.connect(self._onConnectionModeChanged)
+            cfg.maxWorkers.valueChanged.connect(self._onMaxWorkersChanged)
+            cfg.maxReassignSize.valueChanged.connect(self._onMinSegmentChanged)
+        else:
+            layout.addWidget(self.titleLabel)
         layout.addStretch(1)
         layout.addWidget(self.valueLabel)
         layout.addSpacing(6)
         layout.addWidget(self.slider)
-        layout.addSpacing(16)
+        if not isRemote:
+            layout.addSpacing(16)
 
     def options(self) -> dict[str, int]:
         return {"subworkerCount": self.slider.value()}
 
     def reset(self) -> None:
-        self.slider.setValue(cfg.preBlockNum.value)
+        self._userEdited = False
+        self._fileSizeHint = 0
+        self._setSliderValue(cfg.preBlockNum.value)
+        if self._isRemote:
+            self._updateModeLabel(cfg.autoSpeedUp.value)
+
+    def setFileSizeHint(self, fileSize: int) -> None:
+        self._fileSizeHint = max(0, int(fileSize))
+        if not self._isRemote:
+            return
+        if cfg.autoSpeedUp.value and self._fileSizeHint > 0:
+            recommended = recommendedSubworkerCount(
+                self._fileSizeHint,
+                cfg.maxReassignSize.value * 1024,
+                cfg.maxWorkers.value,
+                cfg.preBlockNum.value,
+                True,
+            )
+            if not self._userEdited:
+                self._setSliderValue(recommended)
+            self._updateModeLabel(True, recommended)
+        else:
+            self._updateModeLabel(cfg.autoSpeedUp.value)
+
+    def _setSliderValue(self, value: int) -> None:
+        self._updatingSlider = True
+        try:
+            self.slider.setValue(max(self.slider.minimum(), min(self.slider.maximum(), int(value))))
+        finally:
+            self._updatingSlider = False
+
+    def _updateModeLabel(self, isAuto: bool, recommended: int | None = None) -> None:
+        if isAuto:
+            self.titleLabel.setText(self.tr("起始连接数参考上限"))
+            if recommended is not None:
+                self.modeLabel.setText(
+                    self.tr("按最小分块智能调用（预计 {0} 线程，上限 {1}）").format(
+                        recommended, cfg.maxWorkers.value,
+                    )
+                )
+            else:
+                self.modeLabel.setText(self.tr("下载时按文件大小和最小分块自动调节"))
+        else:
+            self.titleLabel.setText(self.tr("固定连接数目标"))
+            self.modeLabel.setText(self.tr("实际连接数仍受文件大小限制"))
+
+    @Slot(bool)
+    def _onConnectionModeChanged(self, isAuto: bool) -> None:
+        if self._fileSizeHint > 0:
+            self.setFileSizeHint(self._fileSizeHint)
+        else:
+            self._updateModeLabel(isAuto)
+
+    @Slot(int)
+    def _onMaxWorkersChanged(self, maxWorkers: int) -> None:
+        self.slider.setMaximum(maxWorkers)
+        if self._fileSizeHint > 0:
+            self.setFileSizeHint(self._fileSizeHint)
+
+    @Slot(int)
+    def _onMinSegmentChanged(self, _kib: int) -> None:
+        if self._fileSizeHint > 0:
+            self.setFileSizeHint(self._fileSizeHint)
 
     def _onValueChanged(self, value: int) -> None:
+        if not self._updatingSlider:
+            self._userEdited = True
         self.valueLabel.setNum(value)
         self.valueLabel.adjustSize()
 

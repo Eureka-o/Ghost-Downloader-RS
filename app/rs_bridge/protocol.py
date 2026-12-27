@@ -7,11 +7,10 @@ from typing import Any
 
 from qfluentwidgets import Theme
 
+from app.config.constants import APP_NAME, VERSION as APP_VERSION
 from app.models.task import TaskError, TaskStatus
 from app.services.port_listener import ListenState, ListenStatus
 
-APP_NAME = "Ghost-Downloader-RS"
-APP_VERSION = "0.1.0"
 IPC_PROTOCOL_VERSION = 2
 BROWSER_PROTOCOL_VERSION = 2
 BROWSER_CANDIDATE_PORTS = (14370, 24370, 34370, 44370, 38370)
@@ -222,7 +221,7 @@ def mapListenState(raw: dict[str, Any] | None) -> ListenState:
     return ListenState(status=status, port=port, error=error)
 
 
-# ── Command Builders (all 20 IpcClientMsg variants) ───────────────────────
+# ── Command Builders ──────────────────────────────────────────────────────
 
 def cmdHello(clientId: str, role: str = "ui") -> tuple[str, dict[str, Any]]:
     return ("Hello", {"clientId": clientId, "role": role})
@@ -344,3 +343,24 @@ def cmdRouteHandled(routeId: int) -> tuple[str, dict[str, Any]]:
 
 def cmdShutdownDaemon() -> tuple[str, None]:
     return ("ShutdownDaemon", None)
+
+
+def cmdAssociations(change: tuple[str, bool] | None = None) -> tuple[str, dict[str, Any]]:
+    payload = [str(change[0]), bool(change[1])] if change is not None else None
+    return ("Associations", {"change": payload})
+
+
+def cmdStorageStatus() -> tuple[str, None]:
+    return ("StorageStatus", None)
+
+
+def cmdSwitchStorage(portable: bool, migrate: bool) -> tuple[str, dict[str, Any]]:
+    return ("SwitchStorage", {"portable": bool(portable), "migrate": bool(migrate)})
+
+
+def cmdRpcStatus() -> tuple[str, None]:
+    return ("RpcStatus", None)
+
+
+def cmdConfigureRpc(enabled: bool, port: int, secret: str | None) -> tuple[str, dict[str, Any]]:
+    return ("ConfigureRpc", {"enabled": bool(enabled), "port": int(port), "secret": secret})

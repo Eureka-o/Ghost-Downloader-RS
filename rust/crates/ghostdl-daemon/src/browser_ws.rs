@@ -4,26 +4,40 @@ use ghostdl_core::browser::{
     BrowserCapabilities, BrowserClientMsg, BrowserPayload, BrowserServerMsg, BrowserTaskSummary,
 };
 use ghostdl_core::ipc::{BrowserSessionView, ListenState, ListenStatus};
-use ghostdl_core::{APP_VERSION, BROWSER_CANDIDATE_PORTS, BROWSER_PROTOCOL_VERSION, MAX_WS_MESSAGE_BYTES};
+use ghostdl_core::{
+    APP_VERSION, BROWSER_CANDIDATE_PORTS, BROWSER_PROTOCOL_VERSION, MAX_WS_MESSAGE_BYTES,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::accept_hdr_async_with_config;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
 const MAX_WS_CONNECTIONS: usize = 16;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+// Closing connections can report back after a replacement listener starts.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WsTaskAction {
+    OpenWhenDone,
+    CancelOpen,
     TogglePause,
     Pause,
     Resume,
@@ -81,6 +95,7 @@ pub enum WsCommand {
         reply: oneshot::Sender<BrowserServerMsg>,
     },
     TaskAction {
+        session_id: u64,
         request_id: String,
         task_id: String,
         action: WsTaskAction,
@@ -100,18 +115,18 @@ pub enum WsCommand {
 pub struct WsSessionOutbox {
     inner: Arc<Mutex<OutboxState>>,
     notify: Arc<Notify>,
+    closing: CancellationToken,
 }
 
 #[derive(Default)]
 struct OutboxState {
     direct: VecDeque<String>,
-    pending_snapshot: Option<Arc<String>>,
-    close_requested: bool,
+    pending_snapshot: Option<Utf8Bytes>,
 }
 
-enum NextOutMsg {
+pub(super) enum NextOutMsg {
     Text(String),
-    Snapshot(Arc<String>),
+    Snapshot(Utf8Bytes),
     Close,
 }
 
@@ -124,16 +139,16 @@ impl WsSessionOutbox {
 
     pub fn send_direct_raw(&self, json: String) {
         let mut st = self.inner.lock().unwrap();
-        if !st.close_requested {
+        if !self.closing.is_cancelled() {
             st.direct.push_back(json);
         }
         drop(st);
         self.notify.notify_one();
     }
 
-    pub fn set_snapshot(&self, json: Arc<String>) {
+    fn set_snapshot(&self, json: Utf8Bytes) {
         let mut st = self.inner.lock().unwrap();
-        if !st.close_requested {
+        if !self.closing.is_cancelled() {
             st.pending_snapshot = Some(json);
         }
         drop(st);
@@ -141,13 +156,13 @@ impl WsSessionOutbox {
     }
 
     pub fn request_close(&self) {
-        let mut st = self.inner.lock().unwrap();
-        st.close_requested = true;
-        drop(st);
+        let state = self.inner.lock().unwrap();
+        self.closing.cancel();
+        drop(state);
         self.notify.notify_one();
     }
 
-    async fn next_msg(&self) -> NextOutMsg {
+    pub(super) async fn next_msg(&self) -> NextOutMsg {
         loop {
             let notified = self.notify.notified();
             {
@@ -155,7 +170,7 @@ impl WsSessionOutbox {
                 if let Some(text) = st.direct.pop_front() {
                     return NextOutMsg::Text(text);
                 }
-                if st.close_requested {
+                if self.closing.is_cancelled() {
                     return NextOutMsg::Close;
                 }
                 if let Some(snap) = st.pending_snapshot.take() {
@@ -203,6 +218,12 @@ impl WsSessionRegistry {
         }
     }
 
+    pub fn is_authenticated(&self, session_id: u64) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|session| session.authenticated && !session.outbox.closing.is_cancelled())
+    }
+
     pub fn authenticated_sessions(&self) -> Vec<BrowserSessionView> {
         self.sessions
             .values()
@@ -221,20 +242,24 @@ impl WsSessionRegistry {
         self.sessions.len()
     }
 
+    pub fn has_subscribers(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|session| session.authenticated && session.subscribed)
+    }
+
     pub fn send_direct(&self, session_id: u64, msg: &BrowserServerMsg) {
         if let Some(s) = self.sessions.get(&session_id) {
             s.outbox.send_direct(msg);
         }
     }
 
-    pub fn broadcast_snapshot(&self, tasks: &[BrowserTaskSummary]) {
-        let msg = BrowserServerMsg::TaskSnapshot {
-            tasks: tasks.to_vec(),
-        };
+    pub fn broadcast_snapshot(&self, tasks: Vec<BrowserTaskSummary>) {
+        let msg = BrowserServerMsg::TaskSnapshot { tasks };
         let Ok(json) = serde_json::to_string(&msg) else {
             return;
         };
-        let shared = Arc::new(json);
+        let shared = Utf8Bytes::from(json);
         for s in self.sessions.values() {
             if s.authenticated && s.subscribed {
                 s.outbox.set_snapshot(shared.clone());
@@ -301,14 +326,12 @@ pub fn start_browser_ws(
 
     let ipv6_enabled = v6_opt.is_some();
     let active_count = Arc::new(AtomicU64::new(0));
-    let next_session_id = Arc::new(AtomicU64::new(1));
     let mut join_handles = Vec::new();
 
     join_handles.push(tokio::spawn(accept_loop(
         v4,
         cmd_tx.clone(),
         cancel.clone(),
-        next_session_id.clone(),
         active_count.clone(),
     )));
 
@@ -317,7 +340,6 @@ pub fn start_browser_ws(
             v6,
             cmd_tx,
             cancel.clone(),
-            next_session_id,
             active_count,
         )));
     }
@@ -349,14 +371,7 @@ pub fn start_browser_ws_on_port(
         .map_err(|e| format!("local_addr failed: {e}"))?
         .port();
     let active_count = Arc::new(AtomicU64::new(0));
-    let next_session_id = Arc::new(AtomicU64::new(1));
-    let h = tokio::spawn(accept_loop(
-        v4,
-        cmd_tx,
-        cancel.clone(),
-        next_session_id,
-        active_count,
-    ));
+    let h = tokio::spawn(accept_loop(v4, cmd_tx, cancel.clone(), active_count));
     Ok(BrowserWsHandle {
         cancel,
         state: ListenState {
@@ -440,7 +455,6 @@ async fn accept_loop(
     listener: TcpListener,
     cmd_tx: mpsc::UnboundedSender<WsCommand>,
     cancel: CancellationToken,
-    next_session_id: Arc<AtomicU64>,
     active_count: Arc<AtomicU64>,
 ) {
     loop {
@@ -456,7 +470,7 @@ async fn accept_loop(
                     drop(stream);
                     continue;
                 }
-                let sid = next_session_id.fetch_add(1, Ordering::Relaxed);
+                let sid = next_session_id();
                 active_count.fetch_add(1, Ordering::Relaxed);
                 let tx = cmd_tx.clone();
                 let c = cancel.clone();
@@ -474,11 +488,18 @@ struct OriginCheckCallback;
 
 impl Callback for OriginCheckCallback {
     fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-        let origin = request
-            .headers()
-            .get("origin")
-            .and_then(|v| v.to_str().ok());
-        if is_allowed_origin(origin) {
+        let origins = request.headers().get_all("origin");
+        let mut origins = origins.iter();
+        let allowed = match origins.next() {
+            None => is_allowed_origin(None),
+            Some(origin) => {
+                origins.next().is_none()
+                    && origin
+                        .to_str()
+                        .is_ok_and(|value| is_allowed_origin(Some(value)))
+            }
+        };
+        if allowed {
             Ok(response)
         } else {
             let mut resp = ErrorResponse::new(Some("Forbidden origin".to_string()));
@@ -489,11 +510,11 @@ impl Callback for OriginCheckCallback {
 }
 
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
-    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = origin else {
         // Missing Origin is permitted for local CLI / integration tests.
         return true;
     };
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
     lower.starts_with("chrome-extension://")
         || lower.starts_with("moz-extension://")
         || lower.starts_with("extension://")
@@ -513,9 +534,58 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Extension 3.x first probes each candidate with a no-cors HTTP GET. A
+/// WebSocket-only server would just drop that request, so the extension
+/// would never try the authenticated connection. Return no data or cookies.
+async fn read_upgrade_or_answer_probe(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let mut prefix = Vec::with_capacity(1024);
+    let mut chunk = [0; 2048];
+    while prefix.len() < MAX_HTTP_HEADER_BYTES {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let start = prefix.len().saturating_sub(3);
+        prefix.extend_from_slice(&chunk[..n]);
+        let Some(end) = prefix[start..].windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let end = start + end;
+        if end + 4 > MAX_HTTP_HEADER_BYTES {
+            break;
+        }
+        let head = String::from_utf8_lossy(&prefix[..end]);
+        let mut lines = head.lines();
+        let mut parts = lines.next().unwrap_or_default().split(' ');
+        let is_probe = matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some("GET"), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None)
+                if target.starts_with('/')
+        );
+        let mut origin = None;
+        let mut valid_origin = true;
+        for (key, value) in lines.filter_map(|line| line.split_once(':')) {
+            if key.eq_ignore_ascii_case("upgrade") || key.eq_ignore_ascii_case("sec-websocket-key")
+            {
+                // Hand the complete original request to Tungstenite, including
+                // any bytes read past the header. It enforces Origin and framing.
+                return Ok(Some(prefix));
+            }
+            if key.eq_ignore_ascii_case("origin") {
+                valid_origin &= origin.replace(value).is_none() && value.is_ascii();
+            }
+        }
+        if is_probe && valid_origin && is_allowed_origin(origin) {
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await?;
+        }
+        break;
+    }
+    Ok(None)
+}
+
 async fn handle_ws_connection(
     session_id: u64,
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer: SocketAddr,
     cmd_tx: mpsc::UnboundedSender<WsCommand>,
     cancel: CancellationToken,
@@ -527,57 +597,65 @@ async fn handle_ws_connection(
         .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
         .max_message_size(Some(MAX_WS_MESSAGE_BYTES));
 
-    let ws_stream = match accept_hdr_async_with_config(stream, OriginCheckCallback, Some(ws_cfg)).await {
-        Ok(ws) => ws,
-        Err(_) => return,
+    let header = tokio::select! {
+        _ = cancel.cancelled() => return,
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_upgrade_or_answer_probe(&mut stream)
+        ) => match res {
+            Ok(Ok(Some(prefix))) => prefix,
+            _ => return,
+        }
     };
+    let (reader, writer) = stream.into_split();
+    let prefixed = tokio::io::join(std::io::Cursor::new(header).chain(reader), writer);
+    let ws_stream =
+        match accept_hdr_async_with_config(prefixed, OriginCheckCallback, Some(ws_cfg)).await {
+            Ok(ws) => ws,
+            Err(_) => return,
+        };
 
     let (mut sink, mut source) = ws_stream.split();
     let outbox = WsSessionOutbox::default();
-    let _ = cmd_tx.send(WsCommand::SessionConnected {
-        session_id,
-        outbox: outbox.clone(),
-    });
+    if cmd_tx
+        .send(WsCommand::SessionConnected {
+            session_id,
+            outbox: outbox.clone(),
+        })
+        .is_err()
+    {
+        return;
+    }
 
-    let authenticated = Arc::new(AtomicBool::new(false));
-    let writer_cancel = cancel.child_token();
-    let writer_cancel_task = writer_cancel.clone();
+    let mut authenticated = false;
     let writer_outbox = outbox.clone();
     let mut writer_task = tokio::spawn(async move {
         loop {
-            tokio::select! {
-                biased;
-                _ = writer_cancel_task.cancelled() => {
+            let text = match writer_outbox.next_msg().await {
+                NextOutMsg::Text(text) => text.into(),
+                NextOutMsg::Snapshot(text) => text,
+                NextOutMsg::Close => {
                     let _ = sink.close().await;
                     break;
                 }
-                next = writer_outbox.next_msg() => {
-                    match next {
-                        NextOutMsg::Text(text) => {
-                            if sink.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        NextOutMsg::Snapshot(text) => {
-                            if sink.send(Message::Text((*text).clone().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        NextOutMsg::Close => {
-                            let _ = sink.close().await;
-                            break;
-                        }
-                    }
-                }
+            };
+            if sink.send(Message::Text(text)).await.is_err() {
+                break;
             }
         }
     });
 
     let peer_addr = peer.to_string();
+    let mut writer_finished = false;
     loop {
         let msg = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = outbox.closing.cancelled() => break,
+            _ = &mut writer_task => {
+                writer_finished = true;
+                break;
+            }
             item = source.next() => match item {
                 Some(Ok(m)) => m,
                 _ => break,
@@ -621,6 +699,33 @@ async fn handle_ws_connection(
             }
         };
 
+        let rpc_id = match &parsed {
+            BrowserClientMsg::CreateTask { request_id, .. }
+            | BrowserClientMsg::TaskAction { request_id, .. } => Some(request_id),
+            _ => None,
+        };
+        if !authenticated
+            && !matches!(
+                &parsed,
+                BrowserClientMsg::PairRequest { .. } | BrowserClientMsg::Hello { .. }
+            )
+        {
+            outbox.send_direct(&BrowserServerMsg::Error {
+                message: "请先完成握手认证".to_string(),
+                code: "unauthorized".to_string(),
+                request_id: rpc_id.filter(|id| !id.is_empty()).cloned(),
+            });
+            break;
+        }
+        if rpc_id.is_some_and(|id| id.is_empty()) {
+            outbox.send_direct(&BrowserServerMsg::Error {
+                message: "缺少 requestId".to_string(),
+                code: "bad_request".to_string(),
+                request_id: None,
+            });
+            continue;
+        }
+
         match parsed {
             BrowserClientMsg::PairRequest {
                 request_id,
@@ -654,7 +759,7 @@ async fn handle_ws_connection(
                     break;
                 }
                 let outbox_wait = outbox.clone();
-                let wait_cancel = cancel.clone();
+                let wait_cancel = outbox.closing.clone();
                 // Wait asynchronously so this session can still receive disconnects/pings/cancel.
                 tokio::spawn(async move {
                     tokio::select! {
@@ -676,59 +781,51 @@ async fn handle_ws_connection(
                 client_kind,
                 install_type,
             } => {
-                let req_id_opt = request_id.filter(|s| !s.trim().is_empty());
+                let req_id_opt = request_id.filter(|s| !s.is_empty());
                 if protocol_version.as_u64() != Some(BROWSER_PROTOCOL_VERSION as u64) {
                     outbox.send_direct(&BrowserServerMsg::Error {
                         message: "协议版本不匹配".to_string(),
                         code: "protocol_mismatch".to_string(),
                         request_id: req_id_opt,
                     });
-                    outbox.request_close();
                     break;
                 }
-                let (rtx, rrx) = oneshot::channel();
-                if cmd_tx
-                    .send(WsCommand::Authenticate {
-                        session_id,
-                        token,
-                        extension_version: extension_version.unwrap_or_default(),
-                        client_kind: client_kind.unwrap_or_default(),
-                        install_type: install_type.unwrap_or_default(),
-                        reply: rtx,
-                    })
-                    .is_err()
+                authenticated = if let serde_json::Value::String(token) = token
+                    && !token.is_empty()
                 {
-                    break;
-                }
-                match rrx.await {
-                    Ok(true) => {
-                        authenticated.store(true, Ordering::SeqCst);
-                        outbox.send_direct(&BrowserServerMsg::HelloAck {
-                            protocol_version: BROWSER_PROTOCOL_VERSION,
-                            app_version: APP_VERSION.to_string(),
-                            capabilities: BrowserCapabilities::default(),
-                        });
-                    }
-                    _ => {
-                        outbox.send_direct(&BrowserServerMsg::Error {
-                            message: "配对令牌无效".to_string(),
-                            code: "unauthorized".to_string(),
-                            request_id: req_id_opt,
-                        });
-                        outbox.request_close();
+                    let (rtx, rrx) = oneshot::channel();
+                    if cmd_tx
+                        .send(WsCommand::Authenticate {
+                            session_id,
+                            token,
+                            extension_version: extension_version.unwrap_or_default(),
+                            client_kind: client_kind.unwrap_or_default(),
+                            install_type: install_type.unwrap_or_default(),
+                            reply: rtx,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
+                    matches!(rrx.await, Ok(true))
+                } else {
+                    false
+                };
+                if !authenticated {
+                    outbox.send_direct(&BrowserServerMsg::Error {
+                        message: "配对令牌无效".to_string(),
+                        code: "unauthorized".to_string(),
+                        request_id: req_id_opt,
+                    });
+                    break;
                 }
+                outbox.send_direct(&BrowserServerMsg::HelloAck {
+                    protocol_version: BROWSER_PROTOCOL_VERSION,
+                    app_version: APP_VERSION.to_string(),
+                    capabilities: BrowserCapabilities::default(),
+                });
             }
             BrowserClientMsg::SubscribeTasks => {
-                if !authenticated.load(Ordering::SeqCst) {
-                    outbox.send_direct(&BrowserServerMsg::Error {
-                        message: "请先完成握手认证".to_string(),
-                        code: "unauthorized".to_string(),
-                        request_id: None,
-                    });
-                    continue;
-                }
                 let (rtx, rrx) = oneshot::channel();
                 if cmd_tx
                     .send(WsCommand::SubscribeTasks {
@@ -750,14 +847,6 @@ async fn handle_ws_connection(
                 draft,
                 payload,
             } => {
-                if !authenticated.load(Ordering::SeqCst) {
-                    outbox.send_direct(&BrowserServerMsg::Error {
-                        message: "请先完成握手认证".to_string(),
-                        code: "unauthorized".to_string(),
-                        request_id: (!request_id.is_empty()).then_some(request_id),
-                    });
-                    continue;
-                }
                 let parsed_payload: BrowserPayload = match serde_json::from_value(payload) {
                     Ok(p) => p,
                     Err(e) => {
@@ -799,14 +888,6 @@ async fn handle_ws_connection(
                 task_id,
                 action,
             } => {
-                if !authenticated.load(Ordering::SeqCst) {
-                    outbox.send_direct(&BrowserServerMsg::Error {
-                        message: "请先完成握手认证".to_string(),
-                        code: "unauthorized".to_string(),
-                        request_id: (!request_id.is_empty()).then_some(request_id),
-                    });
-                    continue;
-                }
                 let Some(tid) = task_id.filter(|s| !s.trim().is_empty()) else {
                     outbox.send_direct(&BrowserServerMsg::TaskActionResult {
                         request_id,
@@ -815,7 +896,8 @@ async fn handle_ws_connection(
                     });
                     continue;
                 };
-                let Some(parsed_action) = action.as_deref().and_then(WsTaskAction::parse_wire) else {
+                let Some(parsed_action) = action.as_deref().and_then(WsTaskAction::parse_wire)
+                else {
                     outbox.send_direct(&BrowserServerMsg::TaskActionResult {
                         request_id,
                         ok: false,
@@ -826,6 +908,7 @@ async fn handle_ws_connection(
                 let (rtx, rrx) = oneshot::channel();
                 if cmd_tx
                     .send(WsCommand::TaskAction {
+                        session_id,
                         request_id,
                         task_id: tid,
                         action: parsed_action,
@@ -843,12 +926,193 @@ async fn handle_ws_connection(
     }
 
     outbox.request_close();
-    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task)
-        .await
-        .is_err()
+    if !writer_finished
+        && tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task)
+            .await
+            .is_err()
     {
-        writer_cancel.cancel();
+        writer_task.abort();
         let _ = writer_task.await;
     }
     let _ = cmd_tx.send(WsCommand::SessionClosed { session_id });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_tungstenite::{WebSocketStream, client_async};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    async fn connect(port: u16) -> WebSocketStream<TcpStream> {
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        timeout(
+            TEST_TIMEOUT,
+            client_async(format!("ws://127.0.0.1:{port}/bridge?profile=test"), tcp),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+    }
+
+    async fn receive(ws: &mut WebSocketStream<TcpStream>) -> Message {
+        timeout(TEST_TIMEOUT, ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn command(rx: &mut mpsc::UnboundedReceiver<WsCommand>) -> WsCommand {
+        timeout(TEST_TIMEOUT, rx.recv()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn extension_probe_accepts_configured_path_without_creating_a_session() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = start_browser_ws_on_port(0, tx, CancellationToken::new()).unwrap();
+        let port = listener.state.port.unwrap();
+        let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tcp.write_all(b"GET /bridge?profile=test HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://testext\r\n\r\n")
+            .await.unwrap();
+        let mut reply = String::new();
+        timeout(TEST_TIMEOUT, tcp.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        listener.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_authentication_flushes_the_error_and_closes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = start_browser_ws_on_port(0, tx, CancellationToken::new()).unwrap();
+        for (request, expected_code) in [
+            (
+                json!({"type": "hello", "requestId": "version", "token": "test-token"}),
+                "protocol_mismatch",
+            ),
+            (
+                json!({"type": "hello", "requestId": "token", "protocolVersion": 2, "token": null}),
+                "unauthorized",
+            ),
+            (
+                json!({"type": "task_action", "requestId": "action", "taskId": "test-task", "action": "toggle_pause"}),
+                "unauthorized",
+            ),
+        ] {
+            let mut ws = connect(listener.state.port.unwrap()).await;
+            let WsCommand::SessionConnected { session_id, .. } = command(&mut rx).await else {
+                panic!("expected session registration");
+            };
+            ws.send(Message::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            let response: Value =
+                serde_json::from_str(receive(&mut ws).await.into_text().unwrap().as_str()).unwrap();
+            assert_eq!(response["type"], "error");
+            assert_eq!(response["code"], expected_code);
+            assert_eq!(response["requestId"], request["requestId"]);
+            assert!(matches!(receive(&mut ws).await, Message::Close(_)));
+            assert!(
+                matches!(command(&mut rx).await, WsCommand::SessionClosed { session_id: id } if id == session_id)
+            );
+        }
+        listener.stop();
+    }
+
+    #[tokio::test]
+    async fn revoked_session_closes_and_replacement_listener_uses_a_new_id() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let listener = start_browser_ws_on_port(0, tx.clone(), CancellationToken::new()).unwrap();
+        let mut ws = connect(listener.state.port.unwrap()).await;
+        let WsCommand::SessionConnected { session_id, outbox } = command(&mut rx).await else {
+            panic!("expected session registration");
+        };
+        let mut sessions = WsSessionRegistry::default();
+        sessions.insert(session_id, outbox);
+        ws.send(Message::Text(json!({
+            "type": "hello", "protocolVersion": 2, "token": "test-token",
+            "extensionVersion": "3.0.2", "clientKind": "browser_extension", "installType": "normal"
+        }).to_string().into())).await.unwrap();
+        let WsCommand::Authenticate {
+            session_id: id,
+            token,
+            extension_version,
+            client_kind,
+            install_type,
+            reply,
+        } = command(&mut rx).await
+        else {
+            panic!("expected hello authentication");
+        };
+        assert_eq!(id, session_id);
+        assert_eq!(token, "test-token");
+        sessions.set_authenticated(
+            id,
+            BrowserSessionView {
+                version: extension_version,
+                client_kind,
+                install_type,
+            },
+        );
+        reply.send(true).unwrap();
+        let response = receive(&mut ws).await.into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(response.as_str()).unwrap()["type"],
+            "hello_ack"
+        );
+
+        ws.send(Message::Text(
+            json!({"type": "task_action", "taskId": "test-task", "action": "toggle_pause"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let response = receive(&mut ws).await.into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(response.as_str()).unwrap()["code"],
+            "bad_request"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        sessions.disconnect_authenticated();
+        let response = receive(&mut ws).await.into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(response.as_str()).unwrap()["code"],
+            "unauthorized"
+        );
+        assert!(matches!(receive(&mut ws).await, Message::Close(_)));
+        assert!(
+            matches!(command(&mut rx).await, WsCommand::SessionClosed { session_id: id } if id == session_id)
+        );
+        listener.stop();
+
+        let replacement = start_browser_ws_on_port(0, tx, CancellationToken::new()).unwrap();
+        let _ws = connect(replacement.state.port.unwrap()).await;
+        assert!(
+            matches!(command(&mut rx).await, WsCommand::SessionConnected { session_id: id, .. } if id != session_id)
+        );
+        replacement.stop();
+    }
 }

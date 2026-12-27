@@ -41,7 +41,7 @@ class RsTaskDraft:
         self._items: list[DraftItem] = []
         self._baseOptions: dict[str, Any] = {}
         self._confirming = False
-        self._pendingConfirmations: dict[str, tuple[DraftItem, RsTask, dict[str, Any]]] = {}
+        self._pendingConfirmations: dict[str, tuple[DraftItem, RsTask]] = {}
         self._confirmHadFailure = False
 
     def urls(self) -> list[str]:
@@ -84,15 +84,14 @@ class RsTaskDraft:
         mutate(item.task)  # type: ignore[arg-type]
         self.itemsChanged.emit()
 
-    def setBaseOptions(self, options: dict) -> None:
+    def setBaseOptions(self, options: dict, *, applyChanges: bool = True) -> None:
+        changed = {key: value for key, value in options.items() if self._baseOptions.get(key) != value}
         self._baseOptions = dict(options)
+        if not applyChanges or not changed:
+            return
         for item in self._items:
             if item.task is not None:
-                # Preserve browser-draft-supplied destination/workers/headers unless explicitly overridden
-                opts = self._buildOptions(item)
-                if getattr(item.task, "draftId", None):
-                    opts = {k: v for k, v in opts.items() if k in {"outputFolder", "subworkerCount", "category"}}
-                item.task.setOptions(opts)
+                item.task.setOptions(changed)
         self.itemsChanged.emit()
 
     def setUrlCategory(self, url: str, categoryId: str | None) -> None:
@@ -200,14 +199,11 @@ class RsTaskDraft:
     def confirm(self, autoStart: bool = True) -> None:
         if self._confirming:
             return
-        ready: list[tuple[DraftItem, RsTask, dict[str, Any]]] = []
+        ready: list[tuple[DraftItem, RsTask]] = []
         waitingParse = False
         for item in self._items:
             if item.task is not None:
-                opts = self._buildOptions(item)
-                if getattr(item.task, "draftId", None):
-                    opts = {k: v for k, v in opts.items() if k in {"outputFolder", "subworkerCount", "category"}}
-                ready.append((item, item.task, opts))  # type: ignore[arg-type]
+                ready.append((item, item.task))  # type: ignore[arg-type]
             elif item.parseId:
                 item.confirmedOptions = self._buildOptions(item)
                 item.confirmedAutoStart = autoStart
@@ -222,8 +218,8 @@ class RsTaskDraft:
         self._pendingConfirmations.clear()
         self.confirmingChanged.emit(True)
 
-        for item, task, opts in ready:
-            self._submitConfirmation(item, task, opts, autoStart)
+        for item, task in ready:
+            self._submitConfirmation(item, task, autoStart)
 
         if not self._pendingConfirmations and not waitingParse:
             self._finishConfirmation()
@@ -232,12 +228,10 @@ class RsTaskDraft:
         self,
         item: DraftItem,
         task: RsTask,
-        options: dict[str, Any],
         autoStart: bool,
     ) -> None:
-        task.setOptions(options)
         key = f"{item.url}::{id(item)}"
-        self._pendingConfirmations[key] = (item, task, options)
+        self._pendingConfirmations[key] = (item, task)
         try:
             future = self._add(task, autoStart)
         except Exception as exc:
@@ -251,14 +245,17 @@ class RsTaskDraft:
 
         future.add_done_callback(onDone)
 
-    def _onConfirmResult(self, key: str, _result: Any, exc: BaseException | None) -> None:
+    def _onConfirmResult(self, key: str, result: Any, exc: BaseException | None) -> None:
         entry = self._pendingConfirmations.pop(key, None)
         if entry is None:
             return
-        item, task, _options = entry
-        if exc is None:
+        item, task = entry
+        if exc is None and ((result or {}).get("data") or {}).get("drafted"):
+            # The daemon routes a replacement draft when the save name needs confirmation.
+            self._confirmHadFailure = True
+        elif exc is None:
             saveLastOutputFolder(task.outputFolder)
-            if item in self._items:
+            if item.task is task and item in self._items:
                 self._items.remove(item)
         else:
             self._confirmHadFailure = True
@@ -315,11 +312,11 @@ class RsTaskDraft:
         item.parseId = ""
 
         if item.confirmedOptions is not None:
-            options = item.confirmedOptions
             autoStart = item.confirmedAutoStart
+            task.setOptions(item.confirmedOptions)
             item.confirmedOptions = None
             item.task = task  # type: ignore[assignment]
-            self._submitConfirmation(item, task, options, autoStart)
+            self._submitConfirmation(item, task, autoStart)
             return
 
         task.setOptions(self._buildOptions(item))

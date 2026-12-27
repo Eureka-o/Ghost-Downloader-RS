@@ -4,6 +4,7 @@ use crate::http::{
     send_with_redirects,
 };
 use crate::providers::{DownloadCandidate, plan_download};
+use crate::scheduler::{Adaptive, ConnectionPool};
 use crate::storage::{Storage, atomic_write_bytes, now_unix_secs};
 use crate::win32;
 use bytes::{Bytes, BytesMut};
@@ -21,10 +22,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const LEASE_CHUNK_BYTES: usize = 64 * 1024;
@@ -75,6 +75,10 @@ impl GlobalLimiter {
         st.last_refill = Instant::now();
         drop(st);
         self.notify.notify_waiters();
+    }
+
+    pub(crate) fn rate_bps(&self)->Option<u64>{
+        self.inner.lock().unwrap().rate_bps
     }
 
     pub fn is_limited(&self) -> bool {
@@ -193,41 +197,62 @@ impl GlobalLimiter {
         }
     }
 
-    pub fn refund(&self, unused: usize) {
-        if unused == 0 {
-            return;
+    /// Charge exactly the bytes we hand to the writer. HTTP frames are not
+    /// bounded by LEASE_CHUNK_BYTES and a low-rate bucket can be much smaller.
+    async fn receive(
+        &self,
+        response: &mut reqwest::Response,
+        pending: &mut Bytes,
+        cancel: &CancellationToken,
+    ) -> Result<BodyRead, reqwest::Error> {
+        if cancel.is_cancelled() {
+            return Ok(BodyRead::Cancelled);
         }
-        let mut st = self.inner.lock().unwrap();
-        if st.rate_bps.is_some() {
-            st.available = (st.available + unused as f64).min(st.capacity as f64);
-            drop(st);
-            self.notify.notify_waiters();
+        while pending.is_empty() {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(BodyRead::Cancelled),
+                chunk = response.chunk() => chunk?,
+            };
+            let Some(data) = next else {
+                return Ok(BodyRead::Eof);
+            };
+            *pending = data;
         }
+        let wanted = pending.len().min(LEASE_CHUNK_BYTES);
+        let Some(count) = self.acquire(wanted, cancel).await else {
+            return Ok(BodyRead::Cancelled);
+        };
+        Ok(BodyRead::Data(pending.split_to(count)))
     }
+}
+
+enum BodyRead {
+    Data(Bytes),
+    Eof,
+    Cancelled,
 }
 
 fn bucket_capacity(rate_bps: u64) -> u64 {
     (rate_bps / 4).clamp(4 * 1024, 1024 * 1024)
 }
 
-/// Serialized per-file disk writer running on Tokio's bounded blocking pool.
+/// Every worker writes directly into the final directory's one .part file.
+/// Queue on the async side *before* taking a blocking-pool thread. An idle
+/// transfer or a task waiting for quota must not strand a blocking thread
+/// needed to open files, checkpoint progress, or complete other downloads.
 struct DiskWriter {
-    tx: mpsc::Sender<DiskOp>,
-    join: tokio::task::JoinHandle<()>,
+    file: Arc<tokio::sync::Mutex<File>>,
+    #[cfg(test)]
+    writes: Option<WriteAudit>,
 }
 
-enum DiskOp {
-    Write {
-        offset: u64,
-        data: Bytes,
-        reply: oneshot::Sender<io::Result<()>>,
-    },
-    Sync {
-        reply: oneshot::Sender<io::Result<()>>,
-    },
-    Close {
-        reply: oneshot::Sender<io::Result<()>>,
-    },
+#[cfg(test)]
+pub(crate) type WriteAudit = Arc<Mutex<Vec<(u64, u64)>>>;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AUDIT_WRITES: WriteAudit;
 }
 
 impl DiskWriter {
@@ -235,26 +260,25 @@ impl DiskWriter {
         path: PathBuf,
         preallocate_size: Option<u64>,
         sparse: bool,
-        truncate_zero: bool,
+        start_fresh: bool,
     ) -> Result<Self, TaskError> {
-        let open_path = path.clone();
         let file = tokio::task::spawn_blocking(move || -> io::Result<File> {
-            if let Some(parent) = open_path.parent() {
+            if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .open(&open_path)?;
-            if truncate_zero {
-                file.set_len(0)?;
-            } else if let Some(total) = preallocate_size {
+                .create(start_fresh)
+                .truncate(start_fresh)
+                .open(&path)?;
+            if let Some(total) = preallocate_size {
+                // Mark the fresh file sparse *before* extending it. NTFS then
+                // allocates ranges when payload arrives, without a zero-fill pass.
                 if sparse {
                     let _ = win32::set_sparse_file(&file);
                 }
-                let cur_len = file.metadata()?.len();
-                if cur_len != total {
+                if file.metadata()?.len() != total {
                     file.set_len(total)?;
                 }
             }
@@ -263,84 +287,66 @@ impl DiskWriter {
         .await
         .map_err(|e| TaskError::permanent("disk_open_panic", format!("打开文件线程失败: {e}"), None))?
         .map_err(|e| TaskError::permanent("disk_open_error", format!("无法创建临时文件: {e}"), None))?;
-
-        let (tx, mut rx) = mpsc::channel::<DiskOp>(64);
-        let join = tokio::task::spawn_blocking(move || {
-            let mut file_opt = Some(file);
-            while let Some(op) = rx.blocking_recv() {
-                match op {
-                    DiskOp::Write {
-                        offset,
-                        data,
-                        reply,
-                    } => {
-                        let res = match file_opt.as_ref() {
-                            Some(f) => write_all_at(f, offset, &data),
-                            None => Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "disk writer closed",
-                            )),
-                        };
-                        let _ = reply.send(res);
-                    }
-                    DiskOp::Sync { reply } => {
-                        let res = match file_opt.as_ref() {
-                            Some(f) => f.sync_data(),
-                            None => Ok(()),
-                        };
-                        let _ = reply.send(res);
-                    }
-                    DiskOp::Close { reply } => {
-                        let res = if let Some(f) = file_opt.take() {
-                            let r = f.sync_data();
-                            drop(f);
-                            r
-                        } else {
-                            Ok(())
-                        };
-                        let _ = reply.send(res);
-                        break;
-                    }
-                }
-            }
-        });
-
-        Ok(Self { tx, join })
+        Ok(Self {
+            file: Arc::new(tokio::sync::Mutex::new(file)),
+            #[cfg(test)]
+            writes: AUDIT_WRITES.try_with(Arc::clone).ok(),
+        })
     }
 
     async fn write_at(&self, offset: u64, data: Bytes) -> Result<(), TaskError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(DiskOp::Write {
-                offset,
-                data,
-                reply: reply_tx,
-            })
+        let file = self.file.clone().lock_owned().await;
+        #[cfg(test)]
+        let len = data.len() as u64;
+        tokio::task::spawn_blocking(move || write_all_at(&file, offset, &data))
             .await
-            .map_err(|_| TaskError::permanent("disk_closed", "磁盘写入通道已关闭", None))?;
-        reply_rx
-            .await
-            .map_err(|_| TaskError::permanent("disk_closed", "磁盘写入已中断", None))?
-            .map_err(|e| TaskError::permanent("disk_write_error", format!("写入磁盘失败: {e}"), None))
+            .map_err(|e| TaskError::permanent("disk_write_panic", format!("磁盘写入已中断: {e}"), None))?
+            .map_err(|e| TaskError::permanent("disk_write_error", format!("写入磁盘失败: {e}"), None))?;
+        #[cfg(test)]
+        if let Some(writes) = &self.writes {
+            writes.lock().unwrap().push((offset, offset + len));
+        }
+        Ok(())
+    }
+
+    // A fallback stream replays saved spans. Check them read-only even
+    // if the current response has an ETag that the old checkpoint lacked.
+    async fn check_existing(&self, offset: u64, data: Bytes) -> Result<(), TaskError> {
+        let file = self.file.clone().lock_owned().await;
+        let matches = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            use std::os::windows::fs::FileExt;
+            let mut bytes = vec![0; data.len()];
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let n = file.seek_read(&mut bytes[pos..], offset + pos as u64)?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                pos += n;
+            }
+            Ok(bytes.as_slice() == data.as_ref())
+        })
+        .await
+        .map_err(|e| TaskError::permanent("disk_read_panic", format!("校验线程失败: {e}"), None))?
+        .map_err(|e| TaskError::permanent("disk_read_error", format!("读取已下载的数据失败: {e}"), None))?;
+        if !matches {
+            return Err(TaskError::permanent(
+                "saved_bytes_changed", "文件内容与已下载的部分不一致，请重新下载", None,
+            ));
+        }
+        Ok(())
     }
 
     async fn sync_barrier(&self) -> Result<(), TaskError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(DiskOp::Sync { reply: reply_tx }).await.is_err() {
-            return Ok(());
-        }
-        reply_rx
+        let file = self.file.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || file.sync_data())
             .await
-            .map_err(|_| TaskError::permanent("disk_closed", "磁盘同步已中断", None))?
+            .map_err(|e| TaskError::permanent("disk_sync_panic", format!("磁盘同步已中断: {e}"), None))?
             .map_err(|e| TaskError::permanent("disk_sync_error", format!("同步磁盘失败: {e}"), None))
     }
 
     async fn close(self) -> Result<(), TaskError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = self.tx.send(DiskOp::Close { reply: reply_tx }).await;
-        let _ = reply_rx.await;
-        let _ = self.join.await;
-        Ok(())
+        self.sync_barrier().await
     }
 }
 
@@ -400,27 +406,102 @@ pub enum EngineEvent {
     },
 }
 
+/// A coordinator can remove a task before its last checkpoint is flushed.
+/// Serialize retirement and record publication for this transfer only. Keep
+/// the actual committed path, including any late conflict rename, for Cancel.
+#[derive(Clone, Default)]
+pub struct TransferFiles(Arc<Mutex<Publication>>);
+
+#[derive(Default)]
+struct Publication {
+    // FTP never includes passwords in events. Hold the login here so that
+    // a checkpoint can atomically replace the protected task after a crash.
+    ftp_login: Option<ghostdl_core::task::FtpLogin>,
+    category_change:Option<Option<String>>,
+    retired: bool,
+    output: Option<(PathBuf,String)>,
+}
+
+impl TransferFiles {
+    pub fn save_category(&self,storage:&Storage,record:&TaskRecord)->Result<(),String>{
+        let mut state=self.0.lock().unwrap();
+        if state.retired{return Err("任务已移除".into());}
+        storage.save_task(record)?;
+        state.category_change=Some(record.options.category_id.clone());
+        Ok(())
+    }
+    pub fn remember_login(&self, login:Option<ghostdl_core::task::FtpLogin>) {
+        self.0.lock().unwrap().ftp_login=login;
+    }
+    pub fn retire(&self) {
+        self.0.lock().unwrap().retired = true;
+    }
+
+    pub fn mark_owned(&self, path: PathBuf) {
+        let stamp=crate::outputs::identity(&path);
+        self.restore_output(path,stamp);
+    }
+    pub fn restore_output(&self,path:PathBuf,stamp:Option<String>){
+        self.0.lock().unwrap().output=stamp.map(|s|(path,s));
+    }
+    pub fn identity(&self)->Option<String>{
+        self.0.lock().unwrap().output.as_ref().map(|(_,id)|id.clone())
+    }
+
+    pub fn take_output(&self) -> Option<(PathBuf,String)> {
+        self.0.lock().unwrap().output.take()
+    }
+}
+
 pub struct TaskRunContext {
     pub record: TaskRecord,
-    pub output_owned_flag: Arc<AtomicBool>,
+    pub files: TransferFiles,
     pub config: AppConfig,
     pub clients: HttpClients,
     pub hf_token: Option<String>,
     pub storage: Storage,
     pub limiter: Arc<GlobalLimiter>,
-    pub worker_budget: Arc<Semaphore>,
+    pub worker_budget: Arc<ConnectionPool>,
     pub cancel: CancellationToken,
     pub events_tx: mpsc::UnboundedSender<EngineEvent>,
 }
 
+impl TaskRunContext {
+    pub(crate) fn save_record(&self, record: &TaskRecord) -> Result<(), String> {
+        let state = self.files.0.lock().unwrap();
+        if state.retired {
+            return Ok(());
+        }
+        if state.ftp_login.is_some() || state.category_change.is_some() || (record.output_owned&&state.output.is_some()) {
+            let mut protected=record.clone();
+            if record.output_owned{protected.options.output_identity=state.output.as_ref().map(|(_,id)|id.clone());}
+            if let Some(login)=&state.ftp_login{protected.options.ftp_login=Some(login.clone());}
+            if let Some(id)=&state.category_change{protected.options.category_id=id.clone();}
+            return self.storage.save_task(&protected)
+        }
+        self.storage.save_task(record)
+    }
+}
+
 pub async fn run_download_task(mut ctx: TaskRunContext) {
+    use ghostdl_core::task::ProviderKind;
+    match ctx.record.provider{
+        ProviderKind::Ftp=>return crate::ftp_engine::run(ctx).await,
+        ProviderKind::Zip=>return crate::zip_pack::run(ctx).await,
+        ProviderKind::Media | ProviderKind::Torrent | ProviderKind::Ed2k=>{
+            // Only runtimes::run_verified may dispatch executable-backed providers.
+            fail_task(&ctx,TaskError::permanent("tool_not_verified","工具缺失或无法验证其文件",None));
+            return;
+        }
+        _=>{}
+    }
     let task_id = ctx.record.task_id.clone();
     let generation = ctx.record.generation;
 
     if ctx.cancel.is_cancelled() {
         ctx.record.status = TaskStatus::Paused;
         ctx.record.updated_at = now_unix_secs();
-        let _ = ctx.storage.save_task(&ctx.record);
+        let _ = ctx.save_record(&ctx.record);
         let _ = ctx.events_tx.send(EngineEvent::Paused {
             task_id,
             generation,
@@ -436,7 +517,7 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         _ = ctx.cancel.cancelled() => {
             ctx.record.status = TaskStatus::Paused;
             ctx.record.updated_at = now_unix_secs();
-            let _ = ctx.storage.save_task(&ctx.record);
+            let _ = ctx.save_record(&ctx.record);
             let _ = ctx.events_tx.send(EngineEvent::Paused {
                 task_id,
                 generation,
@@ -461,22 +542,17 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         }
     };
 
-    if let Some(ref rev) = plan.pinned_revision {
-        ctx.record.pinned_revision = Some(rev.clone());
-    }
-    if let Some(ref sha) = plan.expected_sha256 {
-        ctx.record.expected_sha256 = Some(sha.clone());
-    }
     ctx.record.provider = plan.provider;
 
     let mut cand_idx = 0usize;
+    let mut preflight: Option<ProbeResult> = None;
     let mut last_err: Option<TaskError> = None;
 
     while cand_idx < plan.candidates.len() {
         if ctx.cancel.is_cancelled() {
             ctx.record.status = TaskStatus::Paused;
             ctx.record.updated_at = now_unix_secs();
-            let _ = ctx.storage.save_task(&ctx.record);
+            let _ = ctx.save_record(&ctx.record);
             let _ = ctx.events_tx.send(EngineEvent::Paused {
                 task_id,
                 generation,
@@ -502,7 +578,7 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             _ = ctx.cancel.cancelled() => {
                 ctx.record.status = TaskStatus::Paused;
                 ctx.record.updated_at = now_unix_secs();
-                let _ = ctx.storage.save_task(&ctx.record);
+                let _ = ctx.save_record(&ctx.record);
                 let _ = ctx.events_tx.send(EngineEvent::Paused {
                     task_id,
                     generation,
@@ -511,17 +587,20 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
                 });
                 return;
             }
-            r = probe_http_resource(
+            r = async {
+                if let Some(result)=preflight.take() {return Ok(result);}
+                crate::providers::probe_route(&cand,probe_http_resource(
                 &client,
                 &cand.url,
                 &ctx.record.source_url,
-                &ctx.record.headers,
+                plan.configured_headers().unwrap_or(&ctx.record.headers),
                 &cand.policy,
                 explicit_name,
                 &ctx.record.task_id,
                 plan.provider,
                 &cand.route_label,
-            ) => r
+                )).await
+            } => r
         };
 
         let mut probe = match probe_res {
@@ -545,6 +624,26 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
 
         // Check whether existing .ghd progress can be resumed safely.
         let resumed_segments = try_load_resumable_segments(&ctx.record, &probe);
+        if ctx.record.options.verify_existing && resumed_segments.is_none(){
+            fail_task(&ctx,TaskError::permanent("edited_source_mismatch",
+                "无法用新链接验证旧进度，已保留下载数据。请恢复原链接或手动重新下载。",None));
+            return;
+        }
+        if cand_idx!=0 && resumed_segments.is_none() && ctx.record.received_bytes>0 && ctx.record.partial_path.exists() {
+            fail_task(&ctx,TaskError::retryable("source_changed","备用源与已下载内容不匹配，已保留原文件与进度。请检查下载来源后重试。",None));
+            return;
+        }
+        // Equal lengths alone cannot establish identity across restarts.
+        // Without an earlier validator or an end-to-end digest, compare the
+        // saved bytes while streaming and only write the missing intervals.
+        let verify_prefixes = resumed_segments.as_ref().is_some_and(|segments| {
+            segments.iter().any(|s| s.completed() > 0)
+                && (ctx.record.options.verify_existing ||
+                (ctx.record.validator.strong_etag.is_none()
+                && ctx.record.validator.last_modified.is_none()
+                && ctx.record.expected_sha256.is_none()
+                && probe.expected_sha256.is_none()))
+        });
 
         // Apply probed metadata and enforce conflict policy before writing any output.
         let desired_name = if !ctx.record.has_explicit_name && !probe.filename.is_empty() {
@@ -552,6 +651,21 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         } else {
             ctx.record.name.clone()
         };
+        // A Content-Disposition filename can become available only now. Route
+        // before creating the target, and never relocate a partial download.
+        if ctx.config.categories.enabled && ctx.record.options.auto_directory
+            && !ctx.record.has_explicit_name && !ctx.record.output_owned && resumed_segments.is_none()
+            && !ctx.record.partial_path.exists() && !ctx.record.progress_path.exists(){
+            let folder=ctx.config.categories.output(&ctx.config.download_folder, &desired_name);
+            if folder!=ctx.record.output_folder{
+                if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err(){
+                    fail_task(&ctx, TaskError::permanent("invalid_folder","无法创建分类目录",None));return;
+                }
+                ctx.record.partial_path=folder.join(format!("{}.{}.ghostdl.part",&desired_name,&ctx.record.task_id));
+                ctx.record.progress_path=folder.join(format!("{}.{}.ghostdl.ghd",&desired_name,&ctx.record.task_id));
+                ctx.record.output_folder=folder;
+            }
+        }
         let resolved_name = if resumed_segments.is_none()
             && !ctx.record.output_owned
             && ctx.record.output_folder.join(&desired_name).exists()
@@ -585,15 +699,38 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         } else {
             desired_name
         };
+        if resumed_segments.is_none() {
+            // Discard stale offsets before publishing new validators. A crash
+            // between those operations must not relabel an old checkpoint.
+            if let Err(err) = std::fs::remove_file(&ctx.record.progress_path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                fail_task(&ctx, TaskError::permanent(
+                    "ckpt_reset", format!("清除失效的下载进度失败: {err}"), None,
+                ));
+                return;
+            }
+        }
+        if let Some(rev) = &plan.pinned_revision {
+            ctx.record.pinned_revision = Some(rev.clone());
+        }
+        if let Some(sha) = ctx.record.options.sha256.as_ref().or(plan.expected_sha256.as_ref()) {
+            ctx.record.expected_sha256 = Some(sha.clone());
+        }
         ctx.record.name = resolved_name;
         ctx.record.resolved_url = Some(probe.final_url.clone());
         ctx.record.active_route = cand.route_label.clone();
-        ctx.record.supports_range = probe.supports_range;
+        ctx.record.supports_range = probe.supports_range && !verify_prefixes;
         ctx.record.file_size = probe.file_size;
-        ctx.record.validator = EntityValidator {
-            strong_etag: probe.strong_etag.clone(),
-            last_modified: probe.last_modified.clone(),
-        };
+        if !verify_prefixes {
+            ctx.record.options.verify_existing=false;
+            // A pause before comparison is complete must not bless old bytes
+            // with an identity learned only from today's probe.
+            ctx.record.validator = EntityValidator {
+                strong_etag: probe.strong_etag.clone(),
+                last_modified: probe.last_modified.clone(),
+            };
+        }
         if resumed_segments.is_none() {
             ctx.record.received_bytes = 0;
         } else if let Some(ref segs) = resumed_segments {
@@ -602,7 +739,10 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         ctx.record.status = TaskStatus::Running;
         ctx.record.last_error = None;
         ctx.record.updated_at = now_unix_secs();
-        let _ = ctx.storage.save_task(&ctx.record);
+        if let Err(error) = persist_transfer(&ctx) {
+            fail_task(&ctx, error);
+            return;
+        }
 
         let _ = ctx.events_tx.send(EngineEvent::Probed {
             task_id: task_id.clone(),
@@ -621,25 +761,40 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             }
         }
 
-        let outcome = if probe.supports_range && probe.file_size.is_some() {
+        let outcome = if ctx.record.supports_range && probe.file_size.is_some() {
             run_ranged_transfer(
                 &mut ctx,
                 &client,
                 &cand,
                 &probe,
                 resumed_segments,
+                plan.candidates.get(cand_idx+1),
+                plan.configured_headers(),
             )
             .await
         } else {
-            run_sequential_transfer(&mut ctx, &client, &cand, &probe).await
+            run_sequential_transfer(
+                &mut ctx,
+                &client,
+                &cand,
+                &probe,
+                resumed_segments,
+                plan.configured_headers(),
+            )
+            .await
         };
 
         match outcome {
             TransferOutcome::Completed => return,
+            TransferOutcome::Switch(probe) => {
+                preflight=Some(*probe);
+                cand_idx+=1;
+                continue;
+            }
             TransferOutcome::Paused(segs) => {
                 ctx.record.status = TaskStatus::Paused;
                 ctx.record.updated_at = now_unix_secs();
-                let _ = ctx.storage.save_task(&ctx.record);
+                let _ = ctx.save_record(&ctx.record);
                 let _ = ctx.events_tx.send(EngineEvent::Paused {
                     task_id,
                     generation,
@@ -647,45 +802,6 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
                     segments: segs,
                 });
                 return;
-            }
-            TransferOutcome::FallbackToSequential => {
-                // Server unexpectedly returned 200 OK to a ranged request.
-                ctx.record.supports_range = false;
-                ctx.record.received_bytes = 0;
-                let _ = std::fs::remove_file(&ctx.record.progress_path);
-                let mut seq_probe = probe.clone();
-                seq_probe.supports_range = false;
-                match run_sequential_transfer(&mut ctx, &client, &cand, &seq_probe).await {
-                    TransferOutcome::Completed => return,
-                    TransferOutcome::Paused(segs) => {
-                        ctx.record.status = TaskStatus::Paused;
-                        ctx.record.updated_at = now_unix_secs();
-                        let _ = ctx.storage.save_task(&ctx.record);
-                        let _ = ctx.events_tx.send(EngineEvent::Paused {
-                            task_id,
-                            generation,
-                            record: ctx.record,
-                            segments: segs,
-                        });
-                        return;
-                    }
-                    TransferOutcome::Failed(err) => {
-                        if cand.is_mirror && cand_idx + 1 < plan.candidates.len() {
-                            last_err = Some(err);
-                            cand_idx += 1;
-                            continue;
-                        }
-                        fail_task(&ctx, err);
-                        return;
-                    }
-                    TransferOutcome::FallbackToSequential => {
-                        fail_task(
-                            &ctx,
-                            TaskError::permanent("range_mismatch", "服务器不支持断点续传且顺序下载失败", None),
-                        );
-                        return;
-                    }
-                }
             }
             TransferOutcome::Failed(err) => {
                 if cand.is_mirror && cand_idx + 1 < plan.candidates.len() {
@@ -707,7 +823,7 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
 
 fn try_load_resumable_segments(record: &TaskRecord, probe: &ProbeResult) -> Option<Vec<SegmentState>> {
     let total = probe.file_size?;
-    if !probe.supports_range || total == 0 {
+    if total == 0 {
         return None;
     }
     if record.file_size != Some(total) {
@@ -717,10 +833,17 @@ fn try_load_resumable_segments(record: &TaskRecord, probe: &ProbeResult) -> Opti
         return None;
     }
 
-    let validator_ok = if record.expected_sha256.is_some()
-        && record.expected_sha256 == probe.expected_sha256
+    // Compare the *previous* object identity before persisting today's plan.
+    // A digest mismatch must not be masked by an unchanged URL, date or ETag.
+    let validator_ok = if let (Some(previous), Some(current)) =
+        (&record.expected_sha256, &probe.expected_sha256)
     {
-        true
+        previous.eq_ignore_ascii_case(current)
+    } else if matches!(
+        (&record.pinned_revision, &probe.pinned_revision),
+        (Some(previous), Some(current)) if previous != current
+    ) {
+        false
     } else if let Some(old_etag) = &record.validator.strong_etag {
         probe.strong_etag.as_deref() == Some(old_etag.as_str())
     } else if let Some(old_lm) = &record.validator.last_modified {
@@ -733,15 +856,22 @@ fn try_load_resumable_segments(record: &TaskRecord, probe: &ProbeResult) -> Opti
     }
 
     let raw = std::fs::read(&record.progress_path).ok()?;
-    decode_and_validate_ghd(&raw, total, MAX_GHD_SEGMENTS).ok()
+    let states = decode_and_validate_ghd(&raw, total, MAX_GHD_SEGMENTS).ok()?;
+    let len = std::fs::metadata(&record.partial_path).ok()?.len();
+    // Never resume holes that would be filled with zeros after a truncated
+    // partial file was expanded back to its advertised size.
+    if states.iter().any(|s| s.completed() > 0 && s.pos > len) {
+        return None;
+    }
+    Some(states)
 }
 
-fn fail_task(ctx: &TaskRunContext, err: TaskError) {
+pub(crate) fn fail_task(ctx: &TaskRunContext, err: TaskError) {
     let mut rec = ctx.record.clone();
     rec.status = TaskStatus::Failed;
     rec.last_error = Some(err.clone());
     rec.updated_at = now_unix_secs();
-    let _ = ctx.storage.save_task(&rec);
+    let _ = ctx.save_record(&rec);
     let _ = ctx.events_tx.send(EngineEvent::Failed {
         task_id: rec.task_id.clone(),
         generation: rec.generation,
@@ -751,8 +881,8 @@ fn fail_task(ctx: &TaskRunContext, err: TaskError) {
 
 enum TransferOutcome {
     Completed,
+    Switch(Box<ProbeResult>),
     Paused(Vec<SegmentView>),
-    FallbackToSequential,
     Failed(TaskError),
 }
 
@@ -760,6 +890,7 @@ struct SegmentSlot {
     id: u64,
     state: SegmentState,
     active_worker: Option<u64>,
+    retire: Option<CancellationToken>,
     reserved_until: u64,
     speed_bps: u64,
 }
@@ -781,6 +912,7 @@ struct WriteLease {
     worker_id: u64,
     start: u64,
     end: u64,
+    final_chunk: bool,
 }
 
 impl WriteLease {
@@ -813,7 +945,7 @@ enum WorkerMsg {
         segment_id: u64,
         worker_id: u64,
     },
-    RateLimited,
+    RateLimited { worker_id: u64, wait: Duration },
     Failed {
         segment_id: u64,
         worker_id: u64,
@@ -826,6 +958,7 @@ struct WorkerLaunchArgs {
     worker_id: u64,
     start: u64,
     end: u64,
+    total_size: u64,
     client: reqwest::Client,
     url: String,
     headers: BTreeMap<String, String>,
@@ -833,9 +966,47 @@ struct WorkerLaunchArgs {
     if_range: Option<String>,
     writer: Arc<DiskWriter>,
     limiter: Arc<GlobalLimiter>,
-    budget: Arc<Semaphore>,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<WorkerMsg>,
+}
+
+/// The preferred mirror gets the entire start-up budget. A fallback uses
+/// actual bytes that reached disk, never a parallel speed test on each URL.
+#[derive(Default)]
+struct SlowRoute {
+    slow_secs:u8,
+    tried:bool,
+}
+impl SlowRoute {
+    fn sample(&mut self, rate:u64, limit:u64, remaining:u64, busy:bool)->bool {
+        if self.tried || limit==0 {return false;}
+        if !busy || rate>=limit || remaining<rate.saturating_mul(4).max(1_000_000) {
+            self.slow_secs=0;
+            return false;
+        }
+        self.slow_secs+=1;
+        if self.slow_secs<4 {return false;}
+        self.tried=true;
+        true
+    }
+}
+
+fn same_object(a:&ProbeResult,b:&ProbeResult)->bool{
+    a.file_size.is_some() && a.file_size==b.file_size && b.supports_range &&
+        ((a.strong_etag.is_some() && a.strong_etag==b.strong_etag) ||
+            (a.expected_sha256.as_ref().is_some_and(|s|s.len()==64) && a.pinned_revision.is_some()))
+}
+
+#[test]
+fn fallback_requires_sustained_slow_output_and_ignores_throttled_or_tail_samples(){
+    let mut w=SlowRoute::default();
+    for _ in 0..10 {assert!(!w.sample(42,1000,12_000_000,false));}
+    for _ in 0..3 {assert!(!w.sample(42,1000,12_000_000,true));}
+    assert!(!w.sample(1100,1000,12_000_000,true));
+    assert!(!w.sample(42,1000,200_000,true));
+    for _ in 0..3 {assert!(!w.sample(42,1000,12_000_000,true));}
+    assert!(w.sample(42,1000,12_000_000,true));
+    for _ in 0..10 {assert!(!w.sample(42,1000,12_000_000,true));}
 }
 
 async fn run_ranged_transfer(
@@ -844,14 +1015,20 @@ async fn run_ranged_transfer(
     cand: &DownloadCandidate,
     probe: &ProbeResult,
     resumed_segments: Option<Vec<SegmentState>>,
+    alternate:Option<&DownloadCandidate>,
+    configured_headers: Option<&BTreeMap<String, String>>,
 ) -> TransferOutcome {
     let total_size = probe.file_size.unwrap();
-    let initial_workers = ctx
-        .record
-        .requested_workers
-        .clamp(1, ctx.config.max_workers);
-    let max_workers = ctx.config.max_workers.max(initial_workers);
-    let min_seg_bytes = ctx.config.min_segment_bytes;
+    let min_seg_bytes = ctx.config.min_segment_bytes.max(1);
+    let remaining = total_size.saturating_sub(ctx.record.received_bytes);
+    let mut allocation = ctx.worker_budget.join(&probe.final_url);
+    let mut plan = Adaptive::new(
+        ctx.config.auto_speedup,
+        ctx.record.requested_workers.max(1) as usize,
+        ctx.config.max_workers as usize,
+        (remaining / min_seg_bytes).max(1) as usize,
+        allocation.hint,
+    );
 
     let is_resume = resumed_segments.is_some();
     let writer = match DiskWriter::open(
@@ -867,7 +1044,7 @@ async fn run_ranged_transfer(
     };
 
     let init_states = resumed_segments
-        .unwrap_or_else(|| initial_segments(total_size, initial_workers, min_seg_bytes));
+        .unwrap_or_else(|| initial_segments(total_size, plan.target() as u16, min_seg_bytes));
 
     let mut next_seg_id: u64 = 1;
     let mut slots: Vec<SegmentSlot> = init_states
@@ -879,6 +1056,7 @@ async fn run_ranged_transfer(
                 id,
                 state: s,
                 active_worker: None,
+                retire: None,
                 reserved_until: s.pos,
                 speed_bps: 0,
             }
@@ -900,16 +1078,18 @@ async fn run_ranged_transfer(
     let mut active_workers: usize = 0;
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    let base_headers = ctx.record.headers.clone();
+    let base_headers = configured_headers.unwrap_or(&ctx.record.headers).clone();
     let base_limiter = ctx.limiter.clone();
-    let base_budget = ctx.worker_budget.clone();
     let spawn_for_slot = |slot: &mut SegmentSlot,
                           next_worker_id: &mut u64,
                           active_workers: &mut usize,
                           handles: &mut Vec<tokio::task::JoinHandle<()>>| {
         let wid = *next_worker_id;
         *next_worker_id += 1;
+        let cancel = transfer_cancel.child_token();
         slot.active_worker = Some(wid);
+        slot.retire = Some(cancel.clone());
+        slot.speed_bps = 0;
         slot.reserved_until = slot.state.pos;
         *active_workers += 1;
 
@@ -918,6 +1098,7 @@ async fn run_ranged_transfer(
             worker_id: wid,
             start: slot.state.pos,
             end: slot.state.end,
+            total_size,
             client: client.clone(),
             url: probe.final_url.clone(),
             headers: base_headers.clone(),
@@ -925,25 +1106,16 @@ async fn run_ranged_transfer(
             if_range: if_range.clone(),
             writer: writer.clone(),
             limiter: base_limiter.clone(),
-            budget: base_budget.clone(),
-            cancel: transfer_cancel.clone(),
+            cancel,
             tx: wtx.clone(),
         };
         handles.push(tokio::spawn(run_segment_worker(args)));
     };
 
-    // Launch initial workers on incomplete slots up to initial_workers.
-    for slot in &mut slots {
-        if active_workers >= initial_workers as usize {
-            break;
-        }
-        if !slot.state.is_done() && slot.active_worker.is_none() {
-            spawn_for_slot(slot, &mut next_worker_id, &mut active_workers, &mut handles);
-        }
-    }
-
     // Write initial .ghd checkpoint so crash right after start is recoverable.
-    let _ = write_checkpoint(ctx, &writer, &slots).await;
+    if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+        return TransferOutcome::Failed(error);
+    }
 
     let mut progress_tick = tokio::time::interval(PROGRESS_EMIT_INTERVAL);
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -955,21 +1127,90 @@ async fn run_ranged_transfer(
     let mut last_ckpt_at = Instant::now();
     let mut bytes_this_sec: u64 = 0;
     let mut current_speed_bps: u64 = 0;
-    let mut speed_window: VecDeque<u64> = VecDeque::with_capacity(6);
-    let mut last_speedup_at = Instant::now();
-    let mut last_rate_limit_at: Option<Instant> = None;
-
+    let mut reassess = true;
     let mut draining = false;
     let mut pending_failure: Option<TaskError> = None;
     let mut fallback_sequential = false;
+    let mut rejected_worker = None;
+    let mut speed_check=SlowRoute::default();
+    let started=Instant::now();
+    let mut next_probe:Option<Box<ProbeResult>>=None;
+    // Constructing the future performs no I/O. Poll it only after the slow
+    // window. While the server responds, current workers continue writing.
+    let mut testing_alternate=false;
+    let fallback_client=ctx.clients.client_for_direct().clone();
+    let source=ctx.record.source_url.clone();
+    let task_id=ctx.record.task_id.clone();
+    let source_name=ctx.record.name.clone();
+    let check=async {
+        let alternate=alternate?;
+        if alternate.is_mirror {return None;}
+        tokio::time::timeout(Duration::from_secs(4),probe_http_resource(
+            &fallback_client,&alternate.url,&source,&base_headers,&alternate.policy,
+            Some(&source_name),&task_id,probe.provider,&alternate.route_label
+        )).await.ok()?.ok()
+    };
+    tokio::pin!(check);
 
     loop {
-        if active_workers == 0 {
-            break;
+        if !draining && ctx.cancel.is_cancelled() {
+            draining = true;
+            transfer_cancel.cancel();
         }
+        if !draining && reassess {
+            reassess = false;
+            merge_completed_slots(&mut slots);
+            if slots.iter().all(|s| s.state.is_done()) {
+                // Some workers may still be waiting for a final lease reply.
+                draining = true;
+                transfer_cancel.cancel();
+            } else {
+                let ready = plan.can_launch(Instant::now());
+                let wanted = if ready {
+                    plan.target()
+                } else {
+                    plan.target().min(active_workers)
+                };
+                let target = allocation.sync(wanted, active_workers);
+                let rejected = rejected_worker.take();
+                if target < active_workers {
+                    retire_excess(&slots, target, rejected);
+                }
+                if ready {
+                    handles.retain(|h| !h.is_finished());
+                    while active_workers < target {
+                        let index = if let Some(i) = slots.iter().position(|s| {
+                            s.active_worker.is_none() && !s.state.is_done()
+                        }) {
+                            i
+                        } else if let Some(i) = split_slowest_slot(&mut slots, &mut next_seg_id, min_seg_bytes) {
+                            dirty = true;
+                            i
+                        } else {
+                            // The final few bytes cannot use another connection.
+                            allocation.sync(active_workers, active_workers);
+                            break;
+                        };
+                        spawn_for_slot(&mut slots[index], &mut next_worker_id, &mut active_workers, &mut handles);
+                    }
+                }
+            }
+        }
+        if draining && active_workers == 0 { break; }
 
         tokio::select! {
-            biased;
+            next=&mut check, if testing_alternate && !draining => {
+                testing_alternate=false;
+                if let Some(result)=next && same_object(probe,&result)
+                    && current_speed_bps<ctx.config.mirror_min_bps && !ctx.limiter.is_limited(){
+                    next_probe=Some(Box::new(result));
+                    draining=true;
+                    transfer_cancel.cancel();
+                }
+            }
+            _ = allocation.changed(), if !draining => {
+                reassess = true;
+            }
             _ = ctx.cancel.cancelled(), if !draining => {
                 draining = true;
                 transfer_cancel.cancel();
@@ -980,13 +1221,13 @@ async fn run_ranged_transfer(
                         let lease = if draining {
                             None
                         } else if let Some(slot) = slots.iter_mut().find(|s| s.id == segment_id && s.active_worker == Some(worker_id)) {
-                            if slot.reserved_until < slot.state.end {
+                            if slot.reserved_until < slot.state.end && !slot.retire.as_ref().is_some_and(CancellationToken::is_cancelled) {
                                 let start = slot.reserved_until;
                                 let grant = (slot.state.end - start).min(wanted as u64);
                                 if grant > 0 {
                                     let end = start + grant;
                                     slot.reserved_until = end;
-                                    Some(WriteLease { segment_id, worker_id, start, end })
+                                    Some(WriteLease { segment_id, worker_id, start, end, final_chunk: end == slot.state.end })
                                 } else {
                                     None
                                 }
@@ -1024,57 +1265,47 @@ async fn run_ranged_transfer(
                             dirty = true;
                         }
                         if !draining && bytes_since_ckpt >= CHECKPOINT_BYTES_THRESHOLD {
-                            let _ = write_checkpoint(ctx, &writer, &slots).await;
+                            if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+                                pending_failure.get_or_insert(error);
+                                draining = true;
+                                transfer_cancel.cancel();
+                            }
                             bytes_since_ckpt = 0;
                             last_ckpt_at = Instant::now();
                             dirty = false;
                         }
                     }
-                    WorkerMsg::RateLimited => {
-                        last_rate_limit_at = Some(Instant::now());
-                    }
-                    WorkerMsg::Finished { segment_id, worker_id } => {
-                        if let Some(slot) = slots.iter_mut().find(|s| s.id == segment_id && s.active_worker == Some(worker_id)) {
-                            slot.active_worker = None;
-                            slot.reserved_until = slot.state.pos;
+                    WorkerMsg::RateLimited { worker_id, wait } => {
+                        if let Some(reduced) = plan.reject(Instant::now(), active_workers, wait) {
+                            allocation.learn(reduced, true);
                         }
-                        active_workers = active_workers.saturating_sub(1);
-
-                        if !draining {
-                            merge_adjacent_empty_slots(&mut slots);
-                            if slots.iter().all(|s| s.state.is_done()) {
-                                break;
+                        rejected_worker = Some(worker_id);
+                        reassess = true;
+                    }
+                    WorkerMsg::Finished { segment_id, worker_id }
+                    | WorkerMsg::Failed { segment_id, worker_id, .. }
+                    | WorkerMsg::Unexpected200 { segment_id, worker_id } => {
+                        let Some(slot) = slots.iter_mut().find(|s| s.id == segment_id && s.active_worker == Some(worker_id)) else {
+                            continue;
+                        };
+                        slot.active_worker = None;
+                        slot.retire = None;
+                        slot.reserved_until = slot.state.pos;
+                        active_workers -= 1;
+                        match msg {
+                            WorkerMsg::Finished { .. } => reassess = true,
+                            WorkerMsg::Unexpected200 { .. } => {
+                                fallback_sequential = true;
+                                draining = true;
+                                transfer_cancel.cancel();
                             }
-                            // First claim any idle incomplete slot.
-                            if let Some(idle_idx) = slots.iter().position(|s| s.active_worker.is_none() && !s.state.is_done()) {
-                                spawn_for_slot(&mut slots[idle_idx], &mut next_worker_id, &mut active_workers, &mut handles);
-                            } else if let Some(new_idx) = split_slowest_slot(&mut slots, &mut next_seg_id, min_seg_bytes) {
-                                dirty = true;
-                                spawn_for_slot(&mut slots[new_idx], &mut next_worker_id, &mut active_workers, &mut handles);
+                            WorkerMsg::Failed { error, .. } => {
+                                pending_failure.get_or_insert(error);
+                                draining = true;
+                                transfer_cancel.cancel();
                             }
+                            _ => unreachable!(),
                         }
-                    }
-                    WorkerMsg::Unexpected200 { segment_id, worker_id } => {
-                        if let Some(slot) = slots.iter_mut().find(|s| s.id == segment_id && s.active_worker == Some(worker_id)) {
-                            slot.active_worker = None;
-                            slot.reserved_until = slot.state.pos;
-                        }
-                        active_workers = active_workers.saturating_sub(1);
-                        fallback_sequential = true;
-                        draining = true;
-                        transfer_cancel.cancel();
-                    }
-                    WorkerMsg::Failed { segment_id, worker_id, error } => {
-                        if let Some(slot) = slots.iter_mut().find(|s| s.id == segment_id && s.active_worker == Some(worker_id)) {
-                            slot.active_worker = None;
-                            slot.reserved_until = slot.state.pos;
-                        }
-                        active_workers = active_workers.saturating_sub(1);
-                        if pending_failure.is_none() {
-                            pending_failure = Some(error);
-                        }
-                        draining = true;
-                        transfer_cancel.cancel();
                     }
                 }
             }
@@ -1092,7 +1323,11 @@ async fn run_ranged_transfer(
                 });
 
                 if dirty && last_ckpt_at.elapsed() >= CHECKPOINT_INTERVAL {
-                    let _ = write_checkpoint(ctx, &writer, &slots).await;
+                    if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+                        pending_failure.get_or_insert(error);
+                        draining = true;
+                        transfer_cancel.cancel();
+                    }
                     bytes_since_ckpt = 0;
                     last_ckpt_at = Instant::now();
                     dirty = false;
@@ -1101,35 +1336,26 @@ async fn run_ranged_transfer(
             _ = sec_tick.tick(), if !draining => {
                 current_speed_bps = bytes_this_sec;
                 bytes_this_sec = 0;
-
-                if speed_window.len() == 5 {
-                    speed_window.pop_front();
+                let left = slots.iter().map(|s| s.state.remaining()).sum::<u64>();
+                let now = Instant::now();
+                if cand.is_mirror && alternate.is_some() && started.elapsed()>=Duration::from_millis(900)
+                    && (probe.strong_etag.is_some() || probe.expected_sha256.is_some())
+                    && speed_check.sample(current_speed_bps,ctx.config.mirror_min_bps,left,
+                        active_workers>0 && !ctx.limiter.is_limited()){
+                    testing_alternate=true;
                 }
-                speed_window.push_back(current_speed_bps);
-
-                // Optional auto-speedup heuristic: 5s plateau within +-5%.
-                if ctx.config.auto_speedup
-                    && speed_window.len() == 5
-                    && active_workers < max_workers as usize
-                    && !ctx.limiter.is_limited()
-                    && ctx.worker_budget.available_permits() > 0
-                    && last_speedup_at.elapsed() >= Duration::from_secs(5)
-                    && last_rate_limit_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-                {
-                    let min_s = *speed_window.iter().min().unwrap_or(&0);
-                    let max_s = *speed_window.iter().max().unwrap_or(&0);
-                    let avg_s = speed_window.iter().sum::<u64>() / 5;
-                    if avg_s > 0
-                        && min_s.saturating_mul(100) >= avg_s.saturating_mul(95)
-                        && max_s.saturating_mul(100) <= avg_s.saturating_mul(105)
-                    {
-                        if let Some(new_idx) = split_slowest_slot(&mut slots, &mut next_seg_id, min_seg_bytes) {
-                            dirty = true;
-                            last_speedup_at = Instant::now();
-                            speed_window.clear();
-                            spawn_for_slot(&mut slots[new_idx], &mut next_worker_id, &mut active_workers, &mut handles);
-                        }
-                    }
+                let before = plan.target();
+                plan.observe(
+                    now,
+                    current_speed_bps,
+                    active_workers,
+                    left,
+                    ctx.limiter.is_limited(),
+                    min_seg_bytes,
+                );
+                // Also wake a task whose Retry-After expired with no workers.
+                if before != plan.target() || (active_workers < plan.target() && plan.can_launch(now)) {
+                    reassess = true;
                 }
             }
         }
@@ -1143,11 +1369,22 @@ async fn run_ranged_transfer(
 
     let all_done = slots.iter().all(|s| s.state.is_done());
     if all_done && pending_failure.is_none() && !fallback_sequential {
+        if let Some(start) = plan.learned_start() {
+            allocation.learn(start, false);
+        }
+        drop(allocation);
+        // Persist the last acknowledged offsets too: a pause during hash
+        // verification or a failed rename must not force a second payload pass.
+        if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+            return TransferOutcome::Failed(error);
+        }
         return finish_transfer(ctx, writer, total_size).await;
     }
 
     // Flush and checkpoint partial state before closing file handle.
-    let _ = write_checkpoint(ctx, &writer, &slots).await;
+    if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+        return TransferOutcome::Failed(error);
+    }
     let views: Vec<SegmentView> = slots.iter().map(SegmentSlot::to_view).collect();
     if let Ok(w) = Arc::try_unwrap(writer) {
         let _ = w.close().await;
@@ -1155,12 +1392,38 @@ async fn run_ranged_transfer(
 
     if ctx.cancel.is_cancelled() {
         TransferOutcome::Paused(views)
+    } else if let Some(next)=next_probe && pending_failure.is_none() && !fallback_sequential {
+        TransferOutcome::Switch(next)
     } else if fallback_sequential {
-        TransferOutcome::FallbackToSequential
+        // A 200 response to If-Range can mean that the source changed. Check
+        // the fresh stream before reusing any part of the acknowledged map.
+        drop(allocation);
+        ctx.record.supports_range = false;
+        let states = slots.iter().map(|slot| slot.state).collect();
+        run_sequential_transfer(ctx, client, cand, probe, Some(states), configured_headers).await
     } else if let Some(err) = pending_failure {
         TransferOutcome::Failed(err)
     } else {
         TransferOutcome::Paused(views)
+    }
+}
+
+/// Prefer the rejected connection or a slow worker. A cancelled worker still
+/// owns its segment until it has sent the final write acknowledgement.
+fn retire_excess(slots: &[SegmentSlot], target: usize, rejected: Option<u64>) {
+    let mut choices: Vec<_> = slots.iter().filter_map(|slot| {
+        let token = slot.retire.as_ref()?;
+        (!token.is_cancelled()).then_some((
+            slot.active_worker != rejected,
+            slot.speed_bps,
+            std::cmp::Reverse(slot.state.remaining()),
+            token,
+        ))
+    }).collect();
+    let excess = choices.len().saturating_sub(target);
+    choices.sort_unstable_by_key(|(healthy, speed, left, _)| (*healthy, *speed, *left));
+    for (_, _, _, token) in choices.into_iter().take(excess) {
+        token.cancel();
     }
 }
 
@@ -1169,11 +1432,14 @@ fn split_slowest_slot(
     next_seg_id: &mut u64,
     min_segment_bytes: u64,
 ) -> Option<usize> {
+    if slots.len() >= MAX_GHD_SEGMENTS {
+        return None;
+    }
     let mut best_idx: Option<usize> = None;
     let mut best_eta: f64 = -1.0;
 
     for (idx, slot) in slots.iter().enumerate() {
-        if slot.active_worker.is_none() {
+        if slot.active_worker.is_none() || slot.retire.as_ref().is_some_and(CancellationToken::is_cancelled) {
             continue;
         }
         let floor = slot.reserved_until.max(slot.state.pos);
@@ -1202,6 +1468,7 @@ fn split_slowest_slot(
         id: new_id,
         state: SegmentState::new(split, old_end),
         active_worker: None,
+        retire: None,
         reserved_until: split,
         speed_bps: 0,
     };
@@ -1209,7 +1476,7 @@ fn split_slowest_slot(
     Some(idx + 1)
 }
 
-fn merge_adjacent_empty_slots(slots: &mut Vec<SegmentSlot>) {
+fn merge_completed_slots(slots: &mut Vec<SegmentSlot>) {
     if slots.len() < 2 {
         return;
     }
@@ -1217,18 +1484,26 @@ fn merge_adjacent_empty_slots(slots: &mut Vec<SegmentSlot>) {
     while i + 1 < slots.len() {
         let can_merge = slots[i].active_worker.is_none()
             && slots[i + 1].active_worker.is_none()
-            && slots[i].state.is_untouched()
-            && slots[i + 1].state.is_untouched()
-            && slots[i].reserved_until == slots[i].state.start
-            && slots[i + 1].reserved_until == slots[i + 1].state.start
+            && slots[i].state.is_done()
+            && slots[i + 1].state.is_done()
+            && slots[i].reserved_until == slots[i].state.pos
+            && slots[i + 1].reserved_until == slots[i + 1].state.pos
             && slots[i].state.end == slots[i + 1].state.start;
         if can_merge {
             slots[i].state.end = slots[i + 1].state.end;
+            slots[i].state.pos = slots[i].state.end;
+            slots[i].reserved_until = slots[i].state.end;
             slots.remove(i + 1);
         } else {
             i += 1;
         }
     }
+}
+
+fn persist_transfer(ctx: &TaskRunContext) -> Result<(), TaskError> {
+    ctx.save_record(&ctx.record).map_err(|err| TaskError::permanent(
+        "task_save", format!("保存下载任务状态失败: {err}"), None,
+    ))
 }
 
 async fn write_checkpoint(
@@ -1237,43 +1512,38 @@ async fn write_checkpoint(
     slots: &[SegmentSlot],
 ) -> Result<(), TaskError> {
     let states: Vec<SegmentState> = slots.iter().map(|s| s.state).collect();
+    checkpoint_states(ctx, writer, &states).await
+}
+
+async fn checkpoint_states(
+    ctx: &mut TaskRunContext,
+    writer: &DiskWriter,
+    states: &[SegmentState],
+) -> Result<(), TaskError> {
     writer.sync_barrier().await?;
-    let encoded = encode_ghd(&states);
+    let encoded = encode_ghd(states);
     let progress_path = ctx.record.progress_path.clone();
     tokio::task::spawn_blocking(move || atomic_write_bytes(&progress_path, &encoded))
         .await
         .map_err(|e| TaskError::permanent("ckpt_panic", format!("检查点写入异常: {e}"), None))?
         .map_err(|e| TaskError::permanent("ckpt_io", format!("保存 .ghd 进度失败: {e}"), None))?;
 
-    ctx.record.received_bytes = total_completed_bytes(&states);
+    ctx.record.received_bytes = total_completed_bytes(states);
     ctx.record.checkpoint_generation = ctx.record.checkpoint_generation.saturating_add(1);
     ctx.record.updated_at = now_unix_secs();
-    let _ = ctx.storage.save_task(&ctx.record);
-    Ok(())
+    persist_transfer(ctx)
+}
+
+fn validator_matches(expected: &Option<String>, headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    // Servers may omit validators from 206 responses to If-Range requests.
+    let name = if expected.starts_with('"') { "etag" } else { "last-modified" };
+    header_str(headers, name).is_none_or(|value| value == expected)
 }
 
 async fn run_segment_worker(args: WorkerLaunchArgs) {
-    let _permit = tokio::select! {
-        biased;
-        _ = args.cancel.cancelled() => {
-            let _ = args.tx.send(WorkerMsg::Finished {
-                segment_id: args.segment_id,
-                worker_id: args.worker_id,
-            });
-            return;
-        }
-        p = args.budget.clone().acquire_owned() => match p {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = args.tx.send(WorkerMsg::Finished {
-                    segment_id: args.segment_id,
-                    worker_id: args.worker_id,
-                });
-                return;
-            }
-        }
-    };
-
     let mut cur_offset = args.start;
     let mut retries: u32 = 0;
 
@@ -1334,8 +1604,11 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
         }
         if status != StatusCode::PARTIAL_CONTENT {
             let retry_after = parse_retry_after(resp.headers());
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                let _ = args.tx.send(WorkerMsg::RateLimited);
+            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+                let _ = args.tx.send(WorkerMsg::RateLimited {
+                    worker_id: args.worker_id,
+                    wait: retry_after.unwrap_or(Duration::from_secs(1)),
+                });
             }
             let err = classify_http_status(status, resp.headers());
             if !handle_worker_retry(&args, err, retry_after, &mut retries).await {
@@ -1344,41 +1617,38 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
             continue 'retry;
         }
 
-        // Validate Content-Range starts at our expected offset and encoding is identity.
-        let cr = header_str(resp.headers(), "content-range").and_then(parse_content_range);
-        let valid_range = matches!(
-            cr,
-            Some(ContentRange::Satisfied { first, last, .. })
-                if first == cur_offset && last >= cur_offset
-        ) && is_identity_encoding(resp.headers());
-        if !valid_range {
-            let _ = args.tx.send(WorkerMsg::Failed {
-                segment_id: args.segment_id,
-                worker_id: args.worker_id,
-                error: TaskError::permanent(
-                    "invalid_content_range",
-                    "服务器返回的分段 Content-Range 与请求不匹配",
-                    Some(status.as_u16()),
-                ),
-            });
-            return;
-        }
+        // A 206 for another object or outside the requested interval must
+        // never contribute bytes to the shared file, even on a retry.
+        let response_end = match header_str(resp.headers(), "content-range")
+            .and_then(parse_content_range)
+        {
+            Some(ContentRange::Satisfied { first, last, total })
+                if first == cur_offset && last < args.end && total == Some(args.total_size)
+                    && resp.content_length().is_none_or(|len| len == last - first + 1)
+                    && is_identity_encoding(resp.headers())
+                    && validator_matches(&args.if_range, resp.headers()) => last + 1,
+            _ => {
+                let _ = args.tx.send(WorkerMsg::Failed {
+                    segment_id: args.segment_id,
+                    worker_id: args.worker_id,
+                    error: TaskError::permanent(
+                        "invalid_content_range",
+                        "服务器返回的范围、总长度或文件标识已变化，请重新连接",
+                        Some(status.as_u16()),
+                    ),
+                });
+                return;
+            }
+        };
 
-        retries = 0;
+        let request_start = cur_offset;
+        let mut pending = Bytes::new();
         let mut buf = BytesMut::with_capacity(LEASE_CHUNK_BYTES);
         let mut batch_started = Instant::now();
 
         loop {
             if args.cancel.is_cancelled() {
-                if !buf.is_empty() {
-                    let _ = flush_worker_buffer(
-                        &args,
-                        &mut buf,
-                        &mut cur_offset,
-                        batch_started.elapsed().as_millis() as u64,
-                    )
-                    .await;
-                }
+                // No outstanding write: unleased bytes are fetched again on resume.
                 let _ = args.tx.send(WorkerMsg::Finished {
                     segment_id: args.segment_id,
                     worker_id: args.worker_id,
@@ -1386,34 +1656,26 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                 return;
             }
 
-            let permitted = match args.limiter.acquire(LEASE_CHUNK_BYTES, &args.cancel).await {
-                Some(n) => n,
-                None => {
+            match args.limiter.receive(&mut resp, &mut pending, &args.cancel).await {
+                Ok(BodyRead::Cancelled) => {
                     let _ = args.tx.send(WorkerMsg::Finished {
                         segment_id: args.segment_id,
                         worker_id: args.worker_id,
                     });
                     return;
                 }
-            };
-
-            let chunk_res = tokio::select! {
-                biased;
-                _ = args.cancel.cancelled() => {
-                    args.limiter.refund(permitted);
-                    let _ = args.tx.send(WorkerMsg::Finished {
-                        segment_id: args.segment_id,
-                        worker_id: args.worker_id,
-                    });
-                    return;
-                }
-                c = resp.chunk() => c
-            };
-
-            match chunk_res {
-                Ok(Some(chunk)) => {
-                    if chunk.len() < permitted {
-                        args.limiter.refund(permitted - chunk.len());
+                Ok(BodyRead::Data(chunk)) => {
+                    if (buf.len() + chunk.len()) as u64 > response_end.saturating_sub(cur_offset) {
+                        let _ = args.tx.send(WorkerMsg::Failed {
+                            segment_id: args.segment_id,
+                            worker_id: args.worker_id,
+                            error: TaskError::permanent(
+                                "oversize_range",
+                                "下载数据超过服务器声明的区间",
+                                Some(status.as_u16()),
+                            ),
+                        });
+                        return;
                     }
                     buf.extend_from_slice(&chunk);
 
@@ -1441,8 +1703,7 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                         }
                     }
                 }
-                Ok(None) => {
-                    args.limiter.refund(permitted);
+                Ok(BodyRead::Eof) => {
                     while !buf.is_empty() {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                         match flush_worker_buffer(&args, &mut buf, &mut cur_offset, elapsed_ms).await {
@@ -1481,6 +1742,9 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                                 "连接提前中断，正在从断点重试",
                                 None,
                             );
+                            if cur_offset > request_start {
+                                retries = 0;
+                            }
                             if !handle_worker_retry(&args, err, None, &mut retries).await {
                                 return;
                             }
@@ -1496,7 +1760,6 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                     }
                 }
                 Err(req_err) => {
-                    args.limiter.refund(permitted);
                     // Flush any complete buffered bytes before retrying.
                     while !buf.is_empty() {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
@@ -1520,6 +1783,9 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                         }
                     }
                     let err = classify_reqwest_error(req_err);
+                    if cur_offset > request_start {
+                        retries = 0;
+                    }
                     if !handle_worker_retry(&args, err, None, &mut retries).await {
                         return;
                     }
@@ -1567,7 +1833,6 @@ async fn flush_worker_buffer(
 
     let take = lease.len().min(buf.len());
     let data = buf.split_to(take).freeze();
-    let shortened = take < wanted;
 
     if let Err(err) = args.writer.write_at(lease.start, data).await {
         return FlushOutcome::DiskErr(err);
@@ -1576,7 +1841,7 @@ async fn flush_worker_buffer(
     *cur_offset = lease.end;
     let _ = args.tx.send(WorkerMsg::Written { lease, elapsed_ms });
 
-    if shortened {
+    if lease.final_chunk {
         // Segment was shortened by work-stealing; discard excess buffered bytes and stop.
         buf.clear();
         FlushOutcome::SegmentDone
@@ -1591,6 +1856,13 @@ async fn handle_worker_retry(
     retry_after: Option<Duration>,
     retries: &mut u32,
 ) -> bool {
+    if args.cancel.is_cancelled() {
+        let _ = args.tx.send(WorkerMsg::Finished {
+            segment_id: args.segment_id,
+            worker_id: args.worker_id,
+        });
+        return false;
+    }
     if !err.retryable || *retries >= MAX_WORKER_RETRIES {
         let _ = args.tx.send(WorkerMsg::Failed {
             segment_id: args.segment_id,
@@ -1615,187 +1887,192 @@ async fn handle_worker_retry(
     }
 }
 
+/// The server may stop honoring Range after a probe or a restart. A new
+/// HTTP 200 starts at zero, but it must fill only the holes in the same file.
+struct StreamProgress {
+    states: Vec<SegmentState>,
+    index: usize,
+    offset: u64,
+    received: u64,
+}
+
+impl StreamProgress {
+    async fn accept(&mut self, writer: &DiskWriter, mut data: Bytes) -> Result<(), TaskError> {
+        if self.states.is_empty() {
+            // Chunked response without a known total. No durable range map.
+            let len = data.len() as u64;
+            writer.write_at(self.offset, data).await?;
+            self.offset += len;
+            self.received += len;
+            return Ok(());
+        }
+        while !data.is_empty() {
+            while self.index < self.states.len() && self.offset >= self.states[self.index].end {
+                self.index += 1;
+            }
+            let Some(state) = self.states.get_mut(self.index) else {
+                return Err(TaskError::permanent(
+                    "oversize_body", "下载数据超过预期文件大小", None,
+                ));
+            };
+            let saved = self.offset < state.pos;
+            let boundary = if saved { state.pos } else { state.end };
+            let count = (boundary - self.offset).min(data.len() as u64) as usize;
+            let piece = data.split_to(count);
+            if saved {
+                writer.check_existing(self.offset, piece).await?;
+            } else {
+                writer.write_at(self.offset, piece).await?;
+                state.pos += count as u64;
+                self.received += count as u64;
+            }
+            self.offset += count as u64;
+        }
+        Ok(())
+    }
+}
+
 async fn run_sequential_transfer(
     ctx: &mut TaskRunContext,
     client: &reqwest::Client,
     cand: &DownloadCandidate,
     probe: &ProbeResult,
+    resumed: Option<Vec<SegmentState>>,
+    configured_headers: Option<&BTreeMap<String, String>>,
 ) -> TransferOutcome {
-    let writer = match DiskWriter::open(
-        ctx.record.partial_path.clone(),
-        None,
-        false,
-        true,
-    )
-    .await
-    {
-        Ok(w) => Arc::new(w),
-        Err(e) => return TransferOutcome::Failed(e),
-    };
-
-    let _permit = tokio::select! {
+    let mut allocation = ctx.worker_budget.join(&probe.final_url);
+    tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => {
-            if let Ok(w) = Arc::try_unwrap(writer) {
-                let _ = w.close().await;
-            }
-            return TransferOutcome::Paused(Vec::new());
-        }
-        p = ctx.worker_budget.clone().acquire_owned() => match p {
-            Ok(p) => p,
-            Err(_) => return TransferOutcome::Paused(Vec::new()),
-        }
-    };
+        _ = ctx.cancel.cancelled() => return TransferOutcome::Paused(Vec::new()),
+        _ = allocation.acquire_one() => {}
+    }
 
     let resp_res = tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => {
-            if let Ok(w) = Arc::try_unwrap(writer) {
-                let _ = w.close().await;
-            }
-            return TransferOutcome::Paused(Vec::new());
-        }
+        _ = ctx.cancel.cancelled() => return TransferOutcome::Paused(Vec::new()),
         r = send_with_redirects(
             client,
             &probe.final_url,
-            &ctx.record.headers,
+            configured_headers.unwrap_or(&ctx.record.headers),
             &cand.policy,
             &[("accept-encoding", "identity")],
             None,
         ) => r
     };
-
     let mut resp = match resp_res {
         Ok((r, _)) => r,
-        Err(err) => {
-            if let Ok(w) = Arc::try_unwrap(writer) {
-                let _ = w.close().await;
-            }
-            return TransferOutcome::Failed(err);
-        }
+        Err(err) => return TransferOutcome::Failed(err),
     };
-
     if !resp.status().is_success() {
-        let err = classify_http_status(resp.status(), resp.headers());
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            let _ = w.close().await;
-        }
+        return TransferOutcome::Failed(classify_http_status(resp.status(), resp.headers()));
+    }
+    let expected_validator = probe.strong_etag.clone().or_else(|| probe.last_modified.clone());
+    if resp.status() != StatusCode::OK
+        || !is_identity_encoding(resp.headers())
+        || !validator_matches(&expected_validator, resp.headers())
+        || matches!((probe.file_size, resp.content_length()), (Some(expected), Some(actual)) if actual != expected)
+    {
+        return TransferOutcome::Failed(TaskError::retryable(
+            "stream_changed", "顺序下载的文件长度、标识或编码已变化，请重试", Some(resp.status().as_u16()),
+        ));
+    }
+    let total = probe.file_size.or_else(|| resp.content_length());
+    let is_resume = resumed.is_some();
+    let states = resumed.unwrap_or_else(|| {
+        total.filter(|&n| n > 0).map(|n| vec![SegmentState::new(0, n)]).unwrap_or_default()
+    });
+    let mut progress = StreamProgress {
+        received: total_completed_bytes(&states),
+        states,
+        index: 0,
+        offset: 0,
+    };
+    let writer = match DiskWriter::open(
+        ctx.record.partial_path.clone(), total, ctx.config.sparse_files, !is_resume,
+    ).await {
+        Ok(w) => Arc::new(w),
+        Err(err) => return TransferOutcome::Failed(err),
+    };
+    ctx.record.file_size = total;
+    ctx.record.received_bytes = progress.received;
+    if let Err(err) = persist_transfer(ctx) {
         return TransferOutcome::Failed(err);
     }
 
-    let mut offset: u64 = 0;
-    let mut bytes_this_sec: u64 = 0;
-    let mut speed_bps: u64 = 0;
+    let mut last_saved = progress.received;
+    let mut checkpoint = Instant::now();
+    let mut bytes_this_sec = 0u64;
+    let mut speed_bps = 0u64;
     let mut last_sec = Instant::now();
     let mut last_emit = Instant::now();
+    let mut pending = Bytes::new();
     let mut buf = BytesMut::with_capacity(LEASE_CHUNK_BYTES);
-
-    loop {
-        if ctx.cancel.is_cancelled() {
-            if let Ok(w) = Arc::try_unwrap(writer) {
-                let _ = w.close().await;
-            }
-            ctx.record.received_bytes = offset;
-            return TransferOutcome::Paused(Vec::new());
-        }
-
-        let permitted = match ctx.limiter.acquire(LEASE_CHUNK_BYTES, &ctx.cancel).await {
-            Some(n) => n,
-            None => {
-                if let Ok(w) = Arc::try_unwrap(writer) {
-                    let _ = w.close().await;
-                }
-                ctx.record.received_bytes = offset;
-                return TransferOutcome::Paused(Vec::new());
-            }
-        };
-
-        let chunk_res = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => {
-                ctx.limiter.refund(permitted);
-                if let Ok(w) = Arc::try_unwrap(writer) {
-                    let _ = w.close().await;
-                }
-                ctx.record.received_bytes = offset;
-                return TransferOutcome::Paused(Vec::new());
-            }
-            c = resp.chunk() => c
-        };
-
-        match chunk_res {
-            Ok(Some(chunk)) => {
-                if chunk.len() < permitted {
-                    ctx.limiter.refund(permitted - chunk.len());
-                }
+    let stopped = loop {
+        let incoming = ctx.limiter.receive(&mut resp, &mut pending, &ctx.cancel).await;
+        let eof = match incoming {
+            Ok(BodyRead::Cancelled) => break Some(TransferOutcome::Paused(Vec::new())),
+            Err(err) => break Some(TransferOutcome::Failed(classify_reqwest_error(err))),
+            Ok(BodyRead::Eof) => true,
+            Ok(BodyRead::Data(chunk)) => {
+                bytes_this_sec += chunk.len() as u64;
                 buf.extend_from_slice(&chunk);
-                if buf.len() >= LEASE_CHUNK_BYTES {
-                    let data = buf.split().freeze();
-                    let len = data.len() as u64;
-                    if let Err(err) = writer.write_at(offset, data).await {
-                        if let Ok(w) = Arc::try_unwrap(writer) {
-                            let _ = w.close().await;
-                        }
-                        return TransferOutcome::Failed(err);
-                    }
-                    offset += len;
-                    bytes_this_sec += len;
-                }
-
-                if last_sec.elapsed() >= Duration::from_secs(1) {
-                    speed_bps = bytes_this_sec;
-                    bytes_this_sec = 0;
-                    last_sec = Instant::now();
-                }
-                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    let _ = ctx.events_tx.send(EngineEvent::Progress {
-                        task_id: ctx.record.task_id.clone(),
-                        generation: ctx.record.generation,
-                        received_bytes: offset,
-                        speed_bps,
-                        active_workers: 1,
-                        segments: Vec::new(),
-                        active_route: ctx.record.active_route.clone(),
-                    });
-                    last_emit = Instant::now();
-                }
+                false
             }
-            Ok(None) => {
-                ctx.limiter.refund(permitted);
-                if !buf.is_empty() {
-                    let data = buf.split().freeze();
-                    let len = data.len() as u64;
-                    if let Err(err) = writer.write_at(offset, data).await {
-                        if let Ok(w) = Arc::try_unwrap(writer) {
-                            let _ = w.close().await;
-                        }
-                        return TransferOutcome::Failed(err);
-                    }
-                    offset += len;
-                }
-                if let Some(expected) = probe.file_size {
-                    if offset != expected {
-                        if let Ok(w) = Arc::try_unwrap(writer) {
-                            let _ = w.close().await;
-                        }
-                        return TransferOutcome::Failed(TaskError::retryable(
-                            "truncated_body",
-                            format!("下载内容不完整: 预期 {expected} 字节，实际 {offset} 字节"),
-                            None,
-                        ));
-                    }
-                }
-                return finish_transfer(ctx, writer, offset).await;
-            }
-            Err(req_err) => {
-                ctx.limiter.refund(permitted);
-                if let Ok(w) = Arc::try_unwrap(writer) {
-                    let _ = w.close().await;
-                }
-                return TransferOutcome::Failed(classify_reqwest_error(req_err));
+        };
+        if !buf.is_empty() && (eof || buf.len() >= LEASE_CHUNK_BYTES) {
+            if let Err(err) = progress.accept(&writer, buf.split().freeze()).await {
+                return TransferOutcome::Failed(err);
             }
         }
+        if eof {
+            if let Some(expected) = total && progress.offset != expected {
+                break Some(TransferOutcome::Failed(TaskError::retryable(
+                    "truncated_body",
+                    format!("下载内容不完整: 预期 {expected} 字节，实际 {} 字节", progress.offset), None,
+                )));
+            }
+            break None;
+        }
+        let added = progress.received - last_saved;
+        if !progress.states.is_empty() && added > 0
+            && (checkpoint.elapsed() >= CHECKPOINT_INTERVAL || added >= CHECKPOINT_BYTES_THRESHOLD)
+        {
+            if let Err(error) = checkpoint_states(ctx, &writer, &progress.states).await {
+                return TransferOutcome::Failed(error);
+            }
+            last_saved = progress.received;
+            checkpoint = Instant::now();
+        }
+        if last_sec.elapsed() >= Duration::from_secs(1) {
+            speed_bps = bytes_this_sec;
+            bytes_this_sec = 0;
+            last_sec = Instant::now();
+        }
+        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            let _ = ctx.events_tx.send(EngineEvent::Progress {
+                task_id: ctx.record.task_id.clone(),
+                generation: ctx.record.generation,
+                received_bytes: progress.received,
+                speed_bps,
+                active_workers: 1,
+                segments: Vec::new(),
+                active_route: ctx.record.active_route.clone(),
+            });
+            last_emit = Instant::now();
+        }
+    };
+    drop(resp);
+    drop(allocation);
+    ctx.record.received_bytes = progress.received;
+    if progress.received != last_saved && !progress.states.is_empty()
+        && let Err(error) = checkpoint_states(ctx, &writer, &progress.states).await
+    {
+        return TransferOutcome::Failed(error);
     }
+    if let Some(outcome) = stopped {
+        return outcome;
+    }
+    finish_transfer(ctx, writer, progress.offset).await
 }
 
 async fn finish_transfer(
@@ -1811,7 +2088,9 @@ async fn finish_transfer(
             }
         }
         Err(w) => {
-            let _ = w.sync_barrier().await;
+            if let Err(err) = w.sync_barrier().await {
+                return TransferOutcome::Failed(err);
+            }
             drop(w);
         }
     }
@@ -1819,11 +2098,20 @@ async fn finish_transfer(
     // Optional SHA-256 verification (e.g. HuggingFace LFS digest).
     if let Some(expected_hex) = ctx.record.expected_sha256.clone() {
         let partial = ctx.record.partial_path.clone();
-        let verify_res = tokio::task::spawn_blocking(move || verify_sha256(&partial, &expected_hex))
+        let cancel = ctx.cancel.clone();
+        let verify_res = tokio::task::spawn_blocking(move || verify_sha256(&partial, &expected_hex, &cancel))
             .await;
         match verify_res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return TransferOutcome::Failed(err),
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return TransferOutcome::Paused(Vec::new()),
+            Ok(Err(err)) => {
+                // A proven bad payload must not get stuck in verify-only retries.
+                if err.code == "sha256_mismatch" {
+                    let _ = std::fs::remove_file(&ctx.record.progress_path);
+                    ctx.record.received_bytes = 0;
+                }
+                return TransferOutcome::Failed(err);
+            }
             Err(e) => {
                 return TransferOutcome::Failed(TaskError::permanent(
                     "sha256_panic",
@@ -1839,12 +2127,14 @@ async fn finish_transfer(
     ctx.record.received_bytes = final_size;
     ctx.record.file_size = Some(final_size);
     ctx.record.updated_at = now_unix_secs();
-    let _ = ctx.storage.save_task(&ctx.record);
+    if let Err(error) = persist_transfer(ctx) {
+        return TransferOutcome::Failed(error);
+    }
 
     if ctx.cancel.is_cancelled() {
         ctx.record.status = TaskStatus::Paused;
         ctx.record.updated_at = now_unix_secs();
-        let _ = ctx.storage.save_task(&ctx.record);
+        let _ = ctx.save_record(&ctx.record);
         return TransferOutcome::Paused(Vec::new());
     }
 
@@ -1860,7 +2150,7 @@ async fn finish_transfer(
         Err(err) => return TransferOutcome::Failed(err),
     };
 
-    ctx.output_owned_flag.store(true, Ordering::SeqCst);
+    publish_output(ctx, &final_name);
     let _ = std::fs::remove_file(&ctx.record.progress_path);
 
     let now = now_unix_secs();
@@ -1872,7 +2162,7 @@ async fn finish_transfer(
     ctx.record.last_error = None;
     ctx.record.completed_at = Some(now);
     ctx.record.updated_at = now;
-    let _ = ctx.storage.save_task(&ctx.record);
+    let _ = ctx.save_record(&ctx.record);
 
     let _ = ctx.events_tx.send(EngineEvent::Completed {
         task_id: ctx.record.task_id.clone(),
@@ -1882,8 +2172,34 @@ async fn finish_transfer(
     TransferOutcome::Completed
 }
 
+/// Apply only metadata. A server without a valid Last-Modified header, or a
+/// filesystem that does not support setting it, still produces a valid file.
+pub(crate) fn publish_output(ctx:&TaskRunContext,name:&str) {
+    let path=ctx.record.output_folder.join(name);
+    if ctx.config.preserve_modified
+        && let Some(stamp)=ctx.record.validator.last_modified.as_deref().and_then(|value|httpdate::parse_http_date(value).ok())
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_WRITE_ATTRIBUTES};
+        if let Ok(file)=OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path) {
+            let _=file.set_modified(stamp);
+        }
+    }
+    ctx.files.mark_owned(path);
+}
+
 async fn finalize_empty_file(ctx: &mut TaskRunContext) -> Result<(), TaskError> {
     if ctx.cancel.is_cancelled() {
+        ctx.record.status = TaskStatus::Paused;
+        ctx.record.updated_at = now_unix_secs();
+        let _ = ctx.save_record(&ctx.record);
+        let _ = ctx.events_tx.send(EngineEvent::Paused {
+            task_id: ctx.record.task_id.clone(),
+            generation: ctx.record.generation,
+            record: ctx.record.clone(),
+            segments: Vec::new(),
+        });
         return Ok(());
     }
     let final_name = commit_final_file_with_retry(
@@ -1894,7 +2210,7 @@ async fn finalize_empty_file(ctx: &mut TaskRunContext) -> Result<(), TaskError> 
     )
     .await?;
 
-    ctx.output_owned_flag.store(true, Ordering::SeqCst);
+    publish_output(ctx, &final_name);
     let _ = std::fs::remove_file(&ctx.record.partial_path);
     let _ = std::fs::remove_file(&ctx.record.progress_path);
 
@@ -1907,7 +2223,7 @@ async fn finalize_empty_file(ctx: &mut TaskRunContext) -> Result<(), TaskError> 
     ctx.record.last_error = None;
     ctx.record.completed_at = Some(now);
     ctx.record.updated_at = now;
-    let _ = ctx.storage.save_task(&ctx.record);
+    let _ = ctx.save_record(&ctx.record);
     let _ = ctx.events_tx.send(EngineEvent::Completed {
         task_id: ctx.record.task_id.clone(),
         generation: ctx.record.generation,
@@ -2018,7 +2334,7 @@ fn commit_final_file(
     }
 }
 
-async fn commit_final_file_with_retry(
+pub(crate) async fn commit_final_file_with_retry(
     src: Option<PathBuf>,
     folder: PathBuf,
     desired_name: String,
@@ -2057,12 +2373,31 @@ async fn commit_final_file_with_retry(
     ))
 }
 
-fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), TaskError> {
+/// Returns false only when interrupted. Keep the fully written range map
+/// so Resume can verify again without writing the payload.
+fn verify_sha256(path: &Path, expected_hex: &str, cancel: &CancellationToken) -> Result<bool, TaskError> {
+    let Some(actual) = file_sha256(path, cancel)? else { return Ok(false) };
+    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        Ok(true)
+    } else {
+        Err(TaskError::permanent(
+            "sha256_mismatch",
+            format!("文件 SHA-256 校验不匹配 (预期 {expected_hex}, 实际 {actual})"),
+            None,
+        ))
+    }
+}
+
+/// Read a completed file without materializing a second copy, also used by HF verification.
+pub(crate) fn file_sha256(path: &Path, cancel: &CancellationToken) -> Result<Option<String>, TaskError> {
     let mut file = File::open(path)
         .map_err(|e| TaskError::permanent("sha256_io", format!("无法读取文件校验 SHA-256: {e}"), None))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let n = file
             .read(&mut buf)
             .map_err(|e| TaskError::permanent("sha256_io", format!("读取文件校验失败: {e}"), None))?;
@@ -2071,14 +2406,5 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), TaskError> {
         }
         hasher.update(&buf[..n]);
     }
-    let actual = format!("{:x}", hasher.finalize());
-    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
-        Ok(())
-    } else {
-        Err(TaskError::permanent(
-            "sha256_mismatch",
-            format!("文件 SHA-256 校验不匹配 (预期 {expected_hex}, 实际 {actual})"),
-            None,
-        ))
-    }
+    Ok(Some(format!("{:x}", hasher.finalize())))
 }

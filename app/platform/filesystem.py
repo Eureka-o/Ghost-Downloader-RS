@@ -8,7 +8,14 @@ from os import PathLike
 from pathlib import Path
 from stat import S_ISDIR
 from urllib.parse import urlparse
-from urllib.request import url2pathname
+
+
+def _url2pathname(rawPath: str) -> str:
+    if sys.platform == "win32":
+        from nturl2path import url2pathname
+        return url2pathname(rawPath)
+    from urllib.parse import unquote
+    return unquote(rawPath)
 
 INVALID_FILENAME_PATTERN = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]+')
 COMPOUND_EXT_TAILS = {"bz", "bz2", "gz", "lzma", "lzo", "xz", "z", "zst"}
@@ -93,7 +100,7 @@ def localFilePath(url: str, validSuffixes: set[str] | None = None) -> Path | Non
             return None
 
     try:
-        path = Path(url2pathname(rawPath))
+        path = Path(_url2pathname(rawPath))
     except OSError:
         return None
     if not path.is_file():

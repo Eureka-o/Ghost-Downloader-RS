@@ -74,12 +74,13 @@ class RsFeatureService:
             self._coroutineRunner,
             self._taskService.probeConflict,
             parent,
+            reason=task.draftReason,
         )
 
     def optionCards(self, task: RsTask, parent=None) -> list:
         return [
             OutputFolderCard(parent, initial=task.outputFolder),
-            SubworkerCountCard(parent, initial=task.subworkerCount),
+            SubworkerCountCard(parent, initial=task.subworkerCount, isRemote=True),
             HeadersEditCard(parent, initial=task.headers),
         ]
 

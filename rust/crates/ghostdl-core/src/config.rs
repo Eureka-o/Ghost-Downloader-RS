@@ -2,6 +2,23 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LinkOptions {
+    pub wrapped_links_enabled: bool,
+    pub arxiv_enabled: bool,
+}
+
+impl Default for LinkOptions {
+    fn default() -> Self {
+        Self {
+            wrapped_links_enabled: true,
+            arxiv_enabled: true,
+        }
+    }
+}
+
 pub const GITHUB_AUTO: &str = "__auto__";
 pub const GITHUB_CUSTOM: &str = "__custom__";
 pub const DEFAULT_HF_MIRROR: &str = "https://hf-mirror.com";
@@ -114,6 +131,7 @@ impl Default for BrowserConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubConfig {
+    /// Public downloads prefer one mirror. Sensitive requests stay on their origin.
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_github_site")]
@@ -135,6 +153,7 @@ impl Default for GithubConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HuggingFaceConfig {
+    /// Public downloads prefer one mirror. Sensitive requests stay on their origin.
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_hf_mirror")]
@@ -174,7 +193,7 @@ impl Default for ThemeMode {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -182,7 +201,31 @@ pub struct AppConfig {
     #[serde(default = "default_download_folder")]
     pub download_folder: PathBuf,
     #[serde(default)]
+    pub reuse_folder:bool,
+    #[serde(default)]
+    pub clipboard_suggestions:bool,
+    #[serde(default)]
+    pub clipboard_ignore:Vec<String>,
+    #[serde(default)]
+    pub clipboard_inspect:bool,
+    #[serde(default)]
+    pub setup_complete:bool,
+    #[serde(default)]
+    pub settings_order: Vec<u8>,
+    #[serde(default)]
+    pub settings_collapsed: Vec<u8>,
+    #[serde(default)]
     pub conflict_policy: ConflictPolicy,
+    #[serde(default)]
+    pub categories: crate::category::Categories,
+    #[serde(default)]
+    pub link_packs: LinkOptions,
+    #[serde(default)]
+    pub ed2k:Ed2kConfig,
+    #[serde(default)]
+    pub torrent_enabled:bool,
+    #[serde(default)]
+    pub torrent:crate::task::TorrentOptions,
 
     #[serde(default = "default_max_active_tasks")]
     pub max_active_tasks: u16,
@@ -196,15 +239,22 @@ pub struct AppConfig {
     pub min_segment_bytes: u64,
     #[serde(default = "default_true")]
     pub auto_speedup: bool,
+    /// A zero value disables speed-driven failover, not recovery on errors.
+    #[serde(default = "default_mirror_floor")]
+    pub mirror_min_bps: u64,
     #[serde(default)]
     pub speed_limit_enabled: bool,
     #[serde(default)]
     pub speed_limit_bps: Option<u64>,
     #[serde(default = "default_true")]
     pub sparse_files: bool,
+    #[serde(default)]
+    pub preserve_modified: bool,
 
     #[serde(default)]
     pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub network:crate::network_rules::NetworkRules,
     #[serde(default)]
     pub browser: BrowserConfig,
     #[serde(default)]
@@ -216,38 +266,116 @@ pub struct AppConfig {
     pub start_in_tray: bool,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default)]
+    pub auto_exit_idle: bool,
+    #[serde(default="default_close_action")]
+    pub close_action:String,
+    #[serde(default)]
+    pub download_panel:bool,
+    #[serde(default)]
+    pub notify_complete: bool,
+    #[serde(default="default_notice_mode")]
+    pub notice_mode:String,
+    #[serde(default)]
+    pub notice_sound:bool,
+    #[serde(default)]
+    pub hide_tray_icon: bool,
+    #[serde(default="default_true")]
+    pub recycle_deleted:bool,
+    #[serde(default)]
+    pub clean_missing:bool,
+    #[serde(default)]
+    pub delete_with_file:bool,
+    #[serde(default = "default_true")]
+    pub notify_failure: bool,
     #[serde(default = "default_true")]
     pub efficiency_mode: bool,
     #[serde(default = "default_true")]
     pub trim_idle_working_set: bool,
+    #[serde(default="default_language")]
+    pub language:String,
+    #[serde(default="default_backdrop")]
+    pub backdrop:String,
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default = "default_true")]
+    pub update_checks: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub remind_after: i64,
 }
 
+/// No P2P worker is started at login. These settings are consulted only
+/// when an eD2k transfer has been requested and the user has opted in.
+#[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct Ed2kConfig {
+    pub enabled:bool,
+    pub allow_upload:bool,
+    pub allow_incoming:bool,
+    pub listen_port:u16,
+    pub enable_kad:bool,
+    pub enable_upnp:bool,
+    pub upload_limit_bps:u64,
+    pub server_lists:Vec<PathBuf>,
+    pub node_lists:Vec<PathBuf>,
+}
+
+fn default_close_action()->String{"background".to_string()}
+fn default_notice_mode()->String{"system".into()}
+fn default_language()->String{"auto".to_string()}
+fn default_backdrop()->String{"auto".to_string()}
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             download_folder: default_download_folder(),
+            clipboard_suggestions:false,clipboard_ignore:vec![],clipboard_inspect:false,
+            reuse_folder:false,setup_complete:false,settings_order:Vec::new(),settings_collapsed:Vec::new(),
             conflict_policy: ConflictPolicy::Rename,
+            categories: Default::default(),
+            link_packs: Default::default(),
+            ed2k:Default::default(),
+            torrent_enabled:false,
+            torrent:Default::default(),
             max_active_tasks: default_max_active_tasks(),
             initial_workers: default_initial_workers(),
             max_workers: default_max_workers(),
             max_global_workers: default_max_global_workers(),
             min_segment_bytes: default_min_segment_bytes(),
             auto_speedup: true,
+            mirror_min_bps: default_mirror_floor(),
             speed_limit_enabled: false,
             speed_limit_bps: None,
             sparse_files: true,
+            preserve_modified: false,
             proxy: ProxyConfig::default(),
+            network:Default::default(),
             browser: BrowserConfig::default(),
             github: GithubConfig::default(),
             huggingface: HuggingFaceConfig::default(),
             start_in_tray: true,
             auto_start: false,
+            auto_exit_idle: false,
+            close_action:default_close_action(),
+            download_panel:false,
+            notify_complete: false,
+            notice_mode:default_notice_mode(),
+            notice_sound:false,
+            hide_tray_icon: false,
+            recycle_deleted:true,
+            clean_missing:false,
+            delete_with_file:false,
+            notify_failure: true,
             efficiency_mode: true,
             trim_idle_working_set: true,
+            language:default_language(),
+            backdrop:default_backdrop(),
             theme: ThemeMode::Auto,
+            update_checks: true,
+            skipped_version: None,
+            remind_after: 0,
         }
     }
 }
@@ -268,6 +396,7 @@ impl AppConfig {
             cfg.speed_limit_enabled = true;
         }
         cfg.normalize();
+        cfg.categories.validate().map_err(String::from)?;
         Ok(cfg)
     }
 
@@ -280,10 +409,25 @@ impl AppConfig {
     }
 
     pub fn normalize(&mut self) {
+        self.clipboard_ignore.retain(|k|matches!(k.as_str(),"http"|"github"|"huggingface"|"media"|"torrent"));
+        self.clipboard_ignore.sort();self.clipboard_ignore.dedup();
+        for keys in [&mut self.settings_order,&mut self.settings_collapsed]{
+            let mut seen=[false;128];
+            keys.retain(|&k|k<128 && !std::mem::replace(&mut seen[k as usize],true));
+        }
+        if self.notice_mode == "app" {
+            self.notice_mode = "popup".to_string();
+        } else if !matches!(self.notice_mode.as_str(), "off" | "system" | "popup") {
+            self.notice_mode = default_notice_mode();
+        }
+        if !matches!(self.close_action.as_str(),"background"|"quit"|"ask"){self.close_action=default_close_action();}
+        if !matches!(self.language.as_str(),"en"|"zh-CN"|"auto"){self.language=default_language();}
+        if !matches!(self.backdrop.as_str(),"auto"|"off"|"mica"|"acrylic"){self.backdrop=default_backdrop();}
         self.schema_version = CONFIG_SCHEMA_VERSION;
+        self.mirror_min_bps = self.mirror_min_bps.min(1_000_000_000);
         self.max_active_tasks = self.max_active_tasks.clamp(1, 16);
-        self.initial_workers = self.initial_workers.clamp(1, 32);
-        self.max_workers = self.max_workers.clamp(self.initial_workers, 64);
+        self.max_workers = self.max_workers.clamp(1, 64);
+        self.initial_workers = self.initial_workers.clamp(1, self.max_workers.min(32));
         self.max_global_workers = self.max_global_workers.clamp(self.max_workers, 128);
         self.min_segment_bytes = self.min_segment_bytes.clamp(64 * 1024, 100 * 1024 * 1024);
         if self.speed_limit_bps == Some(0) {
@@ -328,7 +472,69 @@ impl AppConfig {
     }
 }
 
+#[cfg(windows)]
+fn windows_known_downloads_folder() -> Option<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374D_E290,
+        data2: 0x123F,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let mut psz_path: *mut u16 = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DOWNLOADS, 0, null_mut(), &mut psz_path) };
+    if psz_path.is_null() {
+        return None;
+    }
+    let result = if hr >= 0 {
+        unsafe {
+            let mut len = 0usize;
+            while *psz_path.add(len) != 0 {
+                len += 1;
+            }
+            let wide = std::slice::from_raw_parts(psz_path, len);
+            (!wide.is_empty()).then(|| PathBuf::from(OsString::from_wide(wide)))
+        }
+    } else {
+        None
+    };
+    unsafe {
+        CoTaskMemFree(psz_path.cast());
+    }
+    result.filter(|p| !p.as_os_str().is_empty())
+}
+
 pub fn default_download_folder() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(dl) = windows_known_downloads_folder() {
+        return dl;
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let dl = PathBuf::from(&profile).join("Downloads");
         if dl.exists() {
@@ -348,6 +554,7 @@ fn default_schema_version() -> u32 {
 fn default_browser_port() -> u16 {
     14370
 }
+fn default_mirror_floor() -> u64 {1_000_000}
 fn default_github_site() -> String {
     GITHUB_AUTO.to_string()
 }
@@ -358,7 +565,7 @@ fn default_max_active_tasks() -> u16 {
     3
 }
 fn default_initial_workers() -> u16 {
-    8
+    4
 }
 fn default_max_workers() -> u16 {
     16
@@ -368,4 +575,61 @@ fn default_max_global_workers() -> u16 {
 }
 fn default_min_segment_bytes() -> u64 {
     2 * 1024 * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_download_folder_resolves_windows_known_folder() {
+        let folder = default_download_folder();
+        assert!(!folder.as_os_str().is_empty());
+        assert!(folder.is_absolute());
+        #[cfg(windows)]
+        if let Some(known) = windows_known_downloads_folder() {
+            assert_eq!(folder, known);
+        }
+    }
+
+    #[test]
+    fn default_config_disables_auto_exit_and_serializes_browser_fields() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.auto_exit_idle);
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(value["autoExitIdle"], false);
+        assert_eq!(value["hideTrayIcon"], false);
+        assert_eq!(value["browser"]["port"], 14370);
+        assert_eq!(value["browser"]["autoSelectPort"], true);
+        assert_eq!(value["browser"]["pairToken"], "");
+        assert_eq!(cfg.browser.should_draft_taken_download, false);
+        assert_eq!(cfg.initial_workers, 4);
+        let parsed: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.browser.should_draft_taken_download);
+        let mut lowered = AppConfig {
+            initial_workers: 8,
+            max_workers: 3,
+            max_global_workers: 2,
+            ..AppConfig::default()
+        };
+        lowered.normalize();
+        assert_eq!(lowered.max_workers, 3);
+        assert_eq!(lowered.initial_workers, 3);
+        assert_eq!(lowered.max_global_workers, 3);
+    }
+
+    #[test]
+    fn notice_mode_normalizes_legacy_app_to_popup() {
+        let mut cfg = AppConfig {
+            notice_mode: "app".into(),
+            ..AppConfig::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.notice_mode, "popup");
+        cfg.normalize();
+        assert_eq!(cfg.notice_mode, "popup");
+        cfg.notice_mode = "invalid".into();
+        cfg.normalize();
+        assert_eq!(cfg.notice_mode, "system");
+    }
 }

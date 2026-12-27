@@ -4,9 +4,10 @@ import concurrent.futures
 import copy
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Slot
 from loguru import logger
 
+from app.config.cfg import CloseMode, NoticeStyle, canShowPopup
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
 from app.rs_bridge.protocol import (
     cmdGetState,
@@ -43,6 +44,19 @@ UI_ONLY_CONFIG_KEYS: frozenset[tuple[str, str]] = frozenset({
 })
 
 _DEBOUNCE_MS = 150
+_WORKER_FIELDS = ("initialWorkers", "maxWorkers", "maxGlobalWorkers")
+_CLOSE_ACTION_TO_MODE: dict[str, CloseMode] = {
+    "background": CloseMode.BACKGROUND,
+    "quit": CloseMode.QUIT,
+    "ask": CloseMode.ASK,
+}
+_CLOSE_MODE_TO_ACTION: dict[CloseMode, str] = {v: k for k, v in _CLOSE_ACTION_TO_MODE.items()}
+_NOTICE_MODE_TO_STYLE: dict[str, NoticeStyle] = {
+    "popup": NoticeStyle.POPUP,
+    "system": NoticeStyle.SYSTEM,
+    "off": NoticeStyle.OFF,
+}
+_NOTICE_STYLE_TO_MODE: dict[NoticeStyle, str] = {v: k for k, v in _NOTICE_MODE_TO_STYLE.items()}
 
 
 def _getNested(data: dict[str, Any], path: tuple[str, ...], default: Any = None) -> Any:
@@ -116,7 +130,9 @@ class ConfigBridge(QObject):
         mappings = [
             ("downloadFolder", c.downloadFolder),
             ("maxTaskNum", c.maxTaskNum),
-            ("preBlockNum", c.preBlockNum),
+            ("initialWorkers", c.preBlockNum),
+            ("maxWorkers", c.maxWorkers),
+            ("maxGlobalWorkers", c.maxGlobalWorkers),
             ("autoSpeedUp", c.autoSpeedUp),
             ("maxReassignSize", c.maxReassignSize),
             ("isSpeedLimitEnabled", c.isSpeedLimitEnabled),
@@ -128,6 +144,11 @@ class ConfigBridge(QObject):
             ("shouldAutoSelectBrowserPort", c.shouldAutoSelectBrowserPort),
             ("shouldDraftTakenDownload", c.shouldDraftTakenDownload),
             ("shouldRunAtLogin", c.shouldRunAtLogin),
+            ("closeMode", c.closeMode),
+            ("noticeStyle", c.noticeStyle),
+            ("isNoticeSoundEnabled", c.isNoticeSoundEnabled),
+            ("isClipboardListenerEnabled", c.isClipboardListenerEnabled),
+            ("isClipboardRequestEnabled", c.isClipboardRequestEnabled),
             ("themeMode", c.themeMode),
             ("githubEnabled", c.githubEnabled),
             ("githubSite", c.githubSite),
@@ -137,8 +158,19 @@ class ConfigBridge(QObject):
             ("hfCustomMirror", c.hfCustomMirror),
             ("hfAllowTokenOnMirror", c.hfAllowTokenOnMirror),
         ]
-        for fieldName, item in mappings:
-            item.valueChanged.connect(lambda val, f=fieldName: self.onLocalChanged(f, val))
+        if hasattr(c, "shouldShowTrayIcon"):
+            mappings.append(("shouldShowTrayIcon", c.shouldShowTrayIcon))
+        # The config objects are process-wide. A bound Qt slot is disconnected
+        # on destruction and cannot keep an old bridge or its timer alive.
+        self._localFields = {item: fieldName for fieldName, item in mappings}
+        for item in self._localFields:
+            item.valueChanged.connect(self._localValueChanged)
+
+    @Slot(object)
+    def _localValueChanged(self, value: Any) -> None:
+        field = self._localFields.get(self.sender())
+        if field is not None:
+            self.onLocalChanged(field, value)
 
     def applyRemote(self, config: dict[str, Any], revision: int) -> None:
         if not isinstance(config, dict):
@@ -152,10 +184,11 @@ class ConfigBridge(QObject):
                 c.set(c.downloadFolder, str(config["downloadFolder"]), save=False)
             if "maxActiveTasks" in config:
                 c.set(c.maxTaskNum, _clamp(config["maxActiveTasks"], 1, 16), save=False)
-            if "initialWorkers" in config:
-                c.set(c.preBlockNum, _clamp(config["initialWorkers"], 1, 32), save=False)
+            workers = {field: self._pendingPatch[field] for field in _WORKER_FIELDS if field in self._pendingPatch}
+            for field, value in self._normalizeWorkers({**config, **workers}).items():
+                c.set(self._workerItem(field), value, save=False)
             if "autoSpeedup" in config:
-                c.set(c.autoSpeedUp, bool(config["autoSpeedup"]), save=False)
+                c.set(c.autoSpeedUp, bool(self._pendingPatch.get("autoSpeedUp", config["autoSpeedup"])), save=False)
             if "minSegmentBytes" in config:
                 kib = _clamp(int(config["minSegmentBytes"]) // 1024, 64, 102400)
                 c.set(c.maxReassignSize, kib, save=False)
@@ -170,6 +203,26 @@ class ConfigBridge(QObject):
                 c.set(c.proxyServer, proxyToUi(config.get("proxy")), save=False)
             if "autoStart" in config:
                 c.set(c.shouldRunAtLogin, bool(config["autoStart"]), save=False)
+            if "hideTrayIcon" in config and hasattr(c, "shouldShowTrayIcon"):
+                c.set(c.shouldShowTrayIcon, not bool(config["hideTrayIcon"]), save=False)
+            if "closeAction" in config:
+                mode = _CLOSE_ACTION_TO_MODE.get(str(config["closeAction"]).lower())
+                if mode is not None:
+                    c.set(c.closeMode, mode, save=False)
+            if "noticeMode" in config:
+                style = _NOTICE_MODE_TO_STYLE.get(str(config["noticeMode"]).lower())
+                if style == NoticeStyle.POPUP and not canShowPopup():
+                    style = NoticeStyle.SYSTEM
+                if style is not None:
+                    c.set(c.noticeStyle, style, save=False)
+            elif "notifyComplete" in config and not bool(config["notifyComplete"]):
+                c.set(c.noticeStyle, NoticeStyle.OFF, save=False)
+            if "noticeSound" in config:
+                c.set(c.isNoticeSoundEnabled, bool(config["noticeSound"]), save=False)
+            if "clipboardSuggestions" in config:
+                c.set(c.isClipboardListenerEnabled, bool(config["clipboardSuggestions"]), save=False)
+            if "clipboardInspect" in config:
+                c.set(c.isClipboardRequestEnabled, bool(config["clipboardInspect"]), save=False)
             if "theme" in config:
                 c.set(c.themeMode, themeToQt(config.get("theme")), save=False)
 
@@ -228,6 +281,19 @@ class ConfigBridge(QObject):
         self._pendingPatch[field] = value
         self._debounceTimer.start()
 
+    def _workerItem(self, field: str):
+        return self._cfg.preBlockNum if field == "initialWorkers" else getattr(self._cfg, field)
+
+    def _normalizeWorkers(self, config: dict[str, Any]) -> dict[str, int]:
+        limits: dict[str, int] = {}
+        for field in _WORKER_FIELDS:
+            item = self._workerItem(field)
+            low, high = item.range
+            limits[field] = _clamp(config.get(field, item.defaultValue), low, high)
+        limits["initialWorkers"] = min(limits["initialWorkers"], limits["maxWorkers"])
+        limits["maxGlobalWorkers"] = max(limits["maxWorkers"], limits["maxGlobalWorkers"])
+        return limits
+
     def _buildMergedConfig(self, patch: dict[str, Any]) -> dict[str, Any]:
         merged = copy.deepcopy(self._lastRemoteConfig)
         for field, value in patch.items():
@@ -235,8 +301,8 @@ class ConfigBridge(QObject):
                 merged["downloadFolder"] = str(value)
             elif field == "maxTaskNum":
                 merged["maxActiveTasks"] = _clamp(int(value), 1, 16)
-            elif field == "preBlockNum":
-                merged["initialWorkers"] = _clamp(int(value), 1, 32)
+            elif field in _WORKER_FIELDS:
+                merged[field] = value
             elif field == "autoSpeedUp":
                 merged["autoSpeedup"] = bool(value)
             elif field == "maxReassignSize":
@@ -262,6 +328,21 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("browser", "shouldDraftTakenDownload"), bool(value))
             elif field == "shouldRunAtLogin":
                 merged["autoStart"] = bool(value)
+            elif field == "shouldShowTrayIcon":
+                merged["hideTrayIcon"] = not bool(value)
+            elif field == "closeMode":
+                mode = value if isinstance(value, CloseMode) else CloseMode(value)
+                merged["closeAction"] = _CLOSE_MODE_TO_ACTION.get(mode, "ask")
+            elif field == "noticeStyle":
+                style = value if isinstance(value, NoticeStyle) else NoticeStyle(value)
+                merged["noticeMode"] = _NOTICE_STYLE_TO_MODE.get(style, "system")
+                merged["notifyComplete"] = style != NoticeStyle.OFF
+            elif field == "isNoticeSoundEnabled":
+                merged["noticeSound"] = bool(value)
+            elif field == "isClipboardListenerEnabled":
+                merged["clipboardSuggestions"] = bool(value)
+            elif field == "isClipboardRequestEnabled":
+                merged["clipboardInspect"] = bool(value)
             elif field == "themeMode":
                 merged["theme"] = themeToRust(value)
             elif field == "githubEnabled":
@@ -280,6 +361,8 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("huggingface", "customMirror"), text or None)
             elif field == "hfAllowTokenOnMirror":
                 _setNested(merged, ("huggingface", "allowTokenOnMirror"), bool(value))
+        if any(field in patch for field in _WORKER_FIELDS):
+            merged.update(self._normalizeWorkers(merged))
         return merged
 
     def _flushPending(self) -> concurrent.futures.Future[Any] | None:

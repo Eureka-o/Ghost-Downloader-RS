@@ -51,6 +51,7 @@ def test_task_draft_partial_failure_and_browser_draft_preserved(qapp, tmp_path: 
             return f
 
         draft = RsTaskDraft(runner, FakeFeatureService(), addFn, ipc=ipc)
+        draft.setBaseOptions({"outputFolder": tmp_path / "default", "subworkerCount": 8}, applyChanges=False)
         results = []
         draft.confirmationFinished.connect(lambda ok: results.append(ok))
 
@@ -75,6 +76,8 @@ def test_task_draft_partial_failure_and_browser_draft_preserved(qapp, tmp_path: 
             "headers": {"cookie": "a=b"},
         })
         draft.addParsedTasks([okTask, failTask])
+        okTask.setOptions({"subworkerCount": 21})
+        draft.setBaseOptions({"outputFolder": tmp_path / "default", "subworkerCount": 8})
         draft.confirm(autoStart=True)
         # Duplicate confirm ignored while confirming
         draft.confirm(autoStart=True)
@@ -87,6 +90,9 @@ def test_task_draft_partial_failure_and_browser_draft_preserved(qapp, tmp_path: 
         assert results == [False]
         assert len(added) == 2
         assert added[0][0].draftId == "drf_1" and added[0][0].headers == {"referer": "https://example.com"}
+        assert added[0][0].subworkerCount == 21
+        assert added[1][0].subworkerCount == 4
+        assert added[0][0].outputFolder == tmp_path
         # Failed item preserved, successful item removed
         assert draft.urls() == ["https://example.com/fail.zip"]
         assert draft.failCount() == 1

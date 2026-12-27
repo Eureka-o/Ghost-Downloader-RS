@@ -1,3 +1,4 @@
+use ghostdl_core::language::ui;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ghostdl_core::ipc::DAEMON_MUTEX_NAME;
@@ -6,16 +7,15 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, AsRawSocket};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, HWND, LocalFree, LPARAM,
-    LRESULT, POINT, WPARAM,
+    LRESULT, WPARAM,
 };
 use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, SO_EXCLUSIVEADDRUSE, setsockopt};
 use windows_sys::Win32::Security::Authorization::{
@@ -48,25 +48,19 @@ use windows_sys::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, IDI_APPLICATION,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, IDI_APPLICATION, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetWindowLongPtrW, TranslateMessage,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER,
     WNDCLASSEXW, WS_OVERLAPPED,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const APP_DISPLAY_NAME: &str = "Ghost Downloader RS";
 const TRAY_UID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_USER + 1;
-
-const MENU_OPEN_MAIN: u32 = 1001;
-const MENU_NEW_TASK: u32 = 1002;
-const MENU_PAUSE_ALL: u32 = 1003;
-const MENU_RESUME_ALL: u32 = 1004;
-const MENU_SETTINGS: u32 = 1005;
-const MENU_EXIT: u32 = 1006;
+const WM_TRAY_VISIBILITY: u32 = WM_USER + 2;
+const WM_MONITOR_CLIPBOARD:u32=WM_USER+3;
+const WM_TRAY_TIP: u32 = WM_USER + 4;
 
 const DPAPI_ENTROPY: &[u8] = b"GhostDownloaderRS.Secrets.v1";
 
@@ -440,7 +434,7 @@ pub fn trim_working_set() {
 
 pub fn open_file(path: &Path) -> Result<(), String> {
     if !path.exists() {
-        return Err("文件不存在".to_string());
+        return Err(ui("文件不存在").to_string());
     }
     let op = to_wide("open");
     let file_w = path_to_wide(path);
@@ -457,7 +451,7 @@ pub fn open_file(path: &Path) -> Result<(), String> {
     if rc > 32 {
         Ok(())
     } else {
-        Err(format!("无法打开文件 (错误码 {rc})"))
+        Err(ghostdl_core::ui_format!("无法打开文件 (错误码 {rc})","Could not open the file (error {rc})."))
     }
 }
 
@@ -479,7 +473,7 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
         if rc > 32 {
             Ok(())
         } else {
-            Err(format!("无法打开所在文件夹 (错误码 {rc})"))
+            Err(ghostdl_core::ui_format!("无法打开所在文件夹 (错误码 {rc})","Could not show the file (error {rc})."))
         }
     } else if path.is_dir() {
         let dir_w = path_to_wide(path);
@@ -496,10 +490,10 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
         if rc > 32 {
             Ok(())
         } else {
-            Err(format!("无法打开文件夹 (错误码 {rc})"))
+            Err(ghostdl_core::ui_format!("无法打开文件夹 (错误码 {rc})","Could not open the folder (error {rc})."))
         }
     } else {
-        Err("目标路径不存在".to_string())
+        Err(ui("目标路径不存在").to_string())
     }
 }
 
@@ -613,32 +607,32 @@ pub fn launch_ui(pipe_name: &str, data_dir: &Path) -> Result<std::process::Child
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const VALUE_NAME: &str = "GhostDownloaderRS";
-    if enabled {
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
-        let val = format!("\"{}\" --silent", exe.display());
-        let status = std::process::Command::new("reg.exe")
-            .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &val, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map_err(|e| format!("执行 reg.exe 失败: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("写入开机自启失败: {status}"))
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let key = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = to_wide("GhostDownloaderRS");
+    let status = if enabled {
+        let exe = std::env::current_exe().map_err(|e| ghostdl_core::ui_format!("无法获取程序路径: {e}","Could not locate the executable. {e}"))?;
+        let value = to_wide(&format!("\"{}\" --silent", exe.display()));
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ,
+                value.as_ptr().cast(), (value.len() * 2) as u32)
         }
     } else {
-        let _ = std::process::Command::new("reg.exe")
-            .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+    };
+    if status == ERROR_SUCCESS || (!enabled && status == ERROR_FILE_NOT_FOUND) {
         Ok(())
+    } else {
+        Err(ghostdl_core::ui_format!("更改开机自启动失败: {}","Could not change the startup setting. {}", io::Error::from_raw_os_error(status as i32)))
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
+    Suggest(Option<String>),ClipboardOpen,
     OpenMain,
     NewTask,
     PauseAll,
@@ -650,6 +644,39 @@ pub enum TrayCommand {
 #[derive(Clone, Default)]
 pub struct TrayHandle {
     hwnd: Arc<AtomicIsize>,
+    visible: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+    monitor:Arc<AtomicBool>,
+    suggestion:Arc<AtomicBool>,
+    speed_bps: Arc<AtomicU64>,
+    theme: Arc<AtomicU8>,
+}
+
+fn theme_to_u8(theme: ghostdl_core::config::ThemeMode) -> u8 {
+    match theme {
+        ghostdl_core::config::ThemeMode::Auto => 0,
+        ghostdl_core::config::ThemeMode::Dark => 1,
+        ghostdl_core::config::ThemeMode::Light => 2,
+    }
+}
+
+fn u8_to_theme(raw: u8) -> ghostdl_core::config::ThemeMode {
+    match raw {
+        1 => ghostdl_core::config::ThemeMode::Dark,
+        2 => ghostdl_core::config::ThemeMode::Light,
+        _ => ghostdl_core::config::ThemeMode::Auto,
+    }
+}
+
+fn format_tray_tip(bps: u64) -> String {
+    if bps > 0 {
+        format!(
+            "{APP_DISPLAY_NAME}\n↓ {}",
+            ghostdl_core::format::format_speed(bps)
+        )
+    } else {
+        APP_DISPLAY_NAME.to_string()
+    }
 }
 
 impl TrayHandle {
@@ -661,7 +688,46 @@ impl TrayHandle {
         self.hwnd.store(hwnd as isize, Ordering::SeqCst);
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        if self.visible.swap(visible, Ordering::SeqCst) == visible {
+            return;
+        }
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe { let _ = PostMessageW(raw as HWND, WM_TRAY_VISIBILITY, 0, 0); }
+        }
+    }
+
+    pub fn set_speed_bps(&self, bps: u64) {
+        if self.speed_bps.swap(bps, Ordering::SeqCst) == bps {
+            return;
+        }
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw != 0 && self.visible.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = PostMessageW(raw as HWND, WM_TRAY_TIP, 0, 0);
+            }
+        }
+    }
+
+    pub fn set_theme(&self, theme: ghostdl_core::config::ThemeMode) {
+        self.theme.store(theme_to_u8(theme), Ordering::SeqCst);
+    }
+
+    #[allow(dead_code)]
+    pub fn theme(&self) -> ghostdl_core::config::ThemeMode {
+        u8_to_theme(self.theme.load(Ordering::SeqCst))
+    }
+
+    pub fn monitor_clipboard(&self,enabled:bool){
+        if self.monitor.swap(enabled,Ordering::SeqCst)==enabled{return;}
+        let raw=self.hwnd.load(Ordering::SeqCst);
+        if raw!=0{unsafe{let _=PostMessageW(raw as HWND,WM_MONITOR_CLIPBOARD,0,0);}}
+    }
+    pub fn set_suggestion(&self,available:bool){self.suggestion.store(available,Ordering::SeqCst);}
+
     pub fn request_close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let raw = self.hwnd.load(Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -671,8 +737,17 @@ impl TrayHandle {
     }
 
     pub fn notify_error(&self, message: &str) {
+        self.notify(&ghostdl_core::language::message(message), NIIF_ERROR);
+    }
+
+    pub fn notice_target(&self)->Option<crate::notifications::SystemTarget>{
+        let raw=self.hwnd.load(Ordering::SeqCst);
+        (raw!=0 && self.visible.load(Ordering::SeqCst)).then(||crate::notifications::SystemTarget::new(raw as usize,TRAY_UID))
+    }
+
+    fn notify(&self, message: &str, flags: u32) {
         let raw = self.hwnd.load(Ordering::SeqCst);
-        if raw == 0 {
+        if raw == 0 || !self.visible.load(Ordering::SeqCst) {
             return;
         }
         let mut nid: NOTIFYICONDATAW = Default::default();
@@ -680,12 +755,15 @@ impl TrayHandle {
         nid.hWnd = raw as HWND;
         nid.uID = TRAY_UID;
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = NIIF_ERROR;
-        let title = to_wide("Ghost-Downloader-RS");
+        nid.dwInfoFlags = flags;
+        let title = to_wide(APP_DISPLAY_NAME);
         let title_len = title.len().min(nid.szInfoTitle.len());
         nid.szInfoTitle[..title_len].copy_from_slice(&title[..title_len]);
         let body = to_wide(message);
-        let body_len = body.len().min(nid.szInfo.len());
+        let mut body_len = body.len().min(nid.szInfo.len() - 1);
+        if body_len > 0 && (0xd800..=0xdbff).contains(&body[body_len - 1]) {
+            body_len -= 1;
+        }
         nid.szInfo[..body_len].copy_from_slice(&body[..body_len]);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -696,6 +774,11 @@ impl TrayHandle {
 struct TrayWindowState {
     tx: UnboundedSender<TrayCommand>,
     taskbar_created_msg: u32,
+    monitor:Arc<AtomicBool>,suggestion:Arc<AtomicBool>,
+    clipboard:std::cell::RefCell<Option<crate::clipboard::ClipboardListener>>,
+    visible: Arc<AtomicBool>,
+    speed_bps: Arc<AtomicU64>,
+    theme: Arc<AtomicU8>,
 }
 
 pub fn run_tray_loop(tx: UnboundedSender<TrayCommand>, handle: TrayHandle) -> Result<(), String> {
@@ -714,7 +797,7 @@ pub fn run_tray_loop(tx: UnboundedSender<TrayCommand>, handle: TrayHandle) -> Re
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            to_wide("Ghost-Downloader-RS").as_ptr(),
+            to_wide(APP_DISPLAY_NAME).as_ptr(),
             WS_OVERLAPPED,
             0,
             0,
@@ -736,12 +819,22 @@ pub fn run_tray_loop(tx: UnboundedSender<TrayCommand>, handle: TrayHandle) -> Re
         let state = Box::new(TrayWindowState {
             tx,
             taskbar_created_msg,
+            monitor:handle.monitor.clone(),suggestion:handle.suggestion.clone(),clipboard:Default::default(),
+            visible: handle.visible.clone(),
+            speed_bps: handle.speed_bps.clone(),
+            theme: handle.theme.clone(),
         });
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         handle.set_hwnd(hwnd);
-
-        add_tray_icon(hwnd);
+        if handle.monitor.load(Ordering::SeqCst){let _=PostMessageW(hwnd,WM_MONITOR_CLIPBOARD,0,0);}
+        // The coordinator chooses the initial state after reading the config.
+        // Keep the message loop alive without showing an icon for hidden starts.
+        if handle.closing.load(Ordering::SeqCst) {
+            handle.request_close();
+        } else if handle.visible.load(Ordering::SeqCst) {
+            add_tray_icon(hwnd, handle.speed_bps.load(Ordering::SeqCst));
+        }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -757,7 +850,17 @@ pub fn run_tray_loop(tx: UnboundedSender<TrayCommand>, handle: TrayHandle) -> Re
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND) {
+fn write_tray_tip(dst: &mut [u16; 128], bps: u64) {
+    let tip = to_wide(&format_tray_tip(bps));
+    let mut copy_len = tip.len().min(dst.len() - 1);
+    if copy_len > 0 && (0xd800..=0xdbff).contains(&tip[copy_len - 1]) {
+        copy_len -= 1;
+    }
+    dst[..copy_len].copy_from_slice(&tip[..copy_len]);
+    dst[copy_len] = 0;
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, speed_bps: u64) {
     let mut nid: NOTIFYICONDATAW = Default::default();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -771,15 +874,25 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     } else {
         unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
     };
-    let tip = to_wide("Ghost-Downloader-RS");
-    let copy_len = tip.len().min(nid.szTip.len());
-    nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    write_tray_tip(&mut nid.szTip, speed_bps);
 
     unsafe {
         if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
             nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
         }
+    }
+}
+
+unsafe fn update_tray_tip(hwnd: HWND, speed_bps: u64) {
+    let mut nid: NOTIFYICONDATAW = Default::default();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_TIP;
+    write_tray_tip(&mut nid.szTip, speed_bps);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -793,55 +906,6 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
-unsafe fn show_tray_menu(hwnd: HWND, tx: &UnboundedSender<TrayCommand>) {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let append = |id: u32, label: &str| {
-            let w = to_wide(label);
-            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
-        };
-        append(MENU_OPEN_MAIN, "打开 Ghost-Downloader-RS");
-        append(MENU_NEW_TASK, "新建下载");
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        append(MENU_PAUSE_ALL, "暂停全部");
-        append(MENU_RESUME_ALL, "恢复全部");
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        append(MENU_SETTINGS, "设置");
-        append(MENU_EXIT, "退出 Ghost-Downloader-RS");
-
-        let mut pt = POINT { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            null(),
-        ) as u32;
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-        let _ = DestroyMenu(menu);
-
-        let mapped = match cmd {
-            MENU_OPEN_MAIN => Some(TrayCommand::OpenMain),
-            MENU_NEW_TASK => Some(TrayCommand::NewTask),
-            MENU_PAUSE_ALL => Some(TrayCommand::PauseAll),
-            MENU_RESUME_ALL => Some(TrayCommand::ResumeAll),
-            MENU_SETTINGS => Some(TrayCommand::OpenSettings),
-            MENU_EXIT => Some(TrayCommand::Exit),
-            _ => None,
-        };
-        if let Some(c) = mapped {
-            let _ = tx.send(c);
-        }
-    }
-}
-
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -852,11 +916,36 @@ unsafe extern "system" fn tray_wnd_proc(
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
         if !ptr.is_null() {
             let state = &*ptr;
-            if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                add_tray_icon(hwnd);
+            if msg==WM_MONITOR_CLIPBOARD || msg==WM_CLOSE || msg==WM_DESTROY{
+                if let Ok(mut listener)=state.clipboard.try_borrow_mut(){
+                    if msg!=WM_MONITOR_CLIPBOARD||!state.monitor.load(Ordering::SeqCst){listener.take();}
+                    else if listener.is_none(){*listener=crate::clipboard::ClipboardListener::register(hwnd).ok();}
+                }
+                if msg==WM_MONITOR_CLIPBOARD{return 0;}
+            }
+            if msg==windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE{
+                if state.monitor.load(Ordering::SeqCst) && let Ok(active)=state.clipboard.try_borrow()
+                    && let Some(listener)=active.as_ref(){
+                    let _=state.tx.send(TrayCommand::Suggest(listener.on_update()));
+                }
                 return 0;
             }
-            if msg == WM_TRAY_ICON {
+            if msg == WM_TRAY_TIP {
+                if state.visible.load(Ordering::SeqCst) {
+                    update_tray_tip(hwnd, state.speed_bps.load(Ordering::SeqCst));
+                }
+                return 0;
+            }
+            if msg == WM_TRAY_VISIBILITY ||
+                (state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg) {
+                if state.visible.load(Ordering::SeqCst) {
+                    add_tray_icon(hwnd, state.speed_bps.load(Ordering::SeqCst));
+                } else if msg == WM_TRAY_VISIBILITY {
+                    remove_tray_icon(hwnd);
+                }
+                return 0;
+            }
+            if msg == WM_TRAY_ICON && state.visible.load(Ordering::SeqCst) {
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => {
@@ -864,7 +953,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         return 0;
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        show_tray_menu(hwnd, &state.tx);
+                        crate::tray_menu::show_tray_menu(
+                            hwnd,
+                            &state.tx,
+                            state.suggestion.load(Ordering::SeqCst),
+                            u8_to_theme(state.theme.load(Ordering::SeqCst)),
+                        );
                         return 0;
                     }
                     _ => {}
@@ -873,11 +967,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         match msg {
             WM_CLOSE => {
+                crate::tray_menu::close_active_menu();
                 remove_tray_icon(hwnd);
                 let _ = DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                crate::tray_menu::close_active_menu();
                 PostQuitMessage(0);
                 0
             }

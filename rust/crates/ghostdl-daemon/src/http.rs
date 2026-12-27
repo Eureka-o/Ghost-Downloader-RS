@@ -1,5 +1,6 @@
 use ghostdl_core::config::{ProxyConfig, ProxyMode};
 use ghostdl_core::filename::resolve_filename;
+use ghostdl_core::network_rules::ConnectionSettings;
 use ghostdl_core::task::{ProbeResult, ProviderKind, TaskError};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response, StatusCode};
@@ -7,7 +8,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;
 
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Ghost-Downloader-RS/0.1.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Ghost Downloader RS/",
+    env!("CARGO_PKG_VERSION"),
+    " Safari/537.36"
+);
 pub const MAX_REDIRECT_HOPS: usize = 10;
 
 #[derive(Clone)]
@@ -18,34 +23,56 @@ pub struct HttpClients {
 }
 
 impl HttpClients {
-    pub fn build(proxy: &ProxyConfig) -> Result<Self, String> {
-        let direct = base_builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("build direct http client failed: {e}"))?;
-
-        let mut primary_builder = base_builder();
-        match proxy.mode {
-            ProxyMode::Direct => {
-                primary_builder = primary_builder.no_proxy();
-            }
-            ProxyMode::System => {
-                // reqwest default follows Windows system / environment proxy settings.
-            }
-            ProxyMode::Custom => {
-                if let Some(raw_url) = proxy.custom_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let p = reqwest::Proxy::all(raw_url)
-                        .map_err(|e| format!("无效的自定义代理地址 ({raw_url}): {e}"))?;
-                    primary_builder = primary_builder.proxy(p);
-                } else {
-                    primary_builder = primary_builder.no_proxy();
-                }
-            }
+    fn custom_proxy(proxy: &ProxyConfig) -> Result<Option<reqwest::Proxy>, String> {
+        if proxy.mode != ProxyMode::Custom {
+            return Ok(None);
         }
-        let primary = primary_builder
-            .build()
-            .map_err(|e| format!("build primary http client failed: {e}"))?;
+        proxy.custom_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(|url| reqwest::Proxy::all(url).map_err(|_| "无效的自定义代理地址".to_owned()))
+            .transpose()
+    }
 
+    pub fn validate(proxy: &ProxyConfig) -> Result<(), String> {
+        Self::custom_proxy(proxy).map(|_| ())
+    }
+
+    /// Invalidate the cache when either the proxy or the connection settings change.
+    pub fn acquire_with_connection(
+        cache: &mut Option<Self>,
+        proxy: &ProxyConfig,
+        connection: &ConnectionSettings,
+    ) -> Result<Self, TaskError> {
+        if let Some(c) = cache {
+            return Ok(c.clone());
+        }
+        let clients = Self::build_with_connection(proxy, connection)
+            .map_err(|e| TaskError::retryable("client_initialization", e, None))?;
+        *cache = Some(clients.clone());
+        Ok(clients)
+    }
+
+    pub fn build(proxy: &ProxyConfig) -> Result<Self, String> {
+        Self::build_with_connection(proxy, &ConnectionSettings::default())
+    }
+
+    pub fn build_with_connection(
+        proxy: &ProxyConfig,
+        connection: &ConnectionSettings,
+    ) -> Result<Self, String> {
+        let custom = Self::custom_proxy(proxy)?;
+        let use_proxy = proxy.mode == ProxyMode::System || custom.is_some();
+        let builder = base_builder(connection)?;
+        let builder = match custom {
+            Some(p) => builder.proxy(p),
+            None if use_proxy => builder,
+            None => builder.no_proxy(),
+        };
+        let primary = builder.build().map_err(|e| format!("创建网络连接失败：{e}"))?;
+        let direct = if use_proxy && proxy.bypass_proxy_for_mirrors {
+            base_builder(connection)?.no_proxy().build().map_err(|e| format!("创建直连失败：{e}"))?
+        } else {
+            primary.clone()
+        };
         Ok(Self {
             primary,
             direct,
@@ -66,20 +93,19 @@ impl HttpClients {
     }
 }
 
-fn base_builder() -> reqwest::ClientBuilder {
-    Client::builder()
+fn base_builder(connection: &ConnectionSettings) -> Result<reqwest::ClientBuilder, String> {
+    let builder = Client::builder()
         .tls_backend_native()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(2)
+        .redirect(reqwest::redirect::Policy::none());
+    crate::network_rules::configure_client(builder, connection).map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum CredentialPolicy {
     /// Keep user headers on same origin; strip auth/cookies on cross-origin redirects.
-    OriginalOriginOnly,
+    // Bind the authority once, before probing. A range worker can start from
+    // the resolved CDN URL and must never promote that URL to a credential origin.
+    OriginalOriginOnly(url::Origin),
     /// Strip auth/cookies/sensitive headers on every hop (all third-party GitHub proxies).
     Anonymous,
     /// Attach HF Bearer token ONLY on official https://huggingface.co:443 or explicitly trusted mirror.
@@ -87,6 +113,23 @@ pub enum CredentialPolicy {
         trusted_mirror: Option<Url>,
         hf_token: Option<String>,
     },
+    /// Presets are allowed only on the original authority. HF credentials
+    /// retain the stricter official HTTPS destination check.
+    HuggingFaceTransfer {
+        original_origin: url::Origin,
+        hf_token: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for CredentialPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OriginalOriginOnly(_) => "OriginalOriginOnly",
+            Self::Anonymous => "Anonymous",
+            Self::TrustedHuggingFaceOrigins { .. } => "TrustedHuggingFaceOrigins",
+            Self::HuggingFaceTransfer { .. } => "HuggingFaceTransfer",
+        })
+    }
 }
 
 pub fn allow_hf_auth(next: &Url, trusted_mirror: Option<&Url>) -> bool {
@@ -99,13 +142,6 @@ pub fn allow_hf_auth(next: &Url, trusted_mirror: Option<&Url>) -> bool {
         || trusted_mirror.is_some_and(|m| m.scheme() == "https" && m.origin() == next.origin())
 }
 
-pub fn is_sensitive_header(name_lower: &str) -> bool {
-    matches!(
-        name_lower,
-        "authorization" | "proxy-authorization" | "cookie" | "cookie2" | "x-api-key"
-    )
-}
-
 pub fn build_hop_headers(
     user_headers: &BTreeMap<String, String>,
     initial_url: &Url,
@@ -114,7 +150,15 @@ pub fn build_hop_headers(
     extra_headers: &[(&str, &str)],
 ) -> HeaderMap {
     let mut map = HeaderMap::new();
-    let same_origin = initial_url.origin() == hop_url.origin();
+    let origin = match policy {
+        CredentialPolicy::OriginalOriginOnly(origin)
+        | CredentialPolicy::HuggingFaceTransfer { original_origin: origin, .. } => Some(origin),
+        _ => None,
+    };
+    let allow_user_headers = !user_headers.is_empty() && origin.is_some_and(|origin| {
+        let hop_origin = hop_url.origin();
+        *origin == hop_origin && initial_url.origin() == hop_origin
+    });
     let mut has_ua = false;
 
     for (k, v) in user_headers {
@@ -127,27 +171,16 @@ pub fn build_hop_headers(
         {
             continue;
         }
-        match policy {
-            CredentialPolicy::Anonymous => {
-                if is_sensitive_header(&lower) || lower == "referer" {
-                    continue;
-                }
-            }
-            CredentialPolicy::OriginalOriginOnly => {
-                if !same_origin && is_sensitive_header(&lower) {
-                    continue;
-                }
-            }
-            CredentialPolicy::TrustedHuggingFaceOrigins { .. } => {
-                if is_sensitive_header(&lower) {
-                    continue;
-                }
-            }
+        // Treat every user-supplied header as potentially private. Do not
+        // forward arbitrary site-specific credentials to a redirect or mirror.
+        if !allow_user_headers || lower == "proxy-authorization" {
+            continue;
         }
         if lower == "user-agent" {
             has_ua = true;
         }
-        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(lower.as_bytes()), HeaderValue::from_str(v)) {
+        if let (Ok(name), Ok(mut val)) = (HeaderName::from_bytes(lower.as_bytes()), HeaderValue::from_str(v)) {
+            val.set_sensitive(true);
             map.insert(name, val);
         }
     }
@@ -159,17 +192,18 @@ pub fn build_hop_headers(
         );
     }
 
-    if let CredentialPolicy::TrustedHuggingFaceOrigins {
-        trusted_mirror,
-        hf_token,
-    } = policy
+    let (trusted_mirror, hf_token) = match policy {
+        CredentialPolicy::TrustedHuggingFaceOrigins { trusted_mirror, hf_token } =>
+            (trusted_mirror.as_ref(), hf_token.as_deref()),
+        CredentialPolicy::HuggingFaceTransfer { hf_token, .. } => (None, hf_token.as_deref()),
+        _ => (None, None),
+    };
+    if let Some(tok) = hf_token.filter(|s| !s.trim().is_empty())
+        && allow_hf_auth(hop_url, trusted_mirror)
     {
-        if let Some(tok) = hf_token.as_deref().filter(|s| !s.trim().is_empty()) {
-            if allow_hf_auth(hop_url, trusted_mirror.as_ref()) {
-                if let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}")) {
-                    map.insert(reqwest::header::AUTHORIZATION, val);
-                }
-            }
+        if let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+            value.set_sensitive(true);
+            map.insert(reqwest::header::AUTHORIZATION, value);
         }
     }
 
@@ -234,14 +268,14 @@ pub async fn send_with_redirects(
             let next_url = current_url.join(loc).map_err(|e| {
                 TaskError::permanent(
                     "invalid_redirect",
-                    format!("无效的重定向目标 ({loc}): {e}"),
+                    format!("无效的重定向目标: {e}"),
                     Some(status.as_u16()),
                 )
             })?;
             validate_http_scheme(&next_url)?;
 
             // Reject HTTPS -> HTTP downgrade when HF auth policy is active.
-            if matches!(policy, CredentialPolicy::TrustedHuggingFaceOrigins { .. })
+            if matches!(policy, CredentialPolicy::TrustedHuggingFaceOrigins { .. } | CredentialPolicy::HuggingFaceTransfer { .. })
                 && current_url.scheme() == "https"
                 && next_url.scheme() != "https"
             {
@@ -529,6 +563,9 @@ pub fn parse_http_url(raw: &str) -> Result<Url, TaskError> {
 }
 
 pub fn validate_http_scheme(url: &Url) -> Result<(), TaskError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(TaskError::permanent("url_credentials", "请勿将登录凭据放在下载链接中", None));
+    }
     if !matches!(url.scheme(), "http" | "https") {
         return Err(TaskError::permanent(
             "unsupported_scheme",
@@ -580,6 +617,7 @@ pub fn classify_http_status(status: StatusCode, headers: &HeaderMap) -> TaskErro
 }
 
 pub fn classify_reqwest_error(err: reqwest::Error) -> TaskError {
+    let err = err.without_url();
     if err.is_timeout() {
         TaskError::retryable("timeout", format!("网络请求超时: {err}"), None)
     } else if err.is_connect() || err.is_body() || err.is_request() {

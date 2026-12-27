@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub enum Handler{Torrent,Magnet,Ed2k,App}
+
 pub const DAEMON_MUTEX_NAME: &str = "Local\\GhostDownloaderRS.Daemon";
 pub const UI_MUTEX_NAME: &str = "Local\\GhostDownloaderRS.UI";
 
@@ -48,6 +52,30 @@ pub fn validate_ipc_frame_len(len: u32) -> Result<usize, String> {
 pub enum ClientRole {
     Ui,
     Launcher,
+    Panel,
+}
+
+/// Compact, path-free subscription for clients that only present the queue.
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct PanelTask {
+    pub id:String,
+    pub name:String,
+    pub status:crate::task::TaskStatus,
+    pub received_bytes:u64,
+    pub file_size:Option<u64>,
+    pub speed_bps:u64,
+    pub active_workers:u16,
+    pub eta_secs:Option<u64>,
+    pub provider:String,
+    pub can_open_folder:bool,
+    pub can_pause:bool,
+}
+
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(tag="kind",content="value",rename_all="snake_case",deny_unknown_fields)]
+pub enum PanelAction {
+    Add(Vec<String>),Pause(String),Resume(String),ShowFolder(String),PauseAll,ResumeAll,OpenManager,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -56,6 +84,7 @@ pub enum UiRoute {
     Main,
     NewTask,
     Draft(DraftId),
+    Clipboard,
     Pair(RequestId),
     Settings,
 }
@@ -137,6 +166,8 @@ pub struct AppState {
     pub active_count: usize,
     #[serde(default)]
     pub github_sites: Vec<String>,
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -155,7 +186,30 @@ pub enum IpcClientMsg {
         role: ClientRole,
     },
     GetState,
+    StorageStatus,
+    SwitchStorage{portable:bool,migrate:bool},
+    Panel(PanelAction),
+    Site(crate::site::SiteRequest),
+    Upgrade(crate::upgrade::UpgradeRequest),
+    ClipboardHint,
+    UseClipboard,
+    Associations{change:Option<(Handler,bool)>},
+    Diagnostics{directory:Option<PathBuf>},
+    CheckUpdate {
+        #[serde(default)]
+        manual: bool,
+    },
     CreateTask(CreateTaskSpec),
+    CreateTransfer { spec:CreateTaskSpec,options:crate::task::TransferOptions },
+    ListTorrent { url:String },
+    ListArchive { url:String, #[serde(default)] headers:BTreeMap<String,String> },
+    InspectMedia {url:String, options:crate::task::MediaOptions},
+    RuntimeStatus,
+    ToolsStatus,
+    StartTool{tool:crate::tools::ToolId,action:crate::tools::ToolAction},
+    CancelTool{operation_id:u64},
+    ListFiles { url:String, #[serde(default)] ftp_login:Option<crate::task::FtpLogin> },
+    ProbeFtp { url:String, #[serde(default)] ftp_login:Option<crate::task::FtpLogin> },
     ProbeUrl {
         url: String,
         #[serde(default)]
@@ -173,6 +227,7 @@ pub enum IpcClientMsg {
         #[serde(default)]
         headers: Option<BTreeMap<String, String>>,
     },
+    PinDraft{draft_id:DraftId,pinned:bool},
     DismissDraft {
         draft_id: DraftId,
     },
@@ -180,6 +235,15 @@ pub enum IpcClientMsg {
         task_id: TaskId,
         action: TaskAction,
     },
+    HashFile {
+        task_id: TaskId,
+    },
+    Checksums { task_id: TaskId },
+    StopChecksums { task_id: TaskId },
+    EditTransfer { task_id:TaskId,expected_generation:u64,edit:crate::task::TransferEdit },
+    OpenWhenDone { task_id:TaskId, enabled:bool },
+    BatchAction { task_ids: Vec<TaskId>, action:TaskAction },
+    SetCategory { task_ids:Vec<TaskId>, category_id:Option<String> },
     MoveToFront {
         task_ids: Vec<TaskId>,
     },
@@ -192,6 +256,11 @@ pub enum IpcClientMsg {
         handle: String,
     },
     RegenerateToken,
+    Schedule {action:String, path:Option<PathBuf>, delay_seconds:u16},
+    CancelSchedule,
+    ScheduleStatus,
+    RpcStatus,
+    ConfigureRpc { enabled:bool, port:u16, #[serde(default)] secret:Option<String> },
     SetHfToken {
         token: Option<String>,
     },
@@ -244,6 +313,15 @@ pub enum IpcServerMsg {
         app_version: String,
     },
     State(AppState),
+    Site(crate::site::SiteReply),
+    Upgrade(crate::upgrade::UpgradeReply),
+    ClipboardHint(bool),
+    ClipboardLink(Option<String>),
+    Associations{available:bool,conflicted:bool,selected:Vec<Handler>},
+    Diagnostics{lines:Vec<String>,saved:bool},
+    StorageStatus{portable:bool,switchable:bool,directory:std::path::PathBuf},
+    PanelState{tasks:Vec<PanelTask>,total_speed_bps:u64,active_count:usize},
+    PanelAdded{accepted:usize,requested:usize},
     Ack,
     Created {
         task_id: TaskId,
@@ -251,10 +329,27 @@ pub enum IpcServerMsg {
         #[serde(default)]
         draft_id: Option<DraftId>,
     },
+    HashProgress {task_id:TaskId,percent:u8},
+    Checksums {task_id:TaskId,values:BTreeMap<String,String>},
+    FileHash {
+        task_id: TaskId,
+        sha256: String,
+    },
+    UpdateStatus {
+        checked_at: i64,
+        latest: Option<String>,
+    },
+    ScheduleStatus {action:String, path:Option<PathBuf>, remaining:Option<u16>},
+    RpcStatus { enabled:bool, port:u16, running:bool },
     TokenRegenerated {
         token: String,
     },
     ProbeResult(ProbeResult),
+    FileCatalog(Vec<crate::task::CatalogItem>),
+    MediaInfo{duration_millis:Option<u64>,tracks:Vec<String>},
+    RuntimeStatus{directory:PathBuf,tools:BTreeMap<String,bool>},
+    ToolsStatus{status:crate::tools::ToolStatus,latest:Option<crate::tools::ToolOperation>},
+    ToolOperation(crate::tools::ToolOperation),
     MirrorResults {
         provider: ProviderKind,
         results: Vec<MirrorProbeResult>,

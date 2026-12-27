@@ -1,8 +1,8 @@
 YEAR = 2026
 AUTHOR = "Eureka-o"
 UPSTREAM_AUTHOR = "XiaoYouChR"
-APP_NAME = "Ghost-Downloader-RS"
-VERSION = "0.1.0"
+APP_NAME = "Ghost Downloader RS"
+VERSION = "0.2.1"
 BUILD_VERSION = VERSION.split("-")[0]
 DESKTOP_ID = "com.eurekao.ghostdownloader.rs"
 DESKTOP_OBJECT_PATH = "/" + DESKTOP_ID.replace(".", "/")

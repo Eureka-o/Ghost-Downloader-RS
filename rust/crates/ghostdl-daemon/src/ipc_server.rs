@@ -18,6 +18,9 @@ const PIPE_BUFFER_BYTES: u32 = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum IpcCommand {
+    PanelConnected {conn_id:u64,outbox:IpcOutbox},
+    PanelDisconnected {conn_id:u64},
+    PanelAction {conn_id:u64,request_id:u64,action:ghostdl_core::ipc::PanelAction},
     UiConnected {
         conn_id: u64,
         outbox: IpcOutbox,
@@ -121,7 +124,7 @@ impl IpcOutbox {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 pub struct IpcUiRegistry {
     clients: BTreeMap<u64, IpcOutbox>,
 }
@@ -135,6 +138,12 @@ impl IpcUiRegistry {
         self.clients.remove(&conn_id);
     }
 
+    pub fn get(&self,id:u64)->Option<&IpcOutbox>{self.clients.get(&id)}
+    pub fn count(&self)->usize{self.clients.len()}
+    pub fn revoke(&mut self,revision:u64,msg:IpcServerMsg){
+        self.broadcast_event(revision,msg);
+        for (_,outbox) in std::mem::take(&mut self.clients){outbox.close();}
+    }
     pub fn has_ui(&self) -> bool {
         !self.clients.is_empty()
     }
@@ -358,6 +367,10 @@ async fn handle_pipe_client(
         },
     });
 
+    let is_panel=role==ClientRole::Panel;
+    if is_panel{
+        let _=cmd_tx.send(IpcCommand::PanelConnected{conn_id,outbox:outbox.clone()});
+    }
     let is_ui = role == ClientRole::Ui;
     if is_ui {
         let (rtx, rrx) = oneshot::channel();
@@ -384,6 +397,7 @@ async fn handle_pipe_client(
         let frame = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = outbox.wait_finished() => break,
             res = read_frame(&mut reader) => match res {
                 Ok(f) => f,
                 Err(_) => break,
@@ -404,6 +418,15 @@ async fn handle_pipe_client(
             continue;
         }
 
+        if is_panel {
+            let IpcClientMsg::Panel(action)=frame.command else {
+                outbox.send_frame(&ServerFrame{version:IPC_PROTOCOL_VERSION,request_id:Some(frame.request_id),revision:0,
+                    message:IpcServerMsg::Error(TaskError::permanent("panel_denied","Unavailable to download panels.",None))});
+                break;
+            };
+            if cmd_tx.send(IpcCommand::PanelAction{conn_id,request_id:frame.request_id,action}).is_err(){break;}
+            continue;
+        }
         if let IpcClientMsg::Hello { .. } = frame.command {
             outbox.send_frame(&ServerFrame {
                 version: IPC_PROTOCOL_VERSION,
@@ -417,9 +440,23 @@ async fn handle_pipe_client(
             continue;
         }
 
+        if !is_ui && matches!(frame.command, IpcClientMsg::Schedule{..} | IpcClientMsg::CancelSchedule | IpcClientMsg::ScheduleStatus | IpcClientMsg::StorageStatus | IpcClientMsg::SwitchStorage{..} | IpcClientMsg::Site(_) | IpcClientMsg::StartTool{..} | IpcClientMsg::CancelTool{..} | IpcClientMsg::PinDraft{..} | IpcClientMsg::UseClipboard | IpcClientMsg::ClipboardHint | IpcClientMsg::Associations{..} | IpcClientMsg::Diagnostics{..} | IpcClientMsg::Upgrade(_) | IpcClientMsg::ToolsStatus) {
+            outbox.send_frame(&ServerFrame {
+                version: IPC_PROTOCOL_VERSION,
+                request_id: Some(frame.request_id),
+                revision: 0,
+                message: IpcServerMsg::Error(TaskError::permanent(
+                    "desktop_only", ghostdl_core::language::ui("此操作仅在桌面端可用。"), None,
+                )),
+            });
+            continue;
+        }
         let is_concurrent_probe = matches!(
             frame.command,
             IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeMirrors { .. }
+                | IpcClientMsg::ListArchive{..} | IpcClientMsg::InspectMedia{..} | IpcClientMsg::Site(_)
+                | IpcClientMsg::ListFiles{..} | IpcClientMsg::ProbeFtp{..}
+                | IpcClientMsg::HashFile { .. } | IpcClientMsg::Checksums {..} | IpcClientMsg::CheckUpdate { .. } | IpcClientMsg::ToolsStatus
         );
         let is_shutdown = matches!(frame.command, IpcClientMsg::ShutdownDaemon);
         let req_id = frame.request_id;
@@ -434,7 +471,7 @@ async fn handle_pipe_client(
             break;
         }
         if is_concurrent_probe {
-            // Dispatch slow network probes off the reader loop so pause/pair/state/shutdown stay responsive.
+            // Allow pause, state reads and shutdown while a probe, hash or update check is pending.
             let reply_outbox = outbox.clone();
             tokio::spawn(async move {
                 if let Ok((rev, msg)) = rrx.await {
@@ -469,6 +506,7 @@ async fn handle_pipe_client(
         writer_cancel.cancel();
         let _ = writer_task.await;
     }
+    if is_panel{let _=cmd_tx.send(IpcCommand::PanelDisconnected{conn_id});}
     if is_ui {
         let _ = cmd_tx.send(IpcCommand::UiDisconnected { conn_id });
     }

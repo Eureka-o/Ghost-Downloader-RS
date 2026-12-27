@@ -62,6 +62,7 @@ class RsTask:
         self.headers: dict[str, str] = dict(headers or {})
         self.subworkerCount: int = int(subworkerCount or 8)
         self.draftId: str | None = draftId
+        self.draftReason: str = ""
         self.generation: int = 1
         self.provider: str = "direct"
         self.activeRoute: str = "direct"
@@ -251,4 +252,5 @@ class RsTask:
         task.supportsRange = bool(draft.get("supportsRange", True))
         task.createdAt = int(draft.get("createdAt") or 0)
         task.source = str(draft.get("source") or "")
+        task.draftReason = str(draft.get("reason") or "")
         return task

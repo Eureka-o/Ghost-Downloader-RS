@@ -53,6 +53,11 @@ pub enum ProviderKind {
     Direct,
     Github,
     HuggingFace,
+    Ftp,
+    Ed2k,
+    Torrent,
+    Zip,
+    Media,
 }
 
 impl ProviderKind {
@@ -61,6 +66,11 @@ impl ProviderKind {
             Self::Direct => "http_pack",
             Self::Github => "github_pack",
             Self::HuggingFace => "huggingface_pack",
+            Self::Ftp => "ftp_pack",
+            Self::Ed2k => "ed2k_pack",
+            Self::Torrent => "bittorrent_pack",
+            Self::Zip => "zip_pack",
+            Self::Media => "ffmpeg_pack",
         }
     }
 
@@ -69,6 +79,11 @@ impl ProviderKind {
             Self::Direct => "HTTP",
             Self::Github => "GitHub",
             Self::HuggingFace => "HuggingFace",
+            Self::Ftp => "FTP",
+            Self::Ed2k => "eD2k",
+            Self::Torrent => "BitTorrent",
+            Self::Zip => "ZIP",
+            Self::Media => crate::language::ui("媒体"),
         }
     }
 }
@@ -113,9 +128,11 @@ impl TaskError {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
+    #[serde(default)]
+    pub options: TransferOptions,
     pub schema_version: u32,
     pub task_id: TaskId,
     pub generation: u64,
@@ -164,6 +181,91 @@ pub struct TaskRecord {
     pub last_error: Option<TaskError>,
 }
 
+#[derive(Clone,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct FtpLogin {
+    pub username:String,
+    pub password:String,
+}
+impl std::fmt::Debug for FtpLogin {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("FtpLogin(<redacted>)") }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all="camelCase")]
+pub struct MediaOptions {
+    pub site_video_format:Option<String>,
+    pub site_audio_format:Option<String>,
+    pub local_manifest:bool,
+    pub audio_url:Option<String>,
+    pub format:String,
+    pub start_secs:Option<u64>,
+    pub end_secs:Option<u64>,
+    pub quality:Option<String>,
+    pub page:bool,
+    pub video_track:Option<u32>,
+    pub audio_track:Option<u32>,
+    pub subtitle_track:Option<u32>,
+    pub live_secs:Option<u64>,
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Serialize,Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct TorrentOptions {
+    /// One-based metadata indexes. Empty selects every safe file in the torrent.
+    pub files:Vec<u32>,
+    pub sequential:bool,
+    pub seed_minutes:u32,
+    pub seed_ratio:Option<f64>,
+    pub upload_bps:Option<u64>,
+    pub connections:Option<u32>,
+    pub listen_port:Option<u16>,
+    pub dht:bool,
+    pub trackers:Vec<String>,
+    pub save_metadata:bool,
+}
+
+/// Transfer options unavailable to browser handoffs. The daemon derives auto_directory.
+#[derive(Debug,Default,Clone,PartialEq,Serialize,Deserialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct TransferOptions {
+    /// Written only after this task has actually published its file.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub output_identity: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub proxy: Option<crate::config::ProxyConfig>,
+    pub verify_existing:bool,
+    pub auto_directory:bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub category_id:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub ftp_login:Option<FtpLogin>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub sha256:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub media:Option<MediaOptions>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub zip_entry:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub torrent:Option<TorrentOptions>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct TransferEdit {
+    pub url:String,
+    pub workers:u16,
+    pub resume:bool,
+    #[serde(default)]
+    pub headers:BTreeMap<String,String>,
+    #[serde(default)]
+    pub proxy:Option<crate::config::ProxyConfig>,
+    #[serde(default)]
+    pub ftp_login:Option<FtpLogin>,
+    #[serde(default)]
+    pub clear_login:bool,
+}
+
 impl TaskRecord {
     pub fn output_path(&self) -> PathBuf {
         self.output_folder.join(&self.name)
@@ -182,7 +284,15 @@ pub struct SegmentView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSummary {
+    #[serde(default)]
+    pub live_recording:bool,
+    #[serde(default)]
+    pub open_when_done:bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub proxy:Option<crate::config::ProxyConfig>,
     pub task_id: TaskId,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub category_id:Option<String>,
     pub name: String,
     pub source_url: String,
     pub output_path: PathBuf,
@@ -221,6 +331,8 @@ pub struct TaskSummary {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftSummary {
+    #[serde(default)]
+    pub pinned:bool,
     pub draft_id: DraftId,
     pub task_id: TaskId,
     pub url: String,
@@ -310,6 +422,15 @@ pub struct ProbeResult {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CatalogItem {
+    pub url:String,
+    pub relative_path:String,
+    pub size:Option<u64>,
+    pub sha256:Option<String>,
+}
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
 pub struct MirrorProbeResult {
     pub site: String,
     pub ok: bool,

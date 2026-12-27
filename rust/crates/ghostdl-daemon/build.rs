@@ -20,7 +20,35 @@ fn main() {
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
 
-    fs::write(&rc, format!("1 ICON \"{icon_path}\"\n")).expect("Failed to write resource script");
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = format!("{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"), env!("CARGO_PKG_VERSION_PATCH"));
+    let resources = format!(r#"1 ICON "{icon_path}"
+1 VERSIONINFO
+ FILEVERSION {numbers}
+ PRODUCTVERSION {numbers}
+ FILEOS 0x40004
+ FILETYPE 1
+ BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Ghost Downloader RS"
+            VALUE "FileVersion", "{version}"
+            VALUE "ProductName", "Ghost Downloader RS"
+            VALUE "ProductVersion", "{version}"
+            VALUE "OriginalFilename", "Ghost-Downloader-RS.exe"
+            VALUE "InternalName", "ghostdl-daemon"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+ END
+"#);
+    fs::write(&rc, resources).expect("Failed to write resource script");
 
     embed_resource::compile(rc, embed_resource::NONE)
         .manifest_required()

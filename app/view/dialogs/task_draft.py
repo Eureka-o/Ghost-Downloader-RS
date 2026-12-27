@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QTextCursor, QTextOption
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Slot
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QTextCursor, QTextOption
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qframelesswindow import FramelessDialog
 from qframelesswindow.titlebar.title_bar_buttons import TitleBarButton, TitleBarButtonState
@@ -13,7 +14,7 @@ from qfluentwidgets import (
     FluentIcon, FluentStyleSheet, FluentTitleBar,
     IndeterminateProgressBar, InfoBar, InfoBarIcon, InfoBarPosition,
     MessageBoxBase, PrimarySplitPushButton, PushButton, SubtitleLabel,
-    ToolTipFilter,
+    Theme, ToolTipFilter, isDarkTheme, qconfig,
 )
 
 from app.config.cfg import cfg
@@ -60,6 +61,7 @@ class StandaloneWrapper(FramelessDialog):
     def __init__(self, dialog: TaskDraftDialog):
         super().__init__()
         self._dialog = dialog
+        self._isWinPlatform = sys.platform == "win32" and QGuiApplication.platformName() == "windows"
         self.contentLayout = QVBoxLayout(self)
         self.pinButton: PinButton | None = None
 
@@ -68,10 +70,17 @@ class StandaloneWrapper(FramelessDialog):
         self._bind()
 
     def _initWidget(self) -> None:
+        self.setObjectName("standaloneWrapper")
+        icon = QIcon(":/image/logo.png")
+        self.setWindowIcon(icon)
         titleBar = FluentTitleBar(self)
         self.setTitleBar(titleBar)
         self.titleBar.maxBtn.hide()
-        self.titleBar.iconLabel.hide()
+        self.titleBar.iconLabel.setFixedSize(16, 16)
+        self.titleBar.iconLabel.setScaledContents(True)
+        self.titleBar.setIcon(icon)
+        self.titleBar.iconLabel.show()
+        self.titleBar.titleLabel.hide()
         self.titleBar.setDoubleClickEnabled(False)
         self.titleBar.setFixedHeight(30)
         if os.environ.get("XDG_SESSION_TYPE") != "wayland" and not os.environ.get("WAYLAND_DISPLAY"):
@@ -80,6 +89,7 @@ class StandaloneWrapper(FramelessDialog):
             self.pinButton.setToolTip(self.tr("取消置顶") if cfg.isDraftPinned.value else self.tr("置顶"))
             self.pinButton.installEventFilter(ToolTipFilter(self.pinButton))
         FluentStyleSheet.DIALOG.apply(self)
+        self._refreshBackgroundEffect()
 
     def _initLayout(self) -> None:
         if self.pinButton is not None:
@@ -90,6 +100,41 @@ class StandaloneWrapper(FramelessDialog):
     def _bind(self) -> None:
         if self.pinButton is not None:
             self.pinButton.toggled.connect(self._onPinToggled)
+        qconfig.themeChanged.connect(self._refreshBackgroundEffect)
+        if sys.platform == "win32" and hasattr(cfg, "backgroundEffect"):
+            cfg.backgroundEffect.valueChanged.connect(self._refreshBackgroundEffect)
+
+    @Slot()
+    def _refreshBackgroundEffect(self, *_args) -> None:
+        if not self._isWinPlatform or not hasattr(cfg, "backgroundEffect"):
+            return
+        from ctypes import pointer
+        from qframelesswindow.windows.c_structures import ACCENT_STATE, WINDOWCOMPOSITIONATTRIB
+        from app.platform.windows import isWin10
+
+        value = cfg.backgroundEffect.value
+        isDark = isDarkTheme() if cfg.themeMode.value == Theme.AUTO else cfg.themeMode.value == Theme.DARK
+        if value == "Acrylic":
+            self.setStyleSheet("#standaloneWrapper { background-color: transparent; }")
+            self.windowEffect.setAcrylicEffect(self.winId(), "00000030" if isDark else "FFFFFF30")
+        elif value in {"Mica", "MicaBlur"}:
+            self.setStyleSheet("#standaloneWrapper { background-color: transparent; }")
+            self.windowEffect.setMicaEffect(self.winId(), isDark)
+        elif value == "MicaAlt":
+            self.setStyleSheet("#standaloneWrapper { background-color: transparent; }")
+            self.windowEffect.setMicaEffect(self.winId(), isDark, isAlt=True)
+        elif value == "Aero":
+            self.setStyleSheet("#standaloneWrapper { background-color: transparent; }")
+            self.windowEffect.setAeroEffect(self.winId())
+        elif value == "None":
+            if isWin10():
+                self.windowEffect.accentPolicy.AccentState = ACCENT_STATE.ACCENT_ENABLE_GRADIENT.value
+                self.windowEffect.winCompAttrData.Attribute = WINDOWCOMPOSITIONATTRIB.WCA_ACCENT_POLICY.value
+                self.windowEffect.SetWindowCompositionAttribute(int(self.winId()), pointer(self.windowEffect.winCompAttrData))
+            else:
+                self.windowEffect.winCompAttrData.Attribute = WINDOWCOMPOSITIONATTRIB.WCA_ACCENT_POLICY.value
+                self.windowEffect.removeBackgroundEffect(self.winId())
+            self.setStyleSheet("")
 
     def _onPinToggled(self, isPinned: bool) -> None:
         self.pinButton.setToolTip(self.tr("取消置顶") if isPinned else self.tr("置顶"))
@@ -104,6 +149,7 @@ class StandaloneWrapper(FramelessDialog):
 
     def showEvent(self, e) -> None:
         super().showEvent(e)
+        self._refreshBackgroundEffect()
         if self.pinButton is not None and self.pinButton.isChecked():
             setWindowPinned(self, True)
 
@@ -114,7 +160,10 @@ class StandaloneWrapper(FramelessDialog):
         return isHandled
 
     def _refreshHeight(self) -> None:
-        available = self.screen().availableGeometry()
+        screen = self.screen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
         height = min(self.contentLayout.sizeHint().height(), available.height())
         self.setFixedHeight(height)
         self.move(self.x(), min(self.y(), available.bottom() - height + 1))
@@ -129,21 +178,25 @@ class StandaloneWrapper(FramelessDialog):
 
 class TaskDraftDialog(MessageBoxBase):
 
-    def __init__(self, draft: TaskDraft, featureService, categoryService, parent=None):
+    def __init__(self, draft: TaskDraft, featureService, categoryService, parent=None, *, isRemote: bool = False):
         super().__init__(parent)
         self._draft = draft
         self._featureService = featureService
         self._categoryService = categoryService
+        self._isRemote = isRemote
         self._parseTimer = QTimer(self, singleShot=True)
         self._standaloneWrapper = StandaloneWrapper(self)
         self.destroyed.connect(self._standaloneWrapper.deleteLater)
         self._isStandalone = False
+        self._urlsCollapsed = False
+        self._userToggledUrls = False
         self._dragPos = QPoint()
         self.titleLabel = SubtitleLabel(self.tr("添加任务"), self)
         self.urlEdit = AutoSizingEdit(self)
         self.progressBar = IndeterminateProgressBar(self)
         self.draftGroup = DraftCardGroup(self)
         self.optionGroup = OptionCardGroup(self)
+        self.toggleUrlsButton = PushButton(FluentIcon.LINK, self.tr("编辑链接"), self)
         self.batchButton = PushButton(FluentIcon.COPY, self.tr("批量添加"), self)
         self.importButton = PushButton(FluentIcon.FOLDER_ADD, self.tr("导入文件"), self)
         self.headerLayout = QHBoxLayout()
@@ -163,6 +216,7 @@ class TaskDraftDialog(MessageBoxBase):
         self.urlEdit.setPlaceholderText(self.tr("添加多个下载链接时，请确保每行只有一个下载链接"))
         self.urlEdit.setWordWrapMode(QTextOption.WrapMode.NoWrap)
         self.progressBar.hide()
+        self.toggleUrlsButton.hide()
         self._fileTypes = self._featureService.fileTypes()
         self.importButton.setVisible(bool(self._fileTypes))
 
@@ -181,11 +235,12 @@ class TaskDraftDialog(MessageBoxBase):
         self.cancelButton.setText(self.tr("取消"))
 
         self.optionGroup.addCard(OutputFolderCard(self.optionGroup))
-        self.optionGroup.addCard(SubworkerCountCard(self.optionGroup))
+        self.optionGroup.addCard(SubworkerCountCard(self.optionGroup, isRemote=self._isRemote))
 
     def _initLayout(self) -> None:
         self.headerLayout.addWidget(self.titleLabel)
         self.headerLayout.addStretch(1)
+        self.headerLayout.addWidget(self.toggleUrlsButton)
         self.headerLayout.addWidget(self.batchButton)
         self.headerLayout.addWidget(self.importButton)
         self.viewLayout.addLayout(self.headerLayout)
@@ -205,6 +260,8 @@ class TaskDraftDialog(MessageBoxBase):
         self.draftGroup.refreshRequested.connect(self._draft.refreshFailed)
         self._draft.itemsChanged.connect(self._onItemsChanged, owner=self)
         self._draft.itemsCleared.connect(self._onCleared, owner=self)
+        if self._isRemote:
+            self._draft.addFailed.connect(self._showAddError, owner=self)
         if hasattr(self._draft, "confirmingChanged"):
             self._draft.confirmingChanged.connect(self._onConfirmingChanged, owner=self)
         if hasattr(self._draft, "confirmationFinished"):
@@ -212,18 +269,38 @@ class TaskDraftDialog(MessageBoxBase):
 
         self.downloadButton.clicked.connect(self._accept)
         self.downloadButton.dropDownClicked.connect(lambda: self._accept(autoStart=False))
+        self.toggleUrlsButton.clicked.connect(self._onToggleUrlsClicked)
         self.batchButton.clicked.connect(self._onBatchClicked)
         self.importButton.clicked.connect(self._onImportClicked)
 
+    def _setUrlsCollapsed(self, collapsed: bool) -> None:
+        self._urlsCollapsed = collapsed
+        self.urlEdit.setVisible(not collapsed)
+        self.batchButton.setVisible(not collapsed)
+        self.toggleUrlsButton.setText(self.tr("编辑链接") if collapsed else self.tr("收起链接"))
+
+    def _resetUrlScroll(self) -> None:
+        self.urlEdit.moveCursor(QTextCursor.MoveOperation.Start)
+        self.urlEdit.horizontalScrollBar().setValue(0)
+        self.urlEdit.verticalScrollBar().setValue(0)
+
+    def _onToggleUrlsClicked(self) -> None:
+        self._userToggledUrls = True
+        self._setUrlsCollapsed(not self._urlsCollapsed)
+        if not self._urlsCollapsed:
+            self.urlEdit.setFocus()
+            self._resetUrlScroll()
+
     def showStandalone(self, *, activate: bool = True) -> None:
         if not self.isActive:
-            self.optionGroup.reset()
+            self._resetOptions()
 
         if self._isStandalone and self._standaloneWrapper.isVisible():
             if activate:
                 raiseWindow(self._standaloneWrapper)
-                self.urlEdit.setFocus()
-                self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+                if not self._urlsCollapsed:
+                    self.urlEdit.setFocus()
+                    self._resetUrlScroll()
             return
 
         if self.isVisible() and not self._isStandalone:
@@ -236,19 +313,24 @@ class TaskDraftDialog(MessageBoxBase):
 
         if activate:
             raiseWindow(self._standaloneWrapper)
+            if not self._draft.items():
+                self.toggleUrlsButton.hide()
+                self._setUrlsCollapsed(False)
             if not self.urlEdit.toPlainText().strip():
                 urls = self._clipboardUrls()
                 if urls:
                     self.urlEdit.appendPlainText("\n".join(urls))
-            self.urlEdit.setFocus()
-            self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+                    self._resetUrlScroll()
+            if not self._urlsCollapsed:
+                self.urlEdit.setFocus()
+                self._resetUrlScroll()
         else:
             from app.rs_bridge.session import showNoActivate
             showNoActivate(self._standaloneWrapper)
 
     def showMask(self) -> int:
         if not self.isActive:
-            self.optionGroup.reset()
+            self._resetOptions()
         if self._isStandalone:
             self._toMask()
 
@@ -268,6 +350,13 @@ class TaskDraftDialog(MessageBoxBase):
 
         return self.exec()
 
+    def _resetOptions(self) -> None:
+        self.optionGroup.reset()
+        if self._draft.items():
+            self._refreshStats()
+        if self._isRemote:
+            self._draft.setBaseOptions(self.optionGroup.options(), applyChanges=False)
+
     def addUrls(self, urls: list[str]) -> None:
         if not urls:
             return
@@ -285,6 +374,10 @@ class TaskDraftDialog(MessageBoxBase):
         newUrls = self._draft.addParsedTasks(tasks)
         if newUrls:
             self.urlEdit.appendPlainText("\n".join(newUrls))
+        self._resetUrlScroll()
+        if self._isRemote and not self._userToggledUrls:
+            self.toggleUrlsButton.show()
+            self._setUrlsCollapsed(True)
         self._parseTimer.stop()
         if error is not None:
             QTimer.singleShot(0, lambda: self._showAddError(tasks, error))
@@ -317,12 +410,17 @@ class TaskDraftDialog(MessageBoxBase):
 
     def _finishClose(self, code: int) -> None:
         self.urlEdit.clear()
+        self._userToggledUrls = False
+        self.toggleUrlsButton.hide()
+        self._setUrlsCollapsed(False)
         self._parseTimer.stop()
         self.draftGroup.clear()
         self.draftGroup.updateStats(0, 0, 0)
 
         if self._isStandalone:
             self._standaloneWrapper.hide()
+            if self._isRemote:
+                self.finished.emit(code)
         else:
             super().done(code)
 
@@ -357,8 +455,14 @@ class TaskDraftDialog(MessageBoxBase):
     def _toStandalone(self) -> None:
         self._hBoxLayout.removeWidget(self.widget)
         self._standaloneWrapper.setContent(self.widget)
-        self.widget.setStyleSheet("#centerWidget { border: none; border-radius: 0; }")
-        self.widget.setMaximumWidth(16777215)
+        self.widget.setStyleSheet(
+            "#centerWidget { border: none; border-radius: 0; background-color: transparent; }"
+            " #buttonGroup { background-color: transparent;"
+            " border-top: 1px solid rgba(128, 128, 128, 45);"
+            " border-bottom-left-radius: 0; border-bottom-right-radius: 0; }"
+        )
+        self.widget.setFixedWidth(560)
+        self._standaloneWrapper.setFixedWidth(560)
         self.widget.show()
         self._isStandalone = True
 
@@ -366,7 +470,7 @@ class TaskDraftDialog(MessageBoxBase):
         self._standaloneWrapper.hide()
         self._standaloneWrapper.takeContent(self.widget)
         self.widget.setStyleSheet("")
-        self.widget.setMaximumWidth(700)
+        self.widget.setFixedWidth(700)
         self._hBoxLayout.addWidget(self.widget, 1, Qt.AlignmentFlag.AlignCenter)
         self.widget.show()
         self._isStandalone = False
@@ -444,9 +548,14 @@ class TaskDraftDialog(MessageBoxBase):
 
     def _refreshStats(self) -> None:
         tasks = [self._draft.taskByUrl(url) for url in self._draft.urls()]
-        successCount = sum(1 for t in tasks if t is not None)
-        totalSize = sum(t.fileSize for t in tasks if t is not None and t.fileSize > 0)
+        validTasks = [t for t in tasks if t is not None]
+        successCount = len(validTasks)
+        totalSize = sum(t.fileSize for t in validTasks if t.fileSize > 0)
         self.draftGroup.updateStats(successCount, self._draft.failCount(), totalSize)
+        subworkerCard = self.optionGroup.findChild(SubworkerCountCard)
+        if subworkerCard is not None:
+            maxSize = max((t.fileSize for t in validTasks if t.fileSize > 0), default=0)
+            subworkerCard.setFileSizeHint(maxSize)
 
     def _urls(self) -> list[str]:
         text = self.urlEdit.toPlainText()

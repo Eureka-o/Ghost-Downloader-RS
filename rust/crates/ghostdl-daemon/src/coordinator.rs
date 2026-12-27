@@ -1,8 +1,26 @@
+#[path = "transfers.rs"]
+mod transfers;
+#[path="edit_transfer.rs"] mod edit_transfer;
+#[path="rpc_control.rs"]
+mod rpc_control;
+#[path="management.rs"]
+mod management;
+#[path="completion.rs"]
+mod completion;
+#[path="download_panel.rs"]
+mod download_panel;
+#[path="profile_control.rs"] mod profile_control;
+#[path="site_control.rs"] mod site_control;
+#[path="tool_control.rs"] mod tool_control;
+#[path="upgrade_control.rs"] mod upgrade_control;
+#[path="diagnostics.rs"] mod diagnostics;
+#[path="association_control.rs"] mod association_control;
 use crate::browser_ws::{
     BrowserWsHandle, WsCommand, WsSessionRegistry, WsTaskAction, constant_time_eq, start_browser_ws,
     start_browser_ws_on_port,
 };
-use crate::engine::{EngineEvent, GlobalLimiter, TaskRunContext, run_download_task};
+use crate::engine::{EngineEvent, GlobalLimiter, TaskRunContext, TransferFiles, run_download_task};
+use crate::scheduler::ConnectionPool;
 use crate::http::{HttpClients, parse_http_url};
 use crate::ipc_server::{IpcCommand, IpcUiRegistry, run_ipc_server};
 use crate::providers::{detect_provider, probe_github_mirrors, probe_hf_mirrors, probe_planned_url};
@@ -25,10 +43,10 @@ use ghostdl_core::task::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const IDLE_OPTIMIZE_DELAY: Duration = Duration::from_secs(15);
@@ -41,6 +59,8 @@ pub struct CoordinatorOptions {
     pub pipe_name: String,
     pub enable_ui_launch: bool,
     pub enable_autostart_sync: bool,
+    pub allow_auto_exit: bool,
+    pub idle_exit_delay: Duration,
     pub ws_port_override: Option<u16>,
     pub startup_route: Option<UiRoute>,
     pub startup_urls: Vec<String>,
@@ -66,8 +86,11 @@ enum UiLaunchState {
 
 struct TaskEntry {
     record: TaskRecord,
-    output_owned_flag: Arc<AtomicBool>,
+    files: TransferFiles,
     pending_redownload: bool,
+    edit:Option<edit_transfer::Pending>,
+    open_when_done:bool,
+    handoff_at: Option<Instant>,
     cancel: Option<CancellationToken>,
     join: Option<tokio::task::JoinHandle<()>>,
     speed_bps: u64,
@@ -77,11 +100,17 @@ struct TaskEntry {
 
 impl TaskEntry {
     fn from_record(record: TaskRecord) -> Self {
-        let owned = record.output_owned;
+        let files = TransferFiles::default();
+        if record.output_owned {
+            files.restore_output(record.output_path(),record.options.output_identity.clone());
+        }
         Self {
             record,
-            output_owned_flag: Arc::new(AtomicBool::new(owned)),
+            files,
             pending_redownload: false,
+            edit:None,
+            open_when_done:false,
+            handoff_at: None,
             cancel: None,
             join: None,
             speed_bps: 0,
@@ -90,15 +119,62 @@ impl TaskEntry {
         }
     }
 
-    fn to_summary(&self) -> TaskSummary {
-        let progress = match self.record.file_size {
+    fn apply_record(&mut self,mut record:TaskRecord){
+        // An FTP worker deliberately strips credentials from every event.
+        record.options.ftp_login=self.record.options.ftp_login.take();
+        record.options.category_id=self.record.options.category_id.take();
+        if record.output_owned {record.options.output_identity=self.files.identity();}
+        self.record=record;
+    }
+
+    fn progress(&self) -> f64 {
+        match self.record.file_size {
             Some(0) if self.record.status == TaskStatus::Completed => 100.0,
             Some(total) if total > 0 => {
                 ((self.record.received_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
             }
             _ if self.record.status == TaskStatus::Completed => 100.0,
             _ => 0.0,
-        };
+        }
+    }
+
+    fn can_pause(&self) -> bool {
+        matches!(
+            self.record.status,
+            TaskStatus::Waiting | TaskStatus::Probing | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Failed
+        )
+    }
+
+    fn file_actions(&self, path: &Path) -> (bool, bool) {
+        let available = path.exists();
+        (self.record.status == TaskStatus::Completed && available,
+         available || self.record.output_folder.exists())
+    }
+
+    /// Browser panels only get display data. In particular, never clone a URL,
+    /// authentication headers, per-range progress or errors for their snapshots.
+    fn to_browser_summary(&self) -> BrowserTaskSummary {
+        let r = &self.record;
+        let (can_open_file, can_open_folder) = self.file_actions(&r.output_path());
+        BrowserTaskSummary {
+            open_when_done:self.open_when_done,
+            task_id: r.task_id.clone(),
+            name: r.name.clone(),
+            status: r.status.to_browser_status(),
+            progress: (self.progress() * 100.0).round() / 100.0,
+            received_bytes: r.received_bytes,
+            file_size: r.file_size.unwrap_or(0),
+            speed: self.speed_bps,
+            created_at: r.created_at,
+            can_pause: self.can_pause(),
+            can_open_file,
+            can_open_folder,
+            pack_name: r.provider.pack_name().to_string(),
+        }
+    }
+
+    fn to_summary(&self) -> TaskSummary {
+        let progress = self.progress();
         let eta_secs = match (self.record.file_size, self.speed_bps) {
             (Some(total), spd)
                 if spd > 0
@@ -110,14 +186,13 @@ impl TaskEntry {
             _ => None,
         };
         let output_path = self.record.output_path();
-        let can_pause = matches!(
-            self.record.status,
-            TaskStatus::Waiting | TaskStatus::Probing | TaskStatus::Running | TaskStatus::Paused | TaskStatus::Failed
-        );
-        let can_open_file = self.record.status == TaskStatus::Completed && output_path.exists();
-        let can_open_folder = output_path.exists() || self.record.output_folder.exists();
+        let can_pause = self.can_pause();
+        let (can_open_file, can_open_folder) = self.file_actions(&output_path);
 
         TaskSummary {
+            live_recording:self.record.options.media.as_ref().is_some_and(|v|v.live_secs.is_some()),
+            open_when_done:self.open_when_done,proxy:self.record.options.proxy.clone(),
+            category_id:self.record.options.category_id.clone(),
             task_id: self.record.task_id.clone(),
             name: self.record.name.clone(),
             source_url: self.record.source_url.clone(),
@@ -178,10 +253,10 @@ pub struct DaemonCoordinator {
     config: AppConfig,
     config_revision: u64,
     state_revision: Arc<AtomicU64>,
-    clients: HttpClients,
+    clients: Option<HttpClients>,
     hf_token: Option<String>,
     limiter: Arc<GlobalLimiter>,
-    worker_budget: Arc<Semaphore>,
+    worker_budget: Arc<ConnectionPool>,
 
     tasks: BTreeMap<TaskId, TaskEntry>,
     pending_queue: VecDeque<TaskId>,
@@ -195,6 +270,7 @@ pub struct DaemonCoordinator {
     ws_cmd_tx: mpsc::UnboundedSender<WsCommand>,
     ws_port_override: Option<u16>,
 
+    panels:IpcUiRegistry,
     ui_clients: IpcUiRegistry,
     ui_launch_state: UiLaunchState,
     pending_routes: Vec<PendingRoute>,
@@ -209,18 +285,50 @@ pub struct DaemonCoordinator {
 
     idle_since: Option<Instant>,
     idle_optimized: bool,
+    allow_auto_exit: bool,
+    idle_exit_delay: Duration,
+    idle_exit_since: Option<Instant>,
+    daemon_idle_since: Option<Instant>,
+    last_rpc_running: bool,
     snapshot_dirty: bool,
     last_snapshot_at: Instant,
     pair_timeout_tx: mpsc::UnboundedSender<(String, u64)>,
+    update_tx: mpsc::UnboundedSender<(u64, String)>,
+    updates: crate::updates::Updates,
+    hash_slot: Arc<tokio::sync::Semaphore>,
+    hash_job:Option<(String,CancellationToken)>,
+    completion:completion::Completion,
+    upgrade:upgrade_control::UpgradeState,
+    clipboard:Option<(String,Instant)>,
+    allow_registration:bool,
+    notifications:crate::notifications::Notifications,
+    tool_manager:std::sync::OnceLock<crate::tool_manager::ToolManager>,
+    batching:bool,
+    removals:tokio::task::JoinSet<Result<(),String>>,
 }
 
 pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String> {
-    let storage = Storage::open(opts.data_dir.clone())?;
+    let profile=if opts.enable_autostart_sync{
+        let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+        Some(crate::portable::resolve(&exe,&opts.data_dir).map_err(|e|e.to_string())?)
+    }else{None};
+    let storage=match &profile{
+        Some(p)=>Storage::for_profile(p)?,
+        None=>Storage::open(opts.data_dir.clone())?,
+    };
     let config = storage.load_or_init_config()?;
+    ghostdl_core::language::select(&config.language);
+    if let Some(tray) = &opts.tray_handle {
+        tray.set_theme(config.theme);
+        tray.set_visible(!config.hide_tray_icon);
+        tray.monitor_clipboard(opts.enable_autostart_sync && config.clipboard_suggestions);
+    }
     let hf_token = storage.load_hf_token();
-    let clients = HttpClients::build(&config.proxy)?;
+    // Do not initialize TLS, system proxy discovery or connection pools for an idle tray.
+    HttpClients::validate(&config.proxy)?;
+    let clients = None;
     let limiter = Arc::new(GlobalLimiter::new(config.effective_speed_limit_bps()));
-    let worker_budget = Arc::new(Semaphore::new(config.max_global_workers as usize));
+    let worker_budget = Arc::new(ConnectionPool::new(config.max_global_workers as usize));
 
     let daemon_id = win32::generate_id("dmn");
     let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcCommand>();
@@ -228,19 +336,30 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<EngineEvent>();
     let (pair_timeout_tx, mut pair_timeout_rx) = mpsc::unbounded_channel::<(String, u64)>();
 
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<(u64, String)>();
     let mut tasks = BTreeMap::new();
     for rec in storage.load_and_recover_tasks() {
+        if config.clean_missing && management::missing(&rec){
+            storage.delete_task(&rec.task_id);
+            continue;
+        }
         tasks.insert(rec.task_id.clone(), TaskEntry::from_record(rec));
     }
     let mut drafts = BTreeMap::new();
-    for d in storage.load_drafts() {
+    let mut pending_routes = Vec::new();
+    for d in storage.load_drafts().into_iter().rev() {
         // Idempotent recovery: drop drafts whose task was already committed before a crash.
         if tasks.contains_key(&d.task_id) {
             storage.delete_draft(&d.draft_id);
             continue;
         }
+        pending_routes.push(PendingRoute {
+            route_id: pending_routes.len() as u64 + 1,
+            route: UiRoute::Draft(d.draft_id.clone()),
+        });
         drafts.insert(d.draft_id.clone(), d);
     }
+    let next_route_id = pending_routes.len() as u64 + 1;
 
     let mut pending_queue = VecDeque::new();
     let mut seen = BTreeSet::new();
@@ -254,10 +373,17 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         }
     }
 
+    let (prompt_tx,mut prompt_rx)=mpsc::unbounded_channel();
     let mut coord = DaemonCoordinator {
+        completion:completion::Completion::new(prompt_tx),
+        upgrade:upgrade_control::UpgradeState::new(!opts.enable_ui_launch || profile.as_ref().is_none_or(|p|p.mode==crate::portable::DataMode::Portable)),
+        clipboard:None,
+        allow_registration:opts.enable_ui_launch && profile.as_ref().is_some_and(|p|p.mode==crate::portable::DataMode::User),
+        notifications:crate::notifications::Notifications::new(),
+        tool_manager:std::sync::OnceLock::new(),
         daemon_id: daemon_id.clone(),
         pipe_name: opts.pipe_name.clone(),
-        data_dir: opts.data_dir.clone(),
+        data_dir: profile.as_ref().map_or_else(||opts.data_dir.clone(),|p|p.data_dir.clone()),
         storage,
         config,
         config_revision: 1,
@@ -276,10 +402,11 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         ws_sessions: WsSessionRegistry::default(),
         ws_cmd_tx: ws_tx,
         ws_port_override: opts.ws_port_override,
+        panels:IpcUiRegistry::default(),
         ui_clients: IpcUiRegistry::default(),
         ui_launch_state: UiLaunchState::Absent,
-        pending_routes: Vec::new(),
-        next_route_id: 1,
+        pending_routes,
+        next_route_id,
         engine_tx,
         shutdown_token: opts.shutdown_token.clone(),
         shutting_down_sent: false,
@@ -288,13 +415,21 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         tray_handle: opts.tray_handle,
         idle_since: Some(Instant::now()),
         idle_optimized: false,
+        allow_auto_exit: opts.allow_auto_exit,
+        idle_exit_delay: opts.idle_exit_delay,
+        idle_exit_since: None,
+        daemon_idle_since: None,
+        last_rpc_running: false,
         snapshot_dirty: false,
         last_snapshot_at: Instant::now(),
         pair_timeout_tx,
+        update_tx,
+        updates: crate::updates::Updates::default(),
+        hash_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        hash_job:None,batching:false,removals:tokio::task::JoinSet::new(),
     };
 
-    // Start browser WS listener if enabled.
-    coord.restart_ws_listener();
+    coord.restart_browser_transport();
     let bound_ws_port = coord.listen_state.port;
 
     // Start Windows named-pipe IPC listener with separate accept vs force-close tokens so
@@ -310,27 +445,81 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
     ));
 
     if !opts.startup_urls.is_empty() {
-        coord.open_urls(opts.startup_urls);
+        if let Err(message) = coord.open_urls(opts.startup_urls) {
+            eprintln!("{message}");
+            if let Some(tray) = &coord.tray_handle {
+                tray.notify_error(&message);
+            }
+        }
     } else if let Some(route) = opts.startup_route {
         coord.ensure_ui(route);
     }
 
+    let mut rpc=rpc_control::Service::load(&coord.data_dir);
     let mut tray_rx = opts.tray_rx;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let clipboard_deadline=coord.clipboard.as_ref().map(|(_,until)|*until);
+        let completion_deadline=coord.completion.due();
+        let idle_deadline = coord.idle_since
+            .filter(|_| !coord.idle_optimized)
+            .map(|since| since + IDLE_OPTIMIZE_DELAY);
+        let rpc_running = rpc.is_running();
+        coord.sync_idle_clock(rpc_running);
+        coord.sync_auto_exit(rpc_running);
+        let exit_deadline = coord.idle_exit_since.map(|since| since + coord.idle_exit_delay);
         tokio::select! {
             biased;
             _ = opts.shutdown_token.cancelled() => break,
+            Some(result)=coord.removals.join_next(), if !coord.removals.is_empty()=>{
+                if let Err(message)=result.unwrap_or_else(|_|Err("清理临时文件时发生错误。".into())){
+                    coord.ui_clients.broadcast_event(coord.next_state_rev(),IpcServerMsg::Toast{
+                        level:ghostdl_core::ipc::ToastLevel::Error,message:message.clone()
+                    });
+                    if let Some(tray)=&coord.tray_handle{tray.notify_error(&message);}
+                }
+            }
             Some(ev) = engine_rx.recv() => {
                 coord.handle_engine_event(ev);
             }
             Some(cmd) = ipc_rx.recv() => {
-                coord.handle_ipc_command(cmd);
+                match cmd {
+                    IpcCommand::Request{command:IpcClientMsg::StorageStatus,reply}=>{
+                        let portable=profile.as_ref().is_some_and(|p|p.mode==crate::portable::DataMode::Portable);
+                        let _=reply.send((coord.cur_state_rev(),IpcServerMsg::StorageStatus{
+                            portable,switchable:profile.is_some() && coord.enable_ui_launch,directory:coord.data_dir.clone()
+                        }));
+                    }
+                    IpcCommand::Request{command:IpcClientMsg::SwitchStorage{portable,migrate},reply}=>{
+                        let result=coord.switch_profile(profile.clone(),opts.data_dir.clone(),portable,migrate).await;
+                        let _=reply.send((coord.cur_state_rev(),result));
+                    }
+                    IpcCommand::Request{command:IpcClientMsg::RpcStatus,reply}=>{
+                        let _=reply.send((coord.cur_state_rev(),rpc.status()));
+                    }
+                    IpcCommand::Request{command:IpcClientMsg::ConfigureRpc{enabled,port,secret},reply}=>{
+                        let result=rpc.configure(enabled,port,secret).await;
+                        let _=reply.send((coord.cur_state_rev(),result));
+                    }
+                    other=>coord.handle_ipc_command(other)
+                }
             }
+            _=async{if let Some(at)=clipboard_deadline{tokio::time::sleep_until(at.into()).await;}},if clipboard_deadline.is_some()=>coord.set_suggestion(None),
+            Some(event)=coord.upgrade.recv()=>coord.upgrade_event(event),
+            Some(generation)=prompt_rx.recv()=>coord.cancel_completion(Some(generation)),
+            _=async{if let Some((_,at))=completion_deadline{tokio::time::sleep_until(at.into()).await;}},if completion_deadline.is_some()=>{
+                if let Some((generation,_))=completion_deadline{coord.finish_completion(generation);}
+            }
+            Some(call)=rpc.recv()=>coord.rpc_call(call),
             Some(cmd) = ws_rx.recv() => {
                 coord.handle_ws_command(cmd);
+            }
+            Some((session_id, latest)) = update_rx.recv() => {
+                if coord.ws_sessions.is_authenticated(session_id) && coord.may_notify_update(&latest) {
+                    coord.ws_sessions.send_direct(session_id, &BrowserServerMsg::UpdateNotice { latest });
+                }
             }
             Some((handle, pair_gen)) = pair_timeout_rx.recv() => {
                 coord.handle_pair_timeout(&handle, pair_gen);
@@ -343,12 +532,35 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
             } => {
                 coord.handle_tray_command(tcmd);
             }
-            _ = tick.tick() => {
+            // A quiet tray process waits for one deadline and then only for
+            // real events. Poll solely for pending snapshots and child exits.
+            _ = async {
+                if let Some(at) = idle_deadline {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+            }, if idle_deadline.is_some() => coord.on_tick(),
+            _ = tick.tick(), if coord.snapshot_dirty
+                || matches!(coord.ui_launch_state, UiLaunchState::Starting { .. } | UiLaunchState::Closing { .. }) => {
                 coord.on_tick();
+            }
+            _ = async {
+                if let Some(at) = exit_deadline {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+            }, if exit_deadline.is_some() => {
+                if coord.can_auto_exit(rpc.is_running()) {
+                    coord.send_shutting_down();
+                    coord.shutdown_token.cancel();
+                } else {
+                    coord.idle_exit_since = None;
+                }
             }
         }
     }
 
+    coord.cancel_completion(None);
+    coord.stop_tools().await;
+    rpc.stop().await;
     coord.graceful_shutdown().await;
     ipc_force_close.cancel();
     ipc_task.abort();
@@ -365,6 +577,7 @@ impl DaemonCoordinator {
     }
 
     fn persist_waiting_order(&self) {
+        if self.batching {return;}
         let order: Vec<String> = self.pending_queue.iter().cloned().collect();
         let _ = self.storage.save_waiting_order(&order);
     }
@@ -375,15 +588,17 @@ impl DaemonCoordinator {
         }
         self.shutting_down_sent = true;
         let rev = self.next_state_rev();
+        self.panels.broadcast_event(rev,IpcServerMsg::ShuttingDown);
         self.ui_clients
             .broadcast_event(rev, IpcServerMsg::ShuttingDown);
     }
 
-    fn restart_ws_listener(&mut self) {
+    fn restart_browser_transport(&mut self) {
         if let Some(old) = self.ws_handle.take() {
             old.stop();
         }
         if !self.config.browser.enabled {
+            self.ws_sessions.disconnect_authenticated();
             self.listen_state = ListenState {
                 status: ListenStatus::Disabled,
                 port: None,
@@ -442,17 +657,17 @@ impl DaemonCoordinator {
     }
 
     fn build_browser_summaries(&self) -> Vec<BrowserTaskSummary> {
-        self.build_sorted_summaries()
-            .iter()
-            .map(BrowserTaskSummary::from)
-            .collect()
+        let mut out: Vec<_> = self.tasks.values().map(TaskEntry::to_browser_summary).collect();
+        out.sort_unstable_by(|a, b| {
+            b.created_at.cmp(&a.created_at).then_with(|| b.task_id.cmp(&a.task_id))
+        });
+        out
     }
 
     fn build_drafts_vec(&self) -> Vec<DraftSummary> {
         let mut out: Vec<DraftSummary> = self.drafts.values().cloned().collect();
         out.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            b.pinned.cmp(&a.pinned).then_with(||b.created_at.cmp(&a.created_at))
                 .then_with(|| b.draft_id.cmp(&a.draft_id))
         });
         out
@@ -476,19 +691,61 @@ impl DaemonCoordinator {
             total_speed_bps,
             active_count,
             github_sites: GITHUB_SITES.iter().map(|s| (*s).to_string()).collect(),
+            idle_secs: self
+                .daemon_idle(self.last_rpc_running)
+                .then_some(())
+                .and(self.daemon_idle_since)
+                .map(|since| since.elapsed().as_secs()),
+        }
+    }
+
+    fn task_notice(&mut self,kind:crate::notifications::NoticeKind,body:&str){
+        use crate::notifications::{NoticeOptions,NoticeMode,NoticeKind,TaskNotice,Delivery};
+        use ghostdl_core::ipc::ToastLevel;
+        let visible=self.ui_clients.has_ui();
+        let mode=match self.config.notice_mode.as_str(){
+            "system" if !visible=>NoticeMode::System,
+            "popup" | "app" => NoticeMode::InApp,
+            _=>NoticeMode::Off,
+        };
+        let (title,level)=match kind{
+            NoticeKind::Completed=>(ghostdl_core::ui_format!("下载完成","Download finished"),ToastLevel::Success),
+            NoticeKind::Failed=>(ghostdl_core::ui_format!("下载失败","Download failed"),ToastLevel::Error)
+        };
+        let options=NoticeOptions{mode,completed:self.config.notify_complete,failed:self.config.notify_failure,sound:self.config.notice_sound};
+        if let Delivery::InApp(notice)=self.notifications.publish(options,TaskNotice{kind,title:&title,body},visible,
+            self.tray_handle.as_ref().and_then(|t|t.notice_target())){
+            let message=format!("{} · {}",notice.task.title,notice.task.body);
+            self.ui_clients.broadcast_event(self.next_state_rev(),IpcServerMsg::Toast{level,message});
         }
     }
 
     fn broadcast_snapshots_now(&mut self) {
+        if self.batching {return;}
+        self.observe_completion();
         self.snapshot_dirty = false;
         self.last_snapshot_at = Instant::now();
+        let rev = self.next_state_rev();
+        self.publish_panel(rev);
+        let to_ui = self.ui_clients.has_ui();
+        let to_browser = self.ws_sessions.has_subscribers();
+        if let Some(tray) = &self.tray_handle {
+            let total_speed_bps: u64 = self.tasks.values().map(|t| t.speed_bps).sum();
+            tray.set_speed_bps(total_speed_bps);
+        }
+        if !to_ui {
+            if to_browser {
+                self.ws_sessions.broadcast_snapshot(self.build_browser_summaries());
+            }
+            return;
+        }
         let tasks = self.build_sorted_summaries();
+        if to_browser {
+            self.ws_sessions.broadcast_snapshot(tasks.iter().map(BrowserTaskSummary::from).collect());
+        }
         let waiting_order: Vec<TaskId> = self.pending_queue.iter().cloned().collect();
         let total_speed_bps = tasks.iter().map(|t| t.speed_bps).sum();
         let active_count = tasks.iter().filter(|t| t.status.is_transferring()).count();
-        let browser_tasks: Vec<BrowserTaskSummary> =
-            tasks.iter().map(BrowserTaskSummary::from).collect();
-        let rev = self.next_state_rev();
         self.ui_clients.broadcast_snapshot(
             rev,
             IpcServerMsg::TaskSnapshot {
@@ -498,7 +755,6 @@ impl DaemonCoordinator {
                 active_count,
             },
         );
-        self.ws_sessions.broadcast_snapshot(&browser_tasks);
     }
 
     fn broadcast_drafts(&mut self) {
@@ -651,24 +907,62 @@ impl DaemonCoordinator {
         }
     }
 
-    fn open_urls(&mut self, urls: Vec<String>) {
+    fn save_draft(&mut self, draft: DraftSummary) -> Result<(), String> {
+        self.storage
+            .save_draft(&draft)
+            .map_err(|err| format!("无法保存下载草稿: {err}"))?;
+        self.drafts.insert(draft.draft_id.clone(), draft);
+        Ok(())
+    }
+
+    /// Resolve before validating the protocol. Never reuse caller headers at a
+    /// different origin (for example, a paper link translated to arxiv.org).
+    fn translate(&self, raw: &str, headers:&mut BTreeMap<String,String>) -> Result<(String,Option<String>),TaskError>{
+        let resolved=crate::link_packs::resolve(raw,&self.config.link_packs)
+            .map_err(|e|TaskError::permanent("invalid_link",e,None))?;
+        let Some(link)=resolved else {
+            let name=if transfers::is_ed2k(raw){Some(crate::ed2k_pack::preview(raw.trim())?.filename)}else{None};
+            return Ok((raw.trim().to_string(),name))
+        };
+        if !headers.is_empty() && !matches!((parse_http_url(raw),parse_http_url(&link.url)),(Ok(a),Ok(b)) if a.origin()==b.origin()){
+            headers.clear();
+        }
+        Ok((link.url,link.filename))
+    }
+
+    fn open_urls(&mut self, urls: Vec<String>) -> Result<(), String> {
         let mut first_draft_id: Option<DraftId> = None;
+        let mut first_error = None;
         for raw in urls {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || parse_http_url(trimmed).is_err() {
+            use crate::associations::{AssociationKind,validate_invocation};
+            let lower=raw.to_ascii_lowercase();
+            let kind=if lower.starts_with("ed2k://"){Some(AssociationKind::Ed2k)}
+                else if lower.starts_with("magnet:?"){Some(AssociationKind::Magnet)}
+                else if lower.ends_with(".torrent") && Path::new(&raw).is_absolute(){Some(AssociationKind::Torrent)}
+                else{None};
+            let _source=match kind.map(|kind|validate_invocation(kind,raw.as_ref())).transpose(){
+                Ok(v)=>v,Err(e)=>{first_error.get_or_insert(e.message);continue;}
+            };
+            let (input, name) = match self.translate(&raw,&mut BTreeMap::new()) {
+                Ok(link)=>link,
+                Err(e)=>{first_error.get_or_insert(e.message);continue;}
+            };
+            let trimmed = input.trim();
+            if trimmed.is_empty() || transfers::validate_source(trimmed).is_err() {
                 continue;
             }
             let task_id = win32::generate_id("tsk");
             let draft_id = win32::generate_id("drf");
-            let suggested_name = extract_url_basename(trimmed)
+            let suggested_name = name.or_else(||extract_url_basename(trimmed))
                 .map(|s| sanitize_windows_filename(&s, &task_id))
                 .unwrap_or_else(|| format!("download_{task_id}"));
             let draft = DraftSummary {
+                pinned:false,
                 draft_id: draft_id.clone(),
                 task_id,
                 url: trimmed.to_string(),
+                output_folder: self.config.categories.output(&self.config.download_folder,&suggested_name),
                 suggested_name,
-                output_folder: self.config.download_folder.clone(),
                 file_size: None,
                 supports_range: false,
                 workers: self.config.initial_workers,
@@ -678,21 +972,61 @@ impl DaemonCoordinator {
                 reason: None,
                 created_at: now_unix_secs(),
             };
-            let _ = self.storage.save_draft(&draft);
-            self.drafts.insert(draft_id.clone(), draft);
-            if first_draft_id.is_none() {
-                first_draft_id = Some(draft_id);
+            match self.save_draft(draft) {
+                Ok(()) => {
+                    first_draft_id.get_or_insert(draft_id);
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
         }
         if let Some(first_id) = first_draft_id {
             self.broadcast_drafts();
             self.ensure_ui(UiRoute::Draft(first_id));
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn daemon_idle(&self, rpc_running: bool) -> bool {
+        self.profile_idle()
+            && !self.upgrade.busy()
+            && !self.ui_clients.has_ui()
+            && !self.panels.has_ui()
+            && self.drafts.is_empty()
+            && !rpc_running
+            && !self.config.clipboard_suggestions
+            && self.clipboard.is_none()
+            && matches!(self.ui_launch_state, UiLaunchState::Absent)
+    }
+
+    fn sync_idle_clock(&mut self, rpc_running: bool) {
+        self.last_rpc_running = rpc_running;
+        if self.daemon_idle(rpc_running) {
+            self.daemon_idle_since.get_or_insert_with(Instant::now);
+        } else {
+            self.daemon_idle_since = None;
+        }
+    }
+
+    fn can_auto_exit(&self, rpc_running: bool) -> bool {
+        self.allow_auto_exit
+            && self.config.auto_exit_idle
+            && self.daemon_idle(rpc_running)
+            && self.ws_sessions.connected_count() == 0
+    }
+
+    fn sync_auto_exit(&mut self, rpc_running: bool) {
+        if self.can_auto_exit(rpc_running) {
+            self.idle_exit_since.get_or_insert_with(Instant::now);
+        } else {
+            self.idle_exit_since = None;
+        }
     }
 
     fn update_idle_state(&mut self) {
-        let has_transferring = self.tasks.values().any(|t| t.record.status.is_transferring());
-        if has_transferring {
+        if self.batching {return;}
+        if self.ui_clients.has_ui() || self.tasks.values().any(|t| t.record.status.is_transferring()) {
             self.idle_since = None;
             if self.idle_optimized {
                 win32::set_efficiency_mode(false);
@@ -714,6 +1048,8 @@ impl DaemonCoordinator {
                 .idle_since
                 .is_some_and(|t| t.elapsed() >= IDLE_OPTIMIZE_DELAY)
         {
+            // Drop idle pooled sockets and their buffers before trimming resident pages.
+            self.clients = None;
             if self.config.efficiency_mode {
                 win32::set_efficiency_mode(true);
             }
@@ -725,6 +1061,7 @@ impl DaemonCoordinator {
     }
 
     fn schedule_tasks(&mut self) {
+        if self.batching {return;}
         let max_active = self.config.max_active_tasks as usize;
         let mut active = self
             .tasks
@@ -747,6 +1084,22 @@ impl DaemonCoordinator {
             {
                 continue;
             }
+            let mut config=self.config.clone();
+            let pool=if let Some(proxy)=&entry.record.options.proxy{
+                config.proxy=proxy.clone();
+                HttpClients::acquire_with_connection(&mut None,proxy,&self.config.network.connection)
+            }else{HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection)};
+            let clients = match pool {
+                Ok(clients) => clients,
+                Err(error) => {
+                    entry.record.status = TaskStatus::Failed;
+                    entry.record.last_error = Some(error);
+                    entry.record.updated_at = now_unix_secs();
+                    let _ = self.storage.save_task(&entry.record);
+                    self.snapshot_dirty = true;
+                    continue;
+                }
+            };
             // Exit EcoQoS immediately before starting a download.
             self.idle_since = None;
             if self.idle_optimized {
@@ -761,11 +1114,12 @@ impl DaemonCoordinator {
             entry.cancel = Some(cancel.clone());
             let _ = self.storage.save_task(&entry.record);
 
+            entry.files.remember_login(entry.record.options.ftp_login.clone());
             let ctx = TaskRunContext {
                 record: entry.record.clone(),
-                output_owned_flag: entry.output_owned_flag.clone(),
-                config: self.config.clone(),
-                clients: self.clients.clone(),
+                files: entry.files.clone(),
+                config,
+                clients,
                 hf_token: self.hf_token.clone(),
                 storage: self.storage.clone(),
                 limiter: self.limiter.clone(),
@@ -773,7 +1127,13 @@ impl DaemonCoordinator {
                 cancel,
                 events_tx: self.engine_tx.clone(),
             };
-            entry.join = Some(tokio::spawn(run_download_task(ctx)));
+            entry.join = Some(match ctx.record.provider{
+                ProviderKind::Media|ProviderKind::Torrent|ProviderKind::Ed2k=>{
+                    let manager=self.tool_manager.get_or_init(||crate::tool_manager::ToolManager::new(&self.storage)).clone();
+                    tokio::spawn(crate::runtimes::run_verified(ctx,manager))
+                }
+                _=>tokio::spawn(run_download_task(ctx)),
+            });
             active += 1;
         }
         if queue_changed {
@@ -794,7 +1154,7 @@ impl DaemonCoordinator {
                 if entry.record.generation != generation {
                     return;
                 }
-                entry.record = record;
+                entry.apply_record(record);
                 self.broadcast_snapshots_now();
             }
             EngineEvent::Progress {
@@ -817,7 +1177,10 @@ impl DaemonCoordinator {
                 entry.active_workers = active_workers;
                 entry.segments = segments;
                 entry.record.active_route = active_route;
-                self.snapshot_dirty = true;
+                self.snapshot_dirty = self.panels.has_ui()
+                    || self.ui_clients.has_ui()
+                    || self.ws_sessions.has_subscribers()
+                    || (self.tray_handle.is_some() && !self.config.hide_tray_icon);
             }
             EngineEvent::Paused {
                 task_id,
@@ -827,7 +1190,7 @@ impl DaemonCoordinator {
             } => {
                 if let Some(entry) = self.tasks.get_mut(&task_id) {
                     if entry.record.generation == generation {
-                        entry.record = record;
+                        entry.apply_record(record);
                         entry.cancel = None;
                         entry.join = None;
                         entry.speed_bps = 0;
@@ -835,6 +1198,7 @@ impl DaemonCoordinator {
                         entry.segments = segments;
                     }
                 }
+                self.finish_edit(&task_id,generation);
                 self.schedule_tasks();
                 self.update_idle_state();
                 self.broadcast_snapshots_now();
@@ -844,9 +1208,20 @@ impl DaemonCoordinator {
                 generation,
                 record,
             } => {
+                let mut notify=None;
                 if let Some(entry) = self.tasks.get_mut(&task_id) {
                     if entry.record.generation == generation {
-                        entry.record = record;
+                        if std::mem::take(&mut entry.open_when_done){
+                            let path=record.output_path();
+                            let identity=entry.files.identity();
+                            if record.output_owned&&crate::outputs::safe_preview(&path){
+                                tokio::task::spawn_blocking(move||{
+                                    if crate::outputs::still_owned(&path,identity.as_deref()){let _=win32::open_file(&path);}
+                                });
+                            }
+                        }
+                        if self.config.notify_complete {notify=Some(record.name.clone());}
+                        entry.apply_record(record);
                         entry.cancel = None;
                         entry.join = None;
                         entry.speed_bps = 0;
@@ -854,6 +1229,8 @@ impl DaemonCoordinator {
                         entry.segments.clear();
                     }
                 }
+                if let Some(name)=notify{self.task_notice(crate::notifications::NoticeKind::Completed,&name);}
+                self.finish_edit(&task_id,generation);
                 self.schedule_tasks();
                 self.update_idle_state();
                 self.broadcast_snapshots_now();
@@ -863,15 +1240,19 @@ impl DaemonCoordinator {
                 generation,
                 record,
             } => {
+                let mut notify=None;
                 if let Some(entry) = self.tasks.get_mut(&task_id) {
                     if entry.record.generation == generation {
-                        entry.record = record;
+                        if self.config.notify_failure {notify=Some(record.name.clone());}
+                        entry.apply_record(record);
                         entry.cancel = None;
                         entry.join = None;
                         entry.speed_bps = 0;
                         entry.active_workers = 0;
                     }
                 }
+                if let Some(name)=notify{self.task_notice(crate::notifications::NoticeKind::Failed,&name);}
+                self.finish_edit(&task_id,generation);
                 self.schedule_tasks();
                 self.update_idle_state();
                 self.broadcast_snapshots_now();
@@ -883,15 +1264,15 @@ impl DaemonCoordinator {
                 let mut should_enqueue = false;
                 if let Some(entry) = self.tasks.get_mut(&task_id) {
                     if entry.record.generation == generation && entry.pending_redownload {
+                        if entry.record.provider==ProviderKind::Ed2k{let _=crate::ed2k_pack::discard_state(&self.storage,&entry.record);}
                         let _ = std::fs::remove_file(&entry.record.partial_path);
                         let _ = std::fs::remove_file(&entry.record.progress_path);
                         entry.cancel = None;
                         entry.join = None;
                         entry.pending_redownload = false;
-                        entry.record.status = TaskStatus::Waiting;
                         entry.record.updated_at = now_unix_secs();
                         let _ = self.storage.save_task(&entry.record);
-                        should_enqueue = true;
+                        should_enqueue = entry.record.status == TaskStatus::Waiting;
                     }
                 }
                 if should_enqueue {
@@ -902,12 +1283,32 @@ impl DaemonCoordinator {
                     self.schedule_tasks();
                     self.broadcast_snapshots_now();
                 }
+                self.update_idle_state();
             }
         }
     }
 
+    fn set_suggestion(&mut self,link:Option<String>){
+        let link=link.filter(|url|{
+            let path=url.to_ascii_lowercase();
+            let category=if path.ends_with(".torrent"){"torrent"}
+                else if [".m3u8",".mpd",".ismc",".mp4",".webm",".mkv",".m4a",".mp3"].iter().any(|ext|path.ends_with(ext)){"media"}
+                else{match detect_provider(url,&self.config.huggingface){
+                    ProviderKind::Github=>"github",ProviderKind::HuggingFace=>"huggingface",_=>"http"
+                }};
+            self.config.clipboard_suggestions && !self.config.clipboard_ignore.iter().any(|ignore|ignore==category)
+        });
+        if link.is_none() && self.clipboard.is_none(){return;}
+        let enabled=link.is_some();
+        self.clipboard=link.map(|s|(s,Instant::now()+Duration::from_secs(90)));
+        if let Some(tray)=&self.tray_handle{tray.set_suggestion(enabled);}
+        if self.ui_clients.has_ui(){self.ui_clients.broadcast_event(self.next_state_rev(),IpcServerMsg::ClipboardHint(enabled));}
+    }
+
     fn handle_tray_command(&mut self, cmd: TrayCommand) {
         match cmd {
+            TrayCommand::Suggest(link)=>self.set_suggestion(link),
+            TrayCommand::ClipboardOpen=>if self.clipboard.is_some(){self.ensure_ui(UiRoute::Clipboard);},
             TrayCommand::OpenMain => self.ensure_ui(UiRoute::Main),
             TrayCommand::NewTask => self.ensure_ui(UiRoute::NewTask),
             TrayCommand::OpenSettings => self.ensure_ui(UiRoute::Settings),
@@ -929,7 +1330,8 @@ impl DaemonCoordinator {
         let ids: Vec<TaskId> = self
             .tasks
             .values()
-            .filter(|t| matches!(t.record.status, TaskStatus::Paused | TaskStatus::Failed))
+            .filter(|t| matches!(t.record.status, TaskStatus::Paused | TaskStatus::Failed)
+                && t.handoff_at.is_none_or(|at| at.elapsed() > Duration::from_secs(30)))
             .map(|t| t.record.task_id.clone())
             .collect();
         for id in ids {
@@ -949,7 +1351,8 @@ impl DaemonCoordinator {
             return;
         };
         if entry.pending_redownload {
-            entry.pending_redownload = false;
+            // Keep the old writer's join barrier even if Pause is followed
+            // immediately by Resume. RedownloadReady will honor the new status.
             entry.record.status = TaskStatus::Paused;
             entry.record.updated_at = now_unix_secs();
             let _ = self.storage.save_task(&entry.record);
@@ -979,7 +1382,14 @@ impl DaemonCoordinator {
         if !matches!(entry.record.status, TaskStatus::Paused | TaskStatus::Failed) {
             return;
         }
-        if entry.cancel.is_some() || entry.pending_redownload {
+        entry.handoff_at = None;
+        if entry.pending_redownload {
+            entry.record.status = TaskStatus::Waiting;
+            entry.record.updated_at = now_unix_secs();
+            let _ = self.storage.save_task(&entry.record);
+            return;
+        }
+        if entry.cancel.is_some() {
             return;
         }
         entry.record.generation = entry.record.generation.saturating_add(1);
@@ -1063,6 +1473,7 @@ impl DaemonCoordinator {
         let provider = detect_provider(&url, &self.config.huggingface);
         let now = now_unix_secs();
         let record = TaskRecord {
+            options:Default::default(),
             schema_version: TASK_SCHEMA_VERSION,
             task_id,
             generation: 1,
@@ -1100,13 +1511,25 @@ impl DaemonCoordinator {
         Ok((entry, has_explicit_name))
     }
 
-    fn execute_task_action(&mut self, task_id: &str, action: WsTaskAction) -> Result<(), String> {
+    fn execute_task_action(
+        &mut self,
+        task_id: &str,
+        action: WsTaskAction,
+        from_browser: bool,
+    ) -> Result<(), String> {
+        if self.tasks.get(task_id).is_some_and(|e|e.edit.is_some())&&!matches!(action,WsTaskAction::Cancel|WsTaskAction::Remove){
+            return Err("正在更新任务，请稍候。".into());
+        }
         match action {
             WsTaskAction::TogglePause => {
                 let Some(entry) = self.tasks.get(task_id) else {
                     return Err("任务不存在".to_string());
                 };
                 match entry.record.status {
+                    // The extension uses the resume button for both queued and probing tasks.
+                    TaskStatus::Waiting | TaskStatus::Probing if from_browser => {
+                        self.schedule_tasks();
+                    }
                     TaskStatus::Waiting | TaskStatus::Probing | TaskStatus::Running => {
                         self.pause_task(task_id);
                     }
@@ -1137,57 +1560,20 @@ impl DaemonCoordinator {
                 self.broadcast_snapshots_now();
                 Ok(())
             }
-            WsTaskAction::Cancel => {
-                let before = self.pending_queue.len();
-                self.pending_queue.retain(|id| id != task_id);
-                if self.pending_queue.len() != before {
-                    self.persist_waiting_order();
+            WsTaskAction::OpenWhenDone|WsTaskAction::CancelOpen=>{
+                let Some(entry)=self.tasks.get_mut(task_id)else{return Err("任务不存在".into());};
+                let enable=action==WsTaskAction::OpenWhenDone;
+                if enable&&(entry.record.status==TaskStatus::Completed||entry.record.status==TaskStatus::Canceling){
+                    return Err("任务已结束".into());
                 }
-                let Some(mut entry) = self.tasks.remove(task_id) else {
-                    return Err("任务不存在".to_string());
-                };
-                if let Some(cancel) = entry.cancel.take() {
-                    cancel.cancel();
+                if enable&&!crate::outputs::safe_preview(&entry.record.output_path()){
+                    return Err("此类型需要在下载完成后手动打开。".into());
                 }
-                self.storage.delete_task(task_id);
-                let partial = entry.record.partial_path.clone();
-                let progress = entry.record.progress_path.clone();
-                let output = entry.record.output_path();
-                let output_owned_flag = entry.output_owned_flag.clone();
-                let join = entry.join.take();
-                tokio::spawn(async move {
-                    if let Some(j) = join {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), j).await;
-                    }
-                    let _ = std::fs::remove_file(partial);
-                    let _ = std::fs::remove_file(progress);
-                    if output_owned_flag.load(Ordering::SeqCst) {
-                        let _ = std::fs::remove_file(output);
-                    }
-                });
-                self.schedule_tasks();
-                self.update_idle_state();
+                entry.open_when_done=enable;
                 self.broadcast_snapshots_now();
                 Ok(())
             }
-            WsTaskAction::Remove => {
-                let before = self.pending_queue.len();
-                self.pending_queue.retain(|id| id != task_id);
-                if self.pending_queue.len() != before {
-                    self.persist_waiting_order();
-                }
-                let Some(mut entry) = self.tasks.remove(task_id) else {
-                    return Err("任务不存在".to_string());
-                };
-                if let Some(cancel) = entry.cancel.take() {
-                    cancel.cancel();
-                }
-                self.storage.delete_task(task_id);
-                self.schedule_tasks();
-                self.update_idle_state();
-                self.broadcast_snapshots_now();
-                Ok(())
-            }
+            WsTaskAction::Cancel|WsTaskAction::Remove=>self.retire_task(task_id,action==WsTaskAction::Cancel),
             WsTaskAction::Redownload => {
                 let before = self.pending_queue.len();
                 self.pending_queue.retain(|id| id != task_id);
@@ -1210,7 +1596,11 @@ impl DaemonCoordinator {
                 entry.record.last_error = None;
                 entry.record.completed_at = None;
                 entry.record.output_owned = false;
-                entry.output_owned_flag = Arc::new(AtomicBool::new(false));
+                entry.record.options.output_identity=None;
+                entry.record.options.verify_existing=false;
+                entry.open_when_done=false;
+                entry.files.retire();
+                entry.files = TransferFiles::default();
                 entry.record.status = TaskStatus::Waiting;
                 entry.record.updated_at = now_unix_secs();
                 entry.speed_bps = 0;
@@ -1224,7 +1614,8 @@ impl DaemonCoordinator {
                     let ev_tx = self.engine_tx.clone();
                     let tid = task_id.to_string();
                     entry.join = Some(tokio::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), j).await;
+                        // A timeout can detach an old writer still using this path.
+                        let _ = j.await;
                         let _ = ev_tx.send(EngineEvent::RedownloadReady {
                             task_id: tid,
                             generation: new_gen,
@@ -1232,6 +1623,7 @@ impl DaemonCoordinator {
                     }));
                 } else {
                     entry.pending_redownload = false;
+                    if entry.record.provider==ProviderKind::Ed2k{let _=crate::ed2k_pack::discard_state(&self.storage,&entry.record);}
                     let _ = std::fs::remove_file(&entry.record.partial_path);
                     let _ = std::fs::remove_file(&entry.record.progress_path);
                     let _ = self.storage.save_task(&entry.record);
@@ -1267,8 +1659,21 @@ impl DaemonCoordinator {
         }
     }
 
+    fn may_check_automatically(&self) -> bool {
+        self.enable_autostart_sync && self.config.update_checks
+            && self.config.remind_after <= now_unix_secs()
+            && !self.tasks.values().any(|task| task.record.status.is_active())
+    }
+
+    fn may_notify_update(&self, version: &str) -> bool {
+        self.may_check_automatically() && self.config.skipped_version.as_deref() != Some(version)
+    }
+
     fn handle_ipc_command(&mut self, cmd: IpcCommand) {
         match cmd {
+            IpcCommand::PanelConnected{conn_id,outbox}=>self.panel_connect(conn_id,outbox),
+            IpcCommand::PanelDisconnected{conn_id}=>self.panels.remove(conn_id),
+            IpcCommand::PanelAction{conn_id,request_id,action}=>self.panel_action(conn_id,request_id,action),
             IpcCommand::UiConnected {
                 conn_id,
                 outbox,
@@ -1283,11 +1688,14 @@ impl DaemonCoordinator {
                     UiLaunchState::Absent => None,
                 };
                 self.ui_launch_state = UiLaunchState::Connected { child };
+                self.update_idle_state();
                 let _ = reply.send((self.cur_state_rev(), self.build_app_state()));
             }
             IpcCommand::UiDisconnected { conn_id } => {
                 self.ui_clients.remove(conn_id);
+                self.update_idle_state();
                 if !self.ui_clients.has_ui() {
+                    if let Some((_,token))=self.hash_job.take(){token.cancel();}
                     let prev = std::mem::replace(&mut self.ui_launch_state, UiLaunchState::Absent);
                     self.ui_launch_state = match prev {
                         UiLaunchState::Connected { mut child } => {
@@ -1319,18 +1727,155 @@ impl DaemonCoordinator {
                             },
                         ));
                     }
+                    IpcClientMsg::CheckUpdate { manual } => {
+                        if !manual && !self.may_check_automatically() {
+                            let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Ack));
+                            return;
+                        }
+                        let updates = self.updates.clone();
+                        let path = self.data_dir.join("updates.json");
+                        let proxy = self.config.proxy.clone();
+                        let rev = self.state_revision.clone();
+                        let skipped = self.config.skipped_version.clone();
+                        tokio::spawn(async move {
+                            let message = match updates.check(path, proxy, manual).await {
+                                Ok((checked_at, latest)) => IpcServerMsg::UpdateStatus {
+                                    checked_at,
+                                    latest: latest.filter(|v| manual || skipped.as_ref() != Some(v)),
+                                },
+                                Err(()) => IpcServerMsg::Error(TaskError::retryable(
+                                    "update_unavailable", "暂时无法获取稳定版本信息，请稍后再试", None,
+                                )),
+                            };
+                            let _ = reply.send((rev.load(Ordering::Relaxed), message));
+                        });
+                    }
+                    IpcClientMsg::Site(request)=>self.site_request(request,reply),
+                    IpcClientMsg::Panel(_)=>{
+                        let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(TaskError::permanent("panel_handshake","Connect as a panel.",None))));
+                    }
+                    IpcClientMsg::StorageStatus|IpcClientMsg::SwitchStorage{..}=>unreachable!("handled by coordinator loop"),
                     IpcClientMsg::GetState => {
                         let _ = reply.send((
                             self.cur_state_rev(),
                             IpcServerMsg::State(self.build_app_state()),
                         ));
                     }
+                    IpcClientMsg::HashFile{task_id}=>self.checksums(task_id,false,reply),
+                    IpcClientMsg::Checksums{task_id}=>self.checksums(task_id,true,reply),
+                    IpcClientMsg::StopChecksums{task_id}=>{
+                        if let Some((id,token))=&self.hash_job&&id==&task_id{token.cancel();}
+                        let _=reply.send((self.cur_state_rev(),IpcServerMsg::Ack));
+                    }
+                    IpcClientMsg::EditTransfer{task_id,expected_generation,edit}=>self.edit_transfer(task_id,expected_generation,edit,reply),
+                    IpcClientMsg::OpenWhenDone{task_id,enabled}=>{
+                        let action=if enabled{WsTaskAction::OpenWhenDone}else{WsTaskAction::CancelOpen};
+                        let result=self.execute_task_action(&task_id,action,false).map_or_else(|e|
+                            IpcServerMsg::Error(TaskError::permanent("task_action_failed",e,None)),|_|IpcServerMsg::Ack);
+                        let _=reply.send((self.cur_state_rev(),result));
+                    }
+                    IpcClientMsg::BatchAction{task_ids,action}=>{
+                        let result=self.batch_action(task_ids,action);
+                        let _=reply.send((self.cur_state_rev(),result));
+                    }
+                    IpcClientMsg::SetCategory{task_ids,category_id}=>{
+                        let result=self.assign_category(task_ids,category_id);
+                        let _=reply.send((self.cur_state_rev(),result));
+                    }
                     IpcClientMsg::CreateTask(spec) => {
                         let msg = self.handle_ipc_create_task(spec);
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
-                    IpcClientMsg::ProbeUrl { url, headers } => {
-                        let clients = self.clients.clone();
+                    IpcClientMsg::CreateTransfer { spec, options }=>{
+                        let msg=self.create_transfer(spec,options);
+                        let _=reply.send((self.cur_state_rev(),msg));
+                    }
+                    IpcClientMsg::ListFiles {url,ftp_login}=>self.inspect_transfer(url,ftp_login,false,None,false,reply),
+                    IpcClientMsg::ListTorrent{url}=>self.inspect_transfer(url,None,false,None,true,reply),
+                    IpcClientMsg::ListArchive{url,headers}=>{
+                        if let Err(error)=parse_http_url(&url){
+                            let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(error)));
+                        }else{self.inspect_transfer(url,None,false,Some(headers),false,reply);}
+                    }
+                    IpcClientMsg::Schedule{action,path,delay_seconds}=>{
+                        let result=self.set_completion(&action,path,delay_seconds);
+                        let _=reply.send((self.cur_state_rev(),result));
+                    }
+                    IpcClientMsg::CancelSchedule=>{
+                        self.cancel_completion(None);
+                        let _=reply.send((self.cur_state_rev(),self.completion.state()));
+                    }
+                    IpcClientMsg::ScheduleStatus=>{
+                        let _=reply.send((self.cur_state_rev(),self.completion.state()));
+                    }
+                    IpcClientMsg::ClipboardHint=>{
+                        let _=reply.send((self.cur_state_rev(),IpcServerMsg::ClipboardHint(self.clipboard.is_some())));
+                    }
+                    IpcClientMsg::UseClipboard=>{
+                        let link=self.clipboard.as_ref().filter(|(_,until)|Instant::now()<*until && self.config.clipboard_suggestions).map(|(link,_)|link.clone());
+                        self.set_suggestion(None);
+                        let _=reply.send((self.cur_state_rev(),IpcServerMsg::ClipboardLink(link)));
+                    }
+                    IpcClientMsg::Associations{change}=>self.associations(change,reply),
+                    IpcClientMsg::Diagnostics{directory}=>self.diagnostics(directory,reply),
+                    IpcClientMsg::Upgrade(request)=>self.upgrade_request(request,reply),
+                    IpcClientMsg::ToolsStatus=>self.tools_status(reply),
+                    IpcClientMsg::StartTool{tool,action}=>{
+                        let response=self.install_tool(tool,action);
+                        let _=reply.send((self.cur_state_rev(),response));
+                    }
+                    IpcClientMsg::CancelTool{operation_id}=>{
+                        let response=match self.tools().cancel(operation_id).and_then(|_|self.tools().operation(operation_id)){
+                            Ok(op)=>IpcServerMsg::ToolOperation(op),
+                            Err(err)=>IpcServerMsg::Error(err),
+                        };
+                        let _=reply.send((self.cur_state_rev(),response));
+                    }
+                    IpcClientMsg::RuntimeStatus=>{
+                        let _=reply.send((self.cur_state_rev(),crate::runtimes::status(&self.storage)));
+                    }
+                    IpcClientMsg::InspectMedia{url,options}=>{
+                        let tools=self.tools().clone();
+                        let rev=self.state_revision.clone();
+                        let cancel=self.shutdown_token.child_token();
+                        tokio::spawn(async move{
+                            let mut reply=reply;
+                            tokio::select!{
+                                _=reply.closed()=>{},
+                                _=cancel.cancelled()=>{},
+                                result=crate::runtimes::inspect(&tools,&url,&options)=>{
+                                    let _=reply.send((rev.load(Ordering::Relaxed),result.unwrap_or_else(IpcServerMsg::Error)));
+                                }
+                            }
+                        });
+                    }
+                    IpcClientMsg::ProbeFtp {url,ftp_login}=>self.inspect_transfer(url,ftp_login,true,None,false,reply),
+                    IpcClientMsg::ProbeUrl { url, mut headers } => {
+                        if transfers::is_ftp(&url){
+                            self.inspect_transfer(url,None,true,None,false,reply);
+                            return;
+                        }
+                        let (url,hint)=match self.translate(&url,&mut headers){
+                            Ok(value)=>value,
+                            Err(err)=>{let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(err)));return;}
+                        };
+                        if transfers::implicit_torrent(&url){
+                            self.inspect_transfer(url,None,false,None,true,reply);
+                            return;
+                        }
+                        if transfers::is_ed2k(&url){
+                            let result=crate::ed2k_pack::preview(&url).map(IpcServerMsg::ProbeResult).unwrap_or_else(IpcServerMsg::Error);
+                            let _=reply.send((self.cur_state_rev(),result));
+                            return;
+                        }
+                        if transfers::is_ftp(&url){self.inspect_transfer(url,None,true,None,false,reply);return;}
+                        let clients = match HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection) {
+                            Ok(clients) => clients,
+                            Err(error) => {
+                                let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(error)));
+                                return;
+                            }
+                        };
                         let cfg = self.config.clone();
                         let tok = self.hf_token.clone();
                         let rev_ref = self.state_revision.clone();
@@ -1341,7 +1886,7 @@ impl DaemonCoordinator {
                                 &headers,
                                 &cfg,
                                 tok.as_deref(),
-                                None,
+                                hint.as_deref(),
                                 "probe",
                             )
                             .await
@@ -1372,6 +1917,16 @@ impl DaemonCoordinator {
                         );
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
+                    IpcClientMsg::PinDraft{draft_id,pinned}=>{
+                        let msg=if let Some(mut draft)=self.drafts.get(&draft_id).cloned(){
+                            draft.pinned=pinned;
+                            match self.save_draft(draft){
+                                Ok(())=>{self.broadcast_drafts();IpcServerMsg::Ack}
+                                Err(e)=>IpcServerMsg::Error(TaskError::permanent("storage_error",e,None))
+                            }
+                        }else{IpcServerMsg::Error(TaskError::permanent("draft_not_found","草稿不存在或已处理",None))};
+                        let _=reply.send((self.cur_state_rev(),msg));
+                    }
                     IpcClientMsg::DismissDraft { draft_id } => {
                         if self.drafts.remove(&draft_id).is_some() {
                             self.storage.delete_draft(&draft_id);
@@ -1382,17 +1937,7 @@ impl DaemonCoordinator {
                         let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Ack));
                     }
                     IpcClientMsg::TaskAction { task_id, action } => {
-                        let ws_act = match action {
-                            TaskAction::TogglePause => WsTaskAction::TogglePause,
-                            TaskAction::Pause => WsTaskAction::Pause,
-                            TaskAction::Resume => WsTaskAction::Resume,
-                            TaskAction::Cancel => WsTaskAction::Cancel,
-                            TaskAction::Remove => WsTaskAction::Remove,
-                            TaskAction::Redownload => WsTaskAction::Redownload,
-                            TaskAction::OpenFile => WsTaskAction::OpenFile,
-                            TaskAction::OpenFolder => WsTaskAction::OpenFolder,
-                        };
-                        let msg = match self.execute_task_action(&task_id, ws_act) {
+                        let msg = match self.execute_task_action(&task_id, action.into(), false) {
                             Ok(()) => IpcServerMsg::Ack,
                             Err(e) => {
                                 IpcServerMsg::Error(TaskError::permanent("task_action_failed", e, None))
@@ -1420,6 +1965,7 @@ impl DaemonCoordinator {
                         let msg = self.resolve_pair(&handle, false);
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
+                    IpcClientMsg::RpcStatus | IpcClientMsg::ConfigureRpc{..}=>unreachable!("handled by daemon event loop"),
                     IpcClientMsg::RegenerateToken => {
                         let msg = self.regenerate_token();
                         let _ = reply.send((self.cur_state_rev(), msg));
@@ -1436,14 +1982,20 @@ impl DaemonCoordinator {
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
                     IpcClientMsg::ProbeMirrors { provider } => {
-                        let clients = self.clients.clone();
+                        let clients = match HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection) {
+                            Ok(clients) => clients,
+                            Err(error) => {
+                                let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(error)));
+                                return;
+                            }
+                        };
                         let hf_cfg = self.config.huggingface.clone();
                         let rev_ref = self.state_revision.clone();
                         tokio::spawn(async move {
                             let results = match provider {
                                 ProviderKind::Github => probe_github_mirrors(&clients).await,
                                 ProviderKind::HuggingFace => probe_hf_mirrors(&clients, &hf_cfg).await,
-                                ProviderKind::Direct => Vec::new(),
+                                _ => Vec::new(),
                             };
                             let _ = reply.send((
                                 rev_ref.load(Ordering::Relaxed),
@@ -1456,8 +2008,11 @@ impl DaemonCoordinator {
                         let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Ack));
                     }
                     IpcClientMsg::OpenUrls { urls } => {
-                        self.open_urls(urls);
-                        let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Ack));
+                        let msg = match self.open_urls(urls) {
+                            Ok(()) => IpcServerMsg::Ack,
+                            Err(err) => IpcServerMsg::Error(TaskError::permanent("storage_error", err, None)),
+                        };
+                        let _ = reply.send((self.cur_state_rev(), msg));
                     }
                     IpcClientMsg::RouteHandled { route_id } => {
                         self.pending_routes.retain(|r| r.route_id != route_id);
@@ -1478,21 +2033,46 @@ impl DaemonCoordinator {
     }
 
     fn handle_ipc_create_task(&mut self, spec: CreateTaskSpec) -> IpcServerMsg {
-        if let Err(err) = parse_http_url(&spec.url) {
+        self.create_transfer(spec,Default::default())
+    }
+
+    fn create_transfer(&mut self, mut spec:CreateTaskSpec,mut options:ghostdl_core::task::TransferOptions)->IpcServerMsg{
+        if let Some(proxy)=&options.proxy&&let Err(msg)=edit_transfer::proxy_valid(proxy){return IpcServerMsg::Error(TaskError::permanent("invalid_proxy",msg,None));}
+        options.output_identity=None;
+        options.verify_existing=false;
+        options.auto_directory=spec.folder.is_none();
+        let (url,hint)=if options.media.as_ref().is_some_and(|media|media.local_manifest){
+            let stem=Path::new(&spec.url).file_stem().and_then(|s|s.to_str()).map(|s|format!("{s}.mp4"));
+            (spec.url.clone(),stem)
+        }else{match self.translate(&spec.url,&mut spec.headers){
+            Ok(value)=>value,Err(e)=>return IpcServerMsg::Error(e)
+        }};
+        spec.url=url;
+        if spec.filename.as_deref().is_none_or(|s|s.trim().is_empty()) {spec.filename=hint;}
+        if !options.media.as_ref().is_some_and(|m|m.local_manifest)&&let Err(err)=transfers::validate_source(&spec.url){
             return IpcServerMsg::Error(err);
         }
-        let folder = spec
-            .folder
-            .unwrap_or_else(|| self.config.download_folder.clone());
-        if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err() {
-            return IpcServerMsg::Error(TaskError::permanent(
-                "invalid_folder",
-                format!("无效或无法创建的保存目录: {}", folder.display()),
-                None,
-            ));
-        }
-
         let task_id = win32::generate_id("tsk");
+        if transfers::implicit_torrent(&spec.url)&&options.torrent.is_none(){
+            options.torrent=Some(self.config.torrent.clone());
+        }
+        if options.torrent.is_some()&&!self.config.torrent_enabled{return IpcServerMsg::Error(transfers::bt_consent());}
+        if let Err(err)=transfers::validate_options(&spec,&options){return IpcServerMsg::Error(err);}
+        if let Some(id)=options.category_id.as_ref(){
+            let Some(rule)=self.config.categories.rules.iter().find(|c|&c.category_id==id)else{
+                return IpcServerMsg::Error(TaskError::permanent("invalid_category","分类已更改，请重新选择。",None));
+            };
+            if spec.folder.is_none(){spec.folder=rule.directory(&self.config.download_folder);}
+            options.auto_directory=false;
+        }
+        if let Some(item)=&options.zip_entry && spec.filename.is_none(){spec.filename=item.rsplit('/').next().map(str::to_string);}
+        if let Some(media)=&options.media{
+            if let Err(e)=crate::runtimes::check_media(&self.storage,&spec.url,media){return IpcServerMsg::Error(e);}
+            let ext=if media.format.is_empty(){"mp4"}else{&*media.format};
+            let name=spec.filename.clone().or_else(||extract_url_basename(&spec.url)).unwrap_or_else(||format!("media_{task_id}"));
+            let stem=Path::new(&name).file_stem().and_then(|s|s.to_str()).unwrap_or("media");
+            spec.filename=Some(format!("{stem}.{ext}"));
+        }
         let policy = spec.conflict_policy.unwrap_or(self.config.conflict_policy);
         let workers = spec.workers.unwrap_or(self.config.initial_workers);
 
@@ -1507,9 +2087,19 @@ impl DaemonCoordinator {
             })
             .unwrap_or_else(|| format!("download_{task_id}"));
 
+        let folder=spec.folder.unwrap_or_else(||self.config.categories.output(&self.config.download_folder,&check_name));
+        if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err() {
+            return IpcServerMsg::Error(TaskError::permanent(
+                "invalid_folder",format!("无效或无法创建的保存目录: {}",folder.display()),None
+            ));
+        }
         if policy == ConflictPolicy::Ask && folder.join(&check_name).exists() {
+            if options.ftp_login.is_some()||options.sha256.is_some()||options.zip_entry.is_some()||options.media.is_some()||options.torrent.is_some(){
+                return IpcServerMsg::Error(TaskError::permanent("name_conflict","已有同名文件，请更改名称或选择自动改名。",None));
+            }
             let draft_id = spec.draft_id.unwrap_or_else(|| win32::generate_id("drf"));
             let draft = DraftSummary {
+                pinned:false,
                 draft_id: draft_id.clone(),
                 task_id: task_id.clone(),
                 url: spec.url,
@@ -1524,8 +2114,9 @@ impl DaemonCoordinator {
                 reason: Some("目标目录已存在同名文件，请确认保存名称".to_string()),
                 created_at: now_unix_secs(),
             };
-            let _ = self.storage.save_draft(&draft);
-            self.drafts.insert(draft_id.clone(), draft);
+            if let Err(err) = self.save_draft(draft) {
+                return IpcServerMsg::Error(TaskError::permanent("storage_error", err, None));
+            }
             self.broadcast_drafts();
             self.ensure_ui(UiRoute::Draft(draft_id.clone()));
             return IpcServerMsg::Created {
@@ -1535,7 +2126,7 @@ impl DaemonCoordinator {
             };
         }
 
-        let (entry, _) = match self.build_new_task_entry(
+        let (mut entry, _) = match self.build_new_task_entry(
             task_id.clone(),
             spec.url,
             spec.filename.as_deref(),
@@ -1548,6 +2139,11 @@ impl DaemonCoordinator {
             Ok(v) => v,
             Err(err) => return IpcServerMsg::Error(err),
         };
+        if options.media.is_some(){entry.record.provider=ProviderKind::Media;}
+        if options.zip_entry.is_some(){entry.record.provider=ProviderKind::Zip;}
+        if options.torrent.is_some(){entry.record.provider=ProviderKind::Torrent;}
+        entry.record.expected_sha256=options.sha256.clone();
+        entry.record.options=options;
         if let Err(e) = self.storage.save_task(&entry.record) {
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));
         }
@@ -1609,7 +2205,10 @@ impl DaemonCoordinator {
 
         let policy = conflict_policy.unwrap_or(self.config.conflict_policy);
         let eff_headers = headers.unwrap_or(draft.headers);
-        let (entry, _) = match self.build_new_task_entry(
+        let torrent=transfers::implicit_torrent(&draft.url);
+        if torrent&&!self.config.torrent_enabled{return IpcServerMsg::Error(transfers::bt_consent());}
+        if torrent&&!eff_headers.is_empty(){return IpcServerMsg::Error(TaskError::permanent("invalid_torrent_headers","种子任务不支持自定义请求头。",None));}
+        let (mut entry, _) = match self.build_new_task_entry(
             task_id.clone(),
             draft.url,
             Some(&filename),
@@ -1629,6 +2228,7 @@ impl DaemonCoordinator {
                 None,
             ));
         }
+        if torrent{entry.record.provider=ProviderKind::Torrent;entry.record.options.torrent=Some(self.config.torrent.clone());}
         // Commit the task durably BEFORE removing the draft from memory or disk.
         if let Err(e) = self.storage.save_task(&entry.record) {
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));
@@ -1756,43 +2356,73 @@ impl DaemonCoordinator {
         next.browser.pair_token = self.config.browser.pair_token.clone();
         next.huggingface.has_token = self.hf_token.is_some();
         next.normalize();
-
-        let proxy_changed = next.proxy != self.config.proxy;
-        if proxy_changed {
-            match HttpClients::build(&next.proxy) {
-                Ok(c) => self.clients = c,
-                Err(e) => {
-                    return IpcServerMsg::Error(TaskError::permanent("invalid_proxy", e, None));
-                }
-            }
+        if let Err(message)=next.categories.validate(){
+            return IpcServerMsg::Error(TaskError::permanent("invalid_category",message,None));
+        }
+        if next.huggingface.mirror != self.config.huggingface.mirror
+            || next.huggingface.custom_mirror != self.config.huggingface.custom_mirror
+            || !next.huggingface.enabled {
+            // A user's trust decision is scoped to the selected mirror.
+            next.huggingface.allow_token_on_mirror = false;
         }
 
+        let proxy_changed = next.proxy != self.config.proxy;
+        if proxy_changed && next.proxy.mode==ghostdl_core::config::ProxyMode::Custom{
+            if let Err(e)=crate::network_rules::validate_proxy(&next.proxy)
+                .and_then(|_|next.network.remember_proxy(next.proxy.custom_url.as_deref().unwrap_or_default())){
+                return IpcServerMsg::Error(TaskError::permanent("invalid_proxy",e.to_string(),None));
+            }
+        }
+        if let Err(e)=next.network.validate(){
+            return IpcServerMsg::Error(TaskError::permanent("invalid_network",e.to_string(),None));
+        }
+        if proxy_changed && let Err(e) = HttpClients::validate(&next.proxy) {
+            return IpcServerMsg::Error(TaskError::permanent("invalid_proxy", e, None));
+        }
+
+        let autostart_changed = next.auto_start != self.config.auto_start && self.enable_autostart_sync;
+        if autostart_changed && let Err(e) = win32::set_autostart(next.auto_start) {
+            return IpcServerMsg::Error(TaskError::permanent("autostart", e, None));
+        }
         if let Err(e) = self.storage.save_config(&next) {
+            if autostart_changed {
+                let _ = win32::set_autostart(self.config.auto_start);
+            }
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));
         }
 
+        if proxy_changed || self.config.network.connection!=next.network.connection {
+            self.clients = None;
+        }
         let ws_changed = next.browser.enabled != self.config.browser.enabled
             || next.browser.port != self.config.browser.port
             || next.browser.auto_select_port != self.config.browser.auto_select_port;
-        let autostart_changed = next.auto_start != self.config.auto_start;
         let global_workers_changed = next.max_global_workers != self.config.max_global_workers;
 
+        if let Some(tray) = &self.tray_handle {
+            tray.set_theme(next.theme);
+            tray.set_visible(!next.hide_tray_icon);
+            tray.monitor_clipboard(self.enable_autostart_sync && next.clipboard_suggestions);
+        }
         self.limiter.set_rate(next.effective_speed_limit_bps());
         if global_workers_changed {
-            self.worker_budget = Arc::new(Semaphore::new(next.max_global_workers as usize));
+            self.worker_budget.resize(next.max_global_workers as usize);
         }
-        if !next.efficiency_mode && self.idle_optimized {
-            win32::set_efficiency_mode(false);
+        if self.idle_optimized && self.config.efficiency_mode != next.efficiency_mode {
+            win32::set_efficiency_mode(next.efficiency_mode);
+        }
+        if self.idle_optimized && next.trim_idle_working_set && !self.config.trim_idle_working_set {
+            win32::trim_working_set();
         }
 
+        ghostdl_core::language::select(&next.language);
+        if !next.download_panel && self.config.download_panel{self.revoke_panels();}
+        if !next.clipboard_suggestions || next.clipboard_ignore!=self.config.clipboard_ignore{self.set_suggestion(None);}
         self.config = next;
         self.config_revision = self.config_revision.saturating_add(1);
 
-        if autostart_changed && self.enable_autostart_sync {
-            let _ = win32::set_autostart(self.config.auto_start);
-        }
         if ws_changed {
-            self.restart_ws_listener();
+            self.restart_browser_transport();
         }
 
         self.broadcast_config();
@@ -1829,6 +2459,7 @@ impl DaemonCoordinator {
                 client_kind,
                 reply,
             } => {
+                self.daemon_idle_since = None;
                 if let Some(existing) = self.pending_pair.as_ref() {
                     if existing.session_id != session_id {
                         let _ = reply.send(BrowserServerMsg::PairResult {
@@ -1897,8 +2528,22 @@ impl DaemonCoordinator {
                 let _ = reply.send(ok);
             }
             WsCommand::SubscribeTasks { session_id, reply } => {
+                if !self.config.browser.enabled || !self.ws_sessions.is_authenticated(session_id) {
+                    return;
+                }
                 self.ws_sessions.set_subscribed(session_id);
                 let _ = reply.send(self.build_browser_summaries());
+                if self.may_check_automatically() {
+                    let updates = self.updates.clone();
+                    let path = self.data_dir.join("updates.json");
+                    let proxy = self.config.proxy.clone();
+                    let tx = self.update_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok((_, Some(latest))) = updates.check(path, proxy, false).await {
+                            let _ = tx.send((session_id, latest));
+                        }
+                    });
+                }
             }
             WsCommand::CreateTask {
                 session_id,
@@ -1909,11 +2554,29 @@ impl DaemonCoordinator {
                 payload,
                 reply,
             } => {
+                self.daemon_idle_since = None;
+                if !self.config.browser.enabled || !self.ws_sessions.is_authenticated(session_id) {
+                    let _ = reply.send(BrowserServerMsg::Error {
+                        request_id: Some(request_id), code: "unauthorized".into(),
+                        message: "浏览器连接已关闭".into(),
+                    });
+                    return;
+                }
                 let (result_msg, post_action) =
                     self.handle_ws_create_task(request_id, &source, title.as_deref(), draft, payload);
                 // CRITICAL ordering: enqueue CreateTaskResult into the session's direct outbox
                 // BEFORE broadcasting any updated TaskSnapshot.
                 self.ws_sessions.send_direct(session_id, &result_msg);
+                if let BrowserServerMsg::CreateTaskResult {
+                    status: CreateTaskResultStatus::Rejected,
+                    message: Some(message),
+                    ..
+                } = &result_msg
+                    && let Some(tray) = &self.tray_handle
+                {
+                    // Browser download interception may discard a rejected result.
+                    tray.notify_error(message);
+                }
                 let _ = reply.send(result_msg);
                 match post_action {
                     WsCreatePostAction::None => {}
@@ -1928,12 +2591,19 @@ impl DaemonCoordinator {
                 }
             }
             WsCommand::TaskAction {
+                session_id,
                 request_id,
                 task_id,
                 action,
                 reply,
             } => {
-                let msg = match self.execute_task_action(&task_id, action) {
+                if !self.config.browser.enabled || !self.ws_sessions.is_authenticated(session_id) {
+                    let _ = reply.send(BrowserServerMsg::TaskActionResult {
+                        request_id, ok: false, message: Some("浏览器连接已关闭".into()),
+                    });
+                    return;
+                }
+                let msg = match self.execute_task_action(&task_id, action, true) {
                     Ok(()) => BrowserServerMsg::TaskActionResult {
                         request_id,
                         ok: true,
@@ -1970,12 +2640,11 @@ impl DaemonCoordinator {
             )
         };
 
-        // Strictly reject unsupported modes instead of faking success.
-        if source == "resource_merge" {
-            return reject("暂不支持多资源合并下载 (resource_merge)".to_string());
-        }
-        if source == "page_media" {
-            return reject("暂不支持页面流媒体抓取下载 (page_media)".to_string());
+        match source {
+            "resource" | "download" | "handoff" => {}
+            "resource_merge" => return reject("暂不支持多资源合并下载 (resource_merge)".into()),
+            "page_media" => return reject("暂不支持页面流媒体抓取下载 (page_media)".into()),
+            _ => return reject(format!("未知的任务来源: {source}")),
         }
         if payload
             .decryption_keys
@@ -1996,42 +2665,65 @@ impl DaemonCoordinator {
         let raw_url = payload
             .url
             .as_deref()
-            .or_else(|| single_res.map(|r| r.url.as_str()))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| single_res.map(|r| r.url.trim()).filter(|s| !s.is_empty()));
         let Some(url) = raw_url else {
             return reject("缺少有效的下载链接".to_string());
         };
+        let mut headers=payload.headers.or_else(||single_res.and_then(|r|r.headers.clone())).unwrap_or_default();
+        let (translated,link_filename)=match self.translate(url,&mut headers){
+            Ok(value)=>value,Err(e)=>return reject(e.message),
+        };
+        let url=translated.as_str();
         let parsed = match parse_http_url(url) {
             Ok(u) => u,
             Err(err) => return reject(err.message),
         };
-        let path_lower = parsed.path().to_ascii_lowercase();
-        if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
-            return reject("暂不支持 HLS/DASH 流媒体清单下载".to_string());
-        }
-
         let task_id = win32::generate_id("tsk");
-        let base_raw_name = payload
+        let url_name = extract_url_basename(parsed.as_str());
+        let filename = payload
             .filename
             .as_deref()
-            .or_else(|| single_res.and_then(|r| r.filename.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| sanitize_windows_filename(s, &task_id))
             .or_else(|| {
-                extract_url_basename(url).map(|s| sanitize_windows_filename(&s, &task_id))
-            })
+                single_res
+                    .and_then(|r| r.filename.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let manifest_suffix = url_name
+            .as_deref()
+            .and_then(browser_manifest_suffix)
+            .or_else(|| filename.and_then(browser_manifest_suffix));
+        let mut base_name = filename
+            .or(link_filename.as_deref())
+            .or(url_name.as_deref())
+            .map(|s| sanitize_windows_filename(s, &task_id))
             .unwrap_or_else(|| format!("download_{task_id}"));
-        let final_name = match title.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(t) => preserve_title_suffix(t, &base_raw_name, &task_id),
-            None => base_raw_name,
+        if let Some(suffix) = manifest_suffix {
+            base_name = preserve_title_suffix(&base_name, &format!("playlist.{suffix}"), &task_id);
+        }
+        let mut final_name = match title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => preserve_title_suffix(t, &base_name, &task_id),
+            None => base_name,
         };
 
-        let headers = payload
-            .headers
-            .or_else(|| single_res.and_then(|r| r.headers.clone()))
-            .unwrap_or_default();
+        if let Some(options)=&payload.media{
+            if options.local_manifest||options.audio_url.as_deref().is_some_and(|audio|
+                parse_http_url(audio).map_or(true,|u|u.origin()!=parsed.origin())){
+                return reject("扩展仅能配对同一来源的网络媒体。".into());
+            }
+            if source=="handoff"||!headers.is_empty()||payload.path.is_some()||draft_opt==Some(true){
+                return reject("媒体处理只接受手动选择的公开链接，请勿同时传入请求头或指定保存位置。".into());
+            }
+            if let Err(e)=crate::runtimes::check_media(&self.storage,url,options){return reject(e.message);}
+            let ext=if options.format.is_empty(){"mp4"}else{options.format.as_str()};
+            let base=Path::new(&final_name).file_stem().and_then(|v|v.to_str()).unwrap_or("media");
+            final_name=sanitize_windows_filename(&format!("{base}.{ext}"),"media");
+        }
+
         let workers = payload
             .pre_block_num
             .filter(|&n| n > 0)
@@ -2048,7 +2740,7 @@ impl DaemonCoordinator {
             .or_else(|| single_res.and_then(|r| r.supports_range))
             .unwrap_or(false);
 
-        let mut folder = self.config.download_folder.clone();
+        let mut folder = self.config.categories.output(&self.config.download_folder, &final_name);
         let mut invalid_folder_reason: Option<String> = None;
         if let Some(raw_path) = payload.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(raw_path);
@@ -2063,16 +2755,28 @@ impl DaemonCoordinator {
 
         let ask_conflict =
             self.config.conflict_policy == ConflictPolicy::Ask && folder.join(&final_name).exists();
-        let should_draft = draft_opt.unwrap_or(self.config.browser.should_draft_taken_download)
-            || invalid_folder_reason.is_some()
-            || ask_conflict;
+        let mut reasons = Vec::new();
+        if manifest_suffix.is_some() && payload.media.is_none() {
+            reasons.push("本次仅保存清单文件。若要导出媒体，请改用「媒体下载」。".to_string());
+        }
+        reasons.extend(invalid_folder_reason);
+        if ask_conflict {
+            reasons.push("目标目录已存在同名文件，请确认保存名称".to_string());
+        }
+        let should_draft =
+            draft_opt.unwrap_or(self.config.browser.should_draft_taken_download) || !reasons.is_empty();
 
+        // A live browser download is still available. Don't create a second
+        // interactive copy if it needs a decision or has no usable destination.
+        if payload.media.is_some()&&should_draft{return reject("请先检查默认保存位置和同名文件设置。".into());}
+        if source == "handoff" && should_draft {
+            return reject("此下载需要确认，已交由浏览器继续".into());
+        }
         if should_draft {
             let draft_id = win32::generate_id("drf");
-            let reason = invalid_folder_reason.or_else(|| {
-                ask_conflict.then(|| "目标目录已存在同名文件，请确认保存名称".to_string())
-            });
+            let reason = (!reasons.is_empty()).then(|| reasons.join("。"));
             let draft = DraftSummary {
+                pinned:false,
                 draft_id: draft_id.clone(),
                 task_id: task_id.clone(),
                 url: url.to_string(),
@@ -2084,23 +2788,27 @@ impl DaemonCoordinator {
                 provider: detect_provider(url, &self.config.huggingface),
                 source: source.to_string(),
                 headers,
-                reason,
+                reason: reason.clone(),
                 created_at: now_unix_secs(),
             };
-            let _ = self.storage.save_draft(&draft);
-            self.drafts.insert(draft_id.clone(), draft);
+            if let Err(err) = self.save_draft(draft) {
+                return reject(err);
+            }
             return (
                 BrowserServerMsg::CreateTaskResult {
                     request_id,
                     status: CreateTaskResultStatus::Drafted,
                     task_id: Some(task_id),
-                    message: None,
+                    message: reason,
                 },
                 WsCreatePostAction::BroadcastDraft(draft_id),
             );
         }
 
-        let (entry, _) = match self.build_new_task_entry(
+        // Reserve a durable, paused record before allowing the extension to
+        // cancel its transfer. Only a separate, idempotent resume starts I/O.
+        let handoff = source == "handoff";
+        let (mut entry, _) = match self.build_new_task_entry(
             task_id.clone(),
             url.to_string(),
             Some(&final_name),
@@ -2108,18 +2816,28 @@ impl DaemonCoordinator {
             headers,
             workers,
             self.config.conflict_policy,
-            true,
+            !handoff,
         ) {
             Ok(v) => v,
             Err(err) => return reject(err.message),
         };
+        entry.record.options.auto_directory=payload.path.as_deref().is_none_or(|s|s.trim().is_empty());
+        if let Some(media)=payload.media{
+            entry.record.provider=ProviderKind::Media;
+            entry.record.options.media=Some(media);
+        }
+        if handoff {
+            entry.handoff_at = Some(Instant::now());
+        }
         if let Err(e) = self.storage.save_task(&entry.record) {
             return reject(e);
         }
         self.tasks.insert(task_id.clone(), entry);
-        self.pending_queue.push_back(task_id.clone());
-        self.persist_waiting_order();
-        self.schedule_tasks();
+        if !handoff {
+            self.pending_queue.push_back(task_id.clone());
+            self.persist_waiting_order();
+            self.schedule_tasks();
+        }
 
         (
             BrowserServerMsg::CreateTaskResult {
@@ -2165,6 +2883,9 @@ impl DaemonCoordinator {
             .await;
         }
 
+        if !self.removals.is_empty(){
+            let _=tokio::time::timeout(Duration::from_secs(8),async{while self.removals.join_next().await.is_some(){}}).await;
+        }
         if let Some(ws) = self.ws_handle.take() {
             ws.stop();
         }
@@ -2174,6 +2895,54 @@ impl DaemonCoordinator {
         if let Some(tray) = &self.tray_handle {
             tray.request_close();
         }
+    }
+}
+
+fn browser_manifest_suffix(filename: &str) -> Option<&str> {
+    Path::new(filename)
+        .extension()
+        .and_then(|suffix| suffix.to_str())
+        .filter(|suffix| {
+            ["m3u", "m3u8", "mpd"]
+                .iter()
+                .any(|candidate| suffix.eq_ignore_ascii_case(candidate))
+        })
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn panel_snapshot_matches_the_desktop_without_private_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut record = crate::tests::make_test_record(
+            tmp.path(), "https://example.invalid/download?auth=private".into(), "safe.bin", 4,
+        );
+        record.headers.insert("Authorization".into(), "private".into());
+        record.received_bytes = 17;
+        let mut entry = TaskEntry::from_record(record);
+        entry.segments.push(SegmentView { start: 0, pos: 17, end: 51, active: true });
+        for status in [
+            TaskStatus::Waiting, TaskStatus::Probing, TaskStatus::Running, TaskStatus::Paused,
+            TaskStatus::Pausing, TaskStatus::Failed, TaskStatus::Completed, TaskStatus::Finalizing,
+            TaskStatus::Canceling,
+        ] {
+            entry.record.status = status;
+            for size in [None, Some(0), Some(51), Some(u64::MAX)] {
+                entry.record.file_size = size;
+                let summary = entry.to_browser_summary();
+                assert_eq!(summary, BrowserTaskSummary::from(&entry.to_summary()));
+                let wire = serde_json::to_string(&summary).unwrap();
+                for private in ["private", "headers", "sourceUrl", "outputPath", "segments"] {
+                    assert!(!wire.contains(private));
+                }
+            }
+        }
+        entry.record.status = TaskStatus::Completed;
+        assert!(!entry.to_browser_summary().can_open_file);
+        std::fs::write(entry.record.output_path(), b"done").unwrap();
+        assert!(entry.to_browser_summary().can_open_file);
     }
 }
 

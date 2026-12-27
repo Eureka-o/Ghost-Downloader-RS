@@ -7,6 +7,7 @@ from typing import Any
 from loguru import logger
 
 from app.checksum import toChecksum
+from app.config.constants import APP_NAME
 from app.models.task import TaskError, TaskStatus, toTaskError
 from app.platform.filesystem import isExisting
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
@@ -338,17 +339,17 @@ class RsTaskService:
     # ── Unsupported upstream operations (controlled error) ───────────────
 
     def setCategory(self, task: RsTask, categoryId: str) -> None:
-        err = TaskError("{detail}", detail="Ghost-Downloader-RS 暂不支持任务分类")
+        err = TaskError("{detail}", detail=f"{APP_NAME} 暂不支持任务分类")
         self.editFailed.emit(task, err)
         self.commandFailed.emit(err)
 
     def updateSelection(self, task: RsTask, selectedIndexes: set[int]) -> None:
-        err = TaskError("{detail}", detail="Ghost-Downloader-RS 暂不支持多文件选择")
+        err = TaskError("{detail}", detail=f"{APP_NAME} 暂不支持多文件选择")
         self.editFailed.emit(task, err)
         self.commandFailed.emit(err)
 
     def startSeeding(self, task: RsTask) -> None:
-        self.commandFailed.emit(TaskError("{detail}", detail="Ghost-Downloader-RS 暂不支持做种"))
+        self.commandFailed.emit(TaskError("{detail}", detail=f"{APP_NAME} 暂不支持做种"))
 
     def stopSeeding(self, task: RsTask) -> None:
-        self.commandFailed.emit(TaskError("{detail}", detail="Ghost-Downloader-RS 暂不支持做种"))
+        self.commandFailed.emit(TaskError("{detail}", detail=f"{APP_NAME} 暂不支持做种"))

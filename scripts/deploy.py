@@ -15,7 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.config.constants import AUTHOR, BUILD_VERSION, VERSION, YEAR
+from app.config.constants import APP_NAME, AUTHOR, BUILD_VERSION, VERSION, YEAR
 
 # Do not bundle QtPdf or virtual keyboard plugins/DLLs.
 PLATFORM_EXCLUDED_DLLS = {
@@ -237,7 +237,7 @@ def findIncludes() -> tuple[list[str], list[str]]:
 
 def buildArgs() -> list[str]:
     if sys.platform != "win32":
-        raise SystemExit("Ghost-Downloader-RS deploy.py currently targets Windows x64 only.")
+        raise SystemExit(f"{APP_NAME} deploy.py currently targets Windows x64 only.")
 
     includePackages, includeModules = findIncludes()
     from qfluentwidgets._rc import RCC_PATH as QFW_RCC_PATH
@@ -264,10 +264,10 @@ def buildArgs() -> list[str]:
         "--windows-icon-from-ico=app/assets/logo.ico",
         "--output-filename=Ghost-Downloader-UI.exe",
         "--company-name=Eureka-o",
-        "--product-name=Ghost-Downloader-RS",
+        f"--product-name={APP_NAME}",
         f"--file-version={BUILD_VERSION}",
         f"--product-version={BUILD_VERSION}",
-        "--file-description=Ghost-Downloader-RS Fluent UI",
+        f"--file-description={APP_NAME}",
         f"--copyright=Copyright (C) {YEAR} {AUTHOR}",
         "--output-dir=dist",
         "Ghost-Downloader-UI.py",
@@ -338,12 +338,12 @@ def stageDistribution(rust_exe: Path) -> Path:
             f"Incomplete distribution in {final_dist}: ui={ui_exe.is_file()}, daemon={daemon_exe.is_file()}"
         )
 
-    print(f"Staged Ghost-Downloader-RS v{VERSION} distribution at {final_dist}")
+    print(f"Staged {APP_NAME} v{VERSION} distribution at {final_dist}")
     return final_dist
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build and stage Ghost-Downloader-RS Windows distribution.")
+    parser = argparse.ArgumentParser(description=f"Build and stage the {APP_NAME} Windows distribution.")
     parser.add_argument("--rust-exe", default=None, help="Path to built Ghost-Downloader-RS.exe")
     parser.add_argument("--skip-rust-stage", action="store_true", help="Only build Nuitka UI without staging Rust exe")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved Nuitka command and exit")

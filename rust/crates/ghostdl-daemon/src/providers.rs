@@ -1,7 +1,8 @@
 use crate::http::{
-    CredentialPolicy, HttpClients, header_str, is_sensitive_header, probe_http_resource,
+    CredentialPolicy, HttpClients, header_str, parse_http_url, probe_http_resource,
     send_with_redirects,
 };
+use crate::network_rules::{HeaderOverrides, resolve_header_overrides};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use ghostdl_core::config::{
     AppConfig, DEFAULT_HF_MIRROR, GITHUB_AUTO, GITHUB_CUSTOM, GITHUB_SITES, GithubConfig,
@@ -34,6 +35,13 @@ pub struct PlannedDownload {
     pub pinned_revision: Option<String>,
     pub expected_sha256: Option<String>,
     pub hint_size: Option<u64>,
+    configured_headers: Option<HeaderOverrides>,
+}
+
+impl PlannedDownload {
+    pub(crate) fn configured_headers(&self) -> Option<&BTreeMap<String, String>> {
+        self.configured_headers.as_ref().map(HeaderOverrides::as_map)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,9 +110,13 @@ struct HfLfs {
 }
 
 pub fn detect_provider(url_str: &str, hf_cfg: &HuggingFaceConfig) -> ProviderKind {
+    if url_str.trim().get(..7).is_some_and(|s|s.eq_ignore_ascii_case("ed2k://")){return ProviderKind::Ed2k;}
     let Ok(url) = Url::parse(url_str.trim()) else {
         return ProviderKind::Direct;
     };
+    if matches!(url.scheme(),"ftp"|"ftps"){return ProviderKind::Ftp;}
+    if url.scheme()=="ed2k"{return ProviderKind::Ed2k;}
+    if url.scheme()=="magnet"{return ProviderKind::Torrent;}
     if canonicalize_github_url(&url).is_some() {
         return ProviderKind::Github;
     }
@@ -161,27 +173,11 @@ pub fn canonicalize_github_url(url: &Url) -> Option<String> {
     }
 }
 
-fn has_auth_material(url: &Url, headers: &BTreeMap<String, String>) -> bool {
-    if !url.username().is_empty() || url.password().is_some() {
-        return true;
-    }
-    if headers
-        .keys()
-        .any(|k| is_sensitive_header(&k.trim().to_ascii_lowercase()))
-    {
-        return true;
-    }
-    if let Some(q) = url.query() {
-        let lower = q.to_ascii_lowercase();
-        if lower.contains("x-amz-signature=")
-            || lower.contains("token=")
-            || lower.contains("access_token=")
-            || lower.contains("sig=")
-        {
-            return true;
-        }
-    }
-    false
+fn needs_origin(url: &Url, headers: &BTreeMap<String, String>) -> bool {
+    // Query names are not standardized. Recognize only harmless download
+    // switches instead of trying to enumerate token and signature names.
+    !headers.is_empty() || url.fragment().is_some() || url.query().is_some_and(|query|
+        !matches!(query, "" | "download=true" | "download=1" | "raw=true" | "raw=1"))
 }
 
 pub fn github_proxy_url(site: &str, target_url: &str) -> String {
@@ -287,22 +283,40 @@ pub async fn plan_download(
     hf_token: Option<&str>,
     pinned_revision: Option<&str>,
 ) -> Result<PlannedDownload, TaskError> {
-    let parsed = Url::parse(raw_url.trim())
-        .map_err(|e| TaskError::permanent("invalid_url", format!("无效的下载链接: {e}"), None))?;
+    let parsed = parse_http_url(raw_url)?;
+    let configured_headers = resolve_header_overrides(&config.network, &parsed, user_headers);
+    let effective_headers = configured_headers.as_ref().map_or(user_headers, HeaderOverrides::as_map);
 
     if let Some(canonical_gh) = canonicalize_github_url(&parsed) {
-        return Ok(plan_github(clients, &parsed, &canonical_gh, user_headers, &config.github).await);
+        let mut plan = plan_github(&parsed, &canonical_gh, effective_headers, &config.github);
+        plan.configured_headers = configured_headers;
+        return Ok(plan);
     }
 
-    if let Some(hf_target) = parse_hf_target(&parsed, &config.huggingface) {
-        return plan_huggingface(
+    if !needs_origin(&parsed, user_headers)
+        && let Some(hf_target) = parse_hf_target(&parsed, &config.huggingface) {
+        // Public presets must not bypass revision pinning or protected-file
+        // authentication. Send them only to the original official endpoint.
+        let force_official = configured_headers.is_some() && crate::http::allow_hf_auth(&parsed, None);
+        let mut plan = plan_huggingface(
             clients,
             &hf_target,
             &config.huggingface,
             hf_token,
             pinned_revision,
+            force_official,
         )
-        .await;
+        .await?;
+        if force_official {
+            if let Some(official) = plan.candidates.iter_mut().find(|candidate| !candidate.is_mirror) {
+                official.policy = CredentialPolicy::HuggingFaceTransfer {
+                    original_origin: parsed.origin(),
+                    hf_token: hf_token.map(str::to_owned),
+                };
+            }
+            plan.configured_headers = configured_headers;
+        }
+        return Ok(plan);
     }
 
     Ok(PlannedDownload {
@@ -311,16 +325,16 @@ pub async fn plan_download(
             url: parsed.to_string(),
             route_label: "直连".to_string(),
             is_mirror: false,
-            policy: CredentialPolicy::OriginalOriginOnly,
+            policy: CredentialPolicy::OriginalOriginOnly(parsed.origin()),
         }],
         pinned_revision: None,
         expected_sha256: None,
         hint_size: None,
+        configured_headers,
     })
 }
 
-async fn plan_github(
-    clients: &HttpClients,
+fn plan_github(
     original_url: &Url,
     canonical_url: &str,
     user_headers: &BTreeMap<String, String>,
@@ -330,31 +344,32 @@ async fn plan_github(
         url: canonical_url.to_string(),
         route_label: "GitHub 直连".to_string(),
         is_mirror: false,
-        policy: CredentialPolicy::OriginalOriginOnly,
+        policy: CredentialPolicy::OriginalOriginOnly(original_url.origin()),
     };
 
-    if !gh_cfg.enabled || has_auth_material(original_url, user_headers) {
+    if !gh_cfg.enabled || needs_origin(original_url, user_headers) {
         return PlannedDownload {
             provider: ProviderKind::Github,
             candidates: vec![direct],
             pinned_revision: None,
             expected_sha256: None,
             hint_size: None,
+            configured_headers: None,
         };
     }
 
     let mut candidates = Vec::new();
     match gh_cfg.selected_site.as_str() {
         GITHUB_AUTO => {
-            let ordered_sites = race_github_sites(clients, canonical_url).await;
-            for site in ordered_sites {
-                candidates.push(DownloadCandidate {
-                    url: github_proxy_url(&site, canonical_url),
-                    route_label: format!("GitHub 加速 ({})", short_host(&site)),
-                    is_mirror: true,
-                    policy: CredentialPolicy::Anonymous,
-                });
-            }
+            // Resolve the preferred route without any I/O. A user-initiated
+            // benchmark is the only operation that probes the whole list.
+            let site=GITHUB_SITES[0];
+            candidates.push(DownloadCandidate {
+                url:github_proxy_url(site,canonical_url),
+                route_label:format!("GitHub 加速 ({})",short_host(site)),
+                is_mirror:true,
+                policy:CredentialPolicy::Anonymous,
+            });
         }
         GITHUB_CUSTOM => {
             if let Some(custom) = gh_cfg
@@ -389,73 +404,8 @@ async fn plan_github(
         pinned_revision: None,
         expected_sha256: None,
         hint_size: None,
+        configured_headers: None,
     }
-}
-
-async fn race_github_sites(clients: &HttpClients, canonical_url: &str) -> Vec<String> {
-    let expects_html = canonical_url.to_ascii_lowercase().ends_with(".html")
-        || canonical_url.to_ascii_lowercase().ends_with(".htm");
-    let client = clients.client_for_mirror().clone();
-    let empty_headers = BTreeMap::new();
-
-    let mut futs = FuturesUnordered::new();
-    for &site in &GITHUB_SITES {
-        let probe_url = github_proxy_url(site, canonical_url);
-        let client_c = client.clone();
-        let headers_c = empty_headers.clone();
-        futs.push(async move {
-            let res = send_with_redirects(
-                &client_c,
-                &probe_url,
-                &headers_c,
-                &CredentialPolicy::Anonymous,
-                &[("range", "bytes=0-0"), ("accept-encoding", "identity")],
-                Some(Duration::from_secs(4)),
-            )
-            .await;
-            match res {
-                Ok((resp, _)) if resp.status().is_success() => {
-                    let ct = header_str(resp.headers(), "content-type")
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !expects_html && ct.contains("text/html") {
-                        None
-                    } else {
-                        Some(site.to_string())
-                    }
-                }
-                _ => None,
-            }
-        });
-    }
-
-    let mut ordered = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, futs.next()).await {
-        if let Some(winner) = outcome {
-            ordered.push(winner);
-            // Take first valid winner promptly; gather at most 2 more within 200ms as hot fallbacks.
-            if ordered.len() == 1 {
-                let extra_deadline = (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline);
-                while ordered.len() < 3 {
-                    match tokio::time::timeout_at(extra_deadline, futs.next()).await {
-                        Ok(Some(Some(s))) => ordered.push(s),
-                        Ok(Some(None)) => continue,
-                        _ => break,
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    // Append remaining sites as cold fallbacks.
-    for &site in &GITHUB_SITES {
-        if !ordered.iter().any(|s| s == site) {
-            ordered.push(site.to_string());
-        }
-    }
-    ordered
 }
 
 async fn plan_huggingface(
@@ -464,32 +414,27 @@ async fn plan_huggingface(
     hf_cfg: &HuggingFaceConfig,
     hf_token: Option<&str>,
     existing_pinned_revision: Option<&str>,
+    force_official: bool,
 ) -> Result<PlannedDownload, TaskError> {
     if target.operation == HfOperation::Tree || target.path.is_empty() {
         return Err(TaskError::permanent(
             "hf_tree_unsupported",
-            "暂不支持直接下载 HuggingFace 目录树链接，请提供具体文件的 resolve/blob 链接",
+            "请在新建下载中选择「文件列表」，展开并勾选仓库文件",
             None,
         ));
     }
 
     let mirror_base = active_hf_mirror(hf_cfg);
-    let trusted_mirror = if hf_cfg.allow_token_on_mirror {
-        Url::parse(&mirror_base)
-            .ok()
-            .filter(|u| u.scheme() == "https")
-    } else {
-        None
-    };
-
+    // Tokens are never sent to a third-party mirror, even for imported legacy settings.
     let policy = CredentialPolicy::TrustedHuggingFaceOrigins {
-        trusted_mirror: trusted_mirror.clone(),
+        trusted_mirror: None,
         hf_token: hf_token.map(str::to_string),
     };
 
     let mut pinned = existing_pinned_revision.map(str::to_string);
     let mut expected_sha256: Option<String> = None;
     let mut hint_size: Option<u64> = None;
+    let use_mirror = hf_cfg.enabled && hf_token.is_none() && !force_official;
 
     if pinned.is_none() {
         let api_rel = format!(
@@ -499,7 +444,7 @@ async fn plan_huggingface(
             target.revision
         );
         let mut bases: Vec<(&str, bool)> = Vec::new();
-        if hf_cfg.enabled {
+        if use_mirror {
             bases.push((mirror_base.as_str(), true));
         }
         bases.push(("https://huggingface.co", false));
@@ -520,7 +465,7 @@ async fn plan_huggingface(
                 &empty_headers,
                 &policy,
                 &[("accept", "application/json")],
-                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(if is_mirror {4} else {10})),
             )
             .await
             {
@@ -579,7 +524,7 @@ async fn plan_huggingface(
     );
 
     let mut candidates = Vec::new();
-    if hf_cfg.enabled {
+    if use_mirror {
         candidates.push(DownloadCandidate {
             url: format!("{mirror_base}{resolve_rel}"),
             route_label: format!("HF 镜像 ({})", short_host(&mirror_base)),
@@ -600,7 +545,23 @@ async fn plan_huggingface(
         pinned_revision: pinned,
         expected_sha256,
         hint_size,
+        configured_headers: None,
     })
+}
+
+pub async fn probe_route(
+    candidate:&DownloadCandidate,
+    probe:impl std::future::Future<Output=Result<ProbeResult,TaskError>>
+) -> Result<ProbeResult,TaskError> {
+    if !candidate.is_mirror {return probe.await;}
+    let result=tokio::time::timeout(Duration::from_secs(4),probe).await
+        .map_err(|_|TaskError::retryable("mirror_timeout","首选镜像响应过慢",None))??;
+    let url=candidate.url.split(['?','#']).next().unwrap_or("").to_ascii_lowercase();
+    if result.content_type.as_deref().is_some_and(|v|v.to_ascii_lowercase().starts_with("text/html"))
+        && !url.ends_with(".html") && !url.ends_with(".htm") {
+        return Err(TaskError::retryable("mirror_html","镜像响应为网页，已改用原站",None));
+    }
+    Ok(result)
 }
 
 pub async fn probe_planned_url(
@@ -613,6 +574,7 @@ pub async fn probe_planned_url(
     fallback_id: &str,
 ) -> Result<(PlannedDownload, usize, ProbeResult), TaskError> {
     let plan = plan_download(clients, raw_url, user_headers, config, hf_token, None).await?;
+    let effective_headers = plan.configured_headers().unwrap_or(user_headers);
     let mut last_err = None;
 
     for (idx, cand) in plan.candidates.iter().enumerate() {
@@ -621,17 +583,17 @@ pub async fn probe_planned_url(
         } else {
             clients.client_for_direct()
         };
-        match probe_http_resource(
+        match probe_route(cand, probe_http_resource(
             client,
             &cand.url,
             raw_url,
-            user_headers,
+            effective_headers,
             &cand.policy,
             explicit_filename,
             fallback_id,
             plan.provider,
             &cand.route_label,
-        )
+        ))
         .await
         {
             Ok(mut probe) => {

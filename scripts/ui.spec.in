@@ -1,0 +1,151 @@
+# -*- mode: python ; coding: utf-8 -*-
+import os
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
+)
+
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+from deploy import (
+    APP_NAME, AUTHOR, BANNED_BACKEND_PACKAGES, BUILD_VERSION, EXCLUDED_LEGACY_MODULES,
+    PLATFORM_EXCLUDED_DLLS, REPO, VERSION, YEAR, findIncludes,
+)
+from qfluentwidgets._rc import RCC_PATH
+
+uiName = "Ghost-Downloader-UI"
+assets = REPO / "app" / "assets"
+resourcesRcc = Path(os.environ.get("GHOST_WIN_RESOURCES_RCC") or (assets / "resources.rcc"))
+datas = [
+    (str(resourcesRcc), "app/assets"),
+    (str(assets / "logo.ico"), "app/assets"),
+    (str(assets / "file_icons" / "*.ico"), "app/assets/file_icons"),
+    (str(RCC_PATH), "qfluentwidgets/_rc"),
+    (str(REPO / "LICENSE"), "."),
+    (str(REPO / "THIRD-PARTY-NOTICES.txt"), "."),
+]
+for licenseName in ("LICENSE.txt", "LICENSE_PYTHON.txt"):
+    licenseFile = Path(sys.base_prefix) / licenseName
+    if licenseFile.is_file():
+        datas.append((str(licenseFile), "licenses/Python"))
+
+for name in (
+    "PyInstaller", "PySide6", "PySide6-Addons", "PySide6-Essentials", "shiboken6",
+    "PySide6-Fluent-Widgets", "PySideSix-Frameless-Window", "pywin32", "loguru",
+    "darkdetect", "colorama", "win32-setctime",
+):
+    package = distribution(name)
+    for file in package.files or ():
+        if not file.parts[0].endswith(".dist-info") or len(file.parts) < 2:
+            continue
+        if file.parts[1].lower().startswith(("license", "copying")):
+            destination = Path("licenses", name, *file.parts[1:-1])
+            datas.append((str(package.locate_file(file)), str(destination)))
+
+_, hiddenImports = findIncludes()
+excludedModules = EXCLUDED_LEGACY_MODULES | BANNED_BACKEND_PACKAGES | {
+    "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.QtQuick", "PySide6.QtQml",
+    "PySide6.QtNetwork", "PySide6.QtDBus", "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
+    "ssl", "_ssl", "_hashlib",
+}
+a = Analysis(
+    [str(REPO / f"{uiName}.py")],
+    pathex=[str(REPO)],
+    datas=datas,
+    hiddenimports=hiddenImports,
+    excludes=sorted(excludedModules),
+)
+
+excludedDlls = {Path(name).name.lower() for name in PLATFORM_EXCLUDED_DLLS["win32"]}
+# Only raster Qt Widgets are used. PyInstaller's general Qt hooks can
+# collect the unrelated Quick/QML rendering stack and Mesa software GL.
+excludedDlls.update({
+    "qt6quick.dll", "qt6qml.dll", "qt6qmlmeta.dll", "qt6qmlmodels.dll",
+    "qt6qmlworkerscript.dll", "qt6opengl.dll", "opengl32sw.dll",
+    "libcrypto-3-x64.dll", "libssl-3-x64.dll",
+    "qt6network.dll", "qt6dbus.dll", "qt6multimedia.dll", "qt6multimediawidgets.dll",
+    "qdirect2d.dll", "qminimal.dll",
+    "qjpeg.dll", "qtiff.dll", "qgif.dll", "qtga.dll", "qwbmp.dll", "qicns.dll",
+    "qopensslbackend.dll", "qcertonlybackend.dll", "qschannelbackend.dll", "qnetworklistmanager.dll",
+    "ucrtbase.dll",
+})
+qtCore = next(Path(src) for dest, src, _ in a.binaries
+              if Path(dest).as_posix().lower() == "pyside6/qt6core.dll")
+
+
+def duplicateCore(entry):
+    dest, src, _ = entry
+    if dest.lower() != "qt6core.dll":
+        return False
+    if qtCore.read_bytes() != Path(src).read_bytes():
+        raise RuntimeError("Conflicting versions of Qt6Core.dll")
+    return True
+
+
+rootCrtDlls = {
+    Path(dest).name.lower()
+    for dest, _, _ in a.binaries
+    if "/" not in Path(dest).as_posix()
+    and Path(dest).name.lower().startswith(("msvcp140", "vcruntime140"))
+}
+
+# Qt uses the inbox Windows ICU, and the PySide6 wheel supplies the Qt libraries.
+condaBin = Path(sys.base_prefix) / "Library" / "bin"
+
+
+def shouldKeepBinary(entry):
+    dest, src, _ = entry
+    destPosix = Path(dest).as_posix().lower()
+    name = Path(dest).name.lower()
+    if name in excludedDlls or "virtualkeyboard" in destPosix:
+        return False
+    if name.startswith(("api-ms-win-crt-", "api-ms-win-core-")):
+        return False
+    if destPosix.startswith(("pyside6/", "shiboken6/")) and name in rootCrtDlls:
+        return False
+    if duplicateCore(entry):
+        return False
+    if Path(src).parent == condaBin and name.startswith(("icu", "qt6")):
+        return False
+    return True
+
+
+a.binaries = [entry for entry in a.binaries if shouldKeepBinary(entry)]
+
+KEEP_QT_TRANSLATIONS = {"qtbase_zh_cn.qm", "qtbase_zh_tw.qm", "qtbase_en.qm"}
+
+
+def shouldKeepData(entry):
+    destPosix = Path(entry[0]).as_posix().lower()
+    if destPosix.startswith("pyside6/translations/") and destPosix.endswith(".qm"):
+        return Path(destPosix).name in KEEP_QT_TRANSLATIONS
+    return True
+
+
+a.datas = [entry for entry in a.datas if shouldKeepData(entry)]
+
+number = tuple(int(part) for part in (BUILD_VERSION.split(".") + ["0"] * 4)[:4])
+versionInfo = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=number, prodvers=number),
+    kids=[
+        StringFileInfo([StringTable("040904B0", [
+            StringStruct("CompanyName", AUTHOR),
+            StringStruct("FileDescription", APP_NAME),
+            StringStruct("FileVersion", BUILD_VERSION),
+            StringStruct("LegalCopyright", f"Copyright (C) {YEAR} {AUTHOR}"),
+            StringStruct("OriginalFilename", f"{uiName}.exe"),
+            StringStruct("ProductName", APP_NAME),
+            StringStruct("ProductVersion", VERSION),
+        ])]),
+        VarFileInfo([VarStruct("Translation", [0x0409, 1200])]),
+    ],
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz, a.scripts, exclude_binaries=True, name=uiName, console=False, upx=False,
+    icon=str(assets / "logo.ico"), version=versionInfo, contents_directory=".",
+)
+# The application and installer resolve app/assets relative to the executable.
+coll = COLLECT(exe, a.binaries, a.datas, upx=False, name=uiName)

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import ctypes
 from ctypes import wintypes
+import hashlib
 import os
 import sys
 import traceback
@@ -18,14 +19,14 @@ def _parseArgs(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def _acquireUiMutex():
+def _acquireUiMutex(name: str):
     if sys.platform != "win32":
         return None
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     ERROR_ALREADY_EXISTS = 183
-    handle = kernel32.CreateMutexW(None, True, r"Local\GhostDownloaderRS.UI")
+    handle = kernel32.CreateMutexW(None, True, name)
     if not handle:
         return None
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
@@ -182,17 +183,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.data_dir:
         os.environ["GHOSTDL_DATA_DIR"] = args.data_dir
 
-    mutex = _acquireUiMutex()
+    from app.rs_bridge.protocol import UI_MUTEX_NAME, defaultPipeName
+
+    pipeName = args.pipe or defaultPipeName()
+    mutexName = UI_MUTEX_NAME
+    if pipeName.casefold() != defaultPipeName().casefold():
+        # An isolated daemon is a separate UI instance. Duplicate launches
+        # for the same pipe must still focus the existing process.
+        tag = hashlib.sha256(pipeName.casefold().encode("utf-8")).hexdigest()[:24]
+        mutexName += "." + tag
+    mutex = _acquireUiMutex(mutexName)
     if mutex is False:
         return 0
 
     try:
         from app.platform.application import Application
-        from app.rs_bridge.protocol import defaultPipeName
 
         setupEnvironment()
         app = Application(sys.argv)
-        pipeName = args.pipe or defaultPipeName()
         session = startUi(app, pipeName, initialRoute=args.route)
         app._rsSession = session  # keep alive for event loop lifetime
         return app.exec()

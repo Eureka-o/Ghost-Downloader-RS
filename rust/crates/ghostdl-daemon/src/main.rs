@@ -1,12 +1,36 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod associations;
+mod clipboard;
 mod browser_ws;
+mod catalog;
+mod cli;
+mod ftp_pack;
+mod ftp_engine;
+mod zip_pack;
+mod media_pack;
+mod ed2k_pack;
+mod torrent_pack;
+mod runtimes;
+mod tool_manager;
+mod network_rules;
+mod notifications;
+mod aria_rpc;
+mod after_queue;
 mod coordinator;
 mod engine;
 mod http;
 mod ipc_server;
+mod link_packs;
 mod providers;
+mod portable;
+static RESTART_REQUESTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+mod outputs;
+mod scheduler;
 mod storage;
+mod tray_menu;
+mod updates;
+mod upgrade;
 mod win32;
 
 #[cfg(test)]
@@ -29,21 +53,45 @@ struct CliArgs {
     silent: bool,
     no_tray: bool,
     shutdown: bool,
+    auto_exit_override: Option<bool>,
+    idle_exit_secs: Option<u64>,
     data_dir: Option<PathBuf>,
     pipe_name: Option<String>,
     urls: Vec<String>,
 }
 
-fn is_http_url(arg: &str) -> bool {
+fn is_download_url(arg: &str) -> bool {
     let lower = arg.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    ["http://","https://","ftp://","ftps://","thunder://","flashget://","qqdl://","arxiv:","ed2k://","magnet:?"].iter().any(|scheme| lower.starts_with(scheme)) || lower.ends_with(".torrent") && torrent_pack::accepts(&lower)
 }
 
-fn parse_cli_args() -> CliArgs {
-    let mut args = std::env::args().skip(1);
+fn parse_cli_args(arguments: Vec<String>) -> Option<CliArgs> {
+    // A handler registered as "exe" "%1" receives exactly one URI. Never
+    // interpret extra arguments in a browser invocation as daemon switches.
+    const SCHEME: &str = "ghostdownloader:";
+    if let Some(uri) = arguments.iter().find(|arg| {
+        arg.get(..SCHEME.len()).is_some_and(|s| s.eq_ignore_ascii_case(SCHEME))
+    }) {
+        if arguments.len() != 1 {
+            return None;
+        }
+        let route = uri.strip_suffix('/').unwrap_or(uri);
+        let silent = route.eq_ignore_ascii_case("ghostdownloader://wake");
+        if !silent && !route.eq_ignore_ascii_case("ghostdownloader://launch") {
+            return None;
+        }
+        return Some(CliArgs {
+            silent, no_tray: false, shutdown: false,
+            auto_exit_override: None, idle_exit_secs: None,
+            data_dir: None, pipe_name: None, urls: Vec::new(),
+        });
+    }
+    let mut args = arguments.into_iter();
     let mut silent = false;
     let mut no_tray = false;
     let mut shutdown = false;
+    let mut auto_exit_override = None;
+    let mut idle_exit_secs = None;
     let mut data_dir = None;
     let mut pipe_name = None;
     let mut urls = Vec::new();
@@ -53,6 +101,13 @@ fn parse_cli_args() -> CliArgs {
             "--silent" | "--tray" => silent = true,
             "--no-tray" => no_tray = true,
             "--shutdown" => shutdown = true,
+            "--auto-exit" => auto_exit_override = Some(true),
+            "--no-auto-exit" => auto_exit_override = Some(false),
+            "--idle-exit-secs" => {
+                if let Some(secs) = args.next().and_then(|v| v.parse::<u64>().ok()) {
+                    idle_exit_secs = Some(secs.clamp(1, 3600));
+                }
+            }
             "--data-dir" => {
                 if let Some(p) = args.next() {
                     data_dir = Some(PathBuf::from(p));
@@ -63,24 +118,57 @@ fn parse_cli_args() -> CliArgs {
                     pipe_name = Some(p);
                 }
             }
-            other if is_http_url(other) => urls.push(other.to_string()),
+            other if is_download_url(other) => urls.push(other.to_string()),
             _ => {}
         }
     }
 
-    CliArgs {
+    Some(CliArgs {
         silent,
         no_tray,
         shutdown,
+        auto_exit_override,
+        idle_exit_secs,
         data_dir,
         pipe_name,
         urls,
+    })
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn extension_wake_is_silent_and_launch_opens_the_window() {
+        for uri in ["ghostdownloader://wake", "GHOSTDOWNLOADER://WAKE/"] {
+            let cli = parse_cli_args(vec![uri.into()]).unwrap();
+            assert!(cli.silent && !cli.shutdown && cli.urls.is_empty());
+        }
+        let launch = parse_cli_args(vec!["ghostdownloader://launch/".into()]).unwrap();
+        assert!(!launch.silent && !launch.shutdown && launch.urls.is_empty());
+        assert!(parse_cli_args(vec!["ghostdownloader://other".into()]).is_none());
+        assert!(parse_cli_args(vec!["ghostdownloader://wake?open=x".into()]).is_none());
+        assert!(parse_cli_args(vec!["ghostdownloader://wake".into(), "--shutdown".into()]).is_none());
+        assert!(parse_cli_args(vec!["ghostdownloader://wake".into(), "--auto-exit".into()]).is_none());
+        let manual = parse_cli_args(vec!["--silent".into(), "https://example.invalid/a".into()]).unwrap();
+        assert!(manual.silent && manual.urls.len() == 1);
+        let auto = parse_cli_args(vec![
+            "--silent".into(), "--no-tray".into(), "--auto-exit".into(), "--idle-exit-secs".into(), "5".into(),
+        ]).unwrap();
+        assert!(auto.silent && auto.no_tray && auto.auto_exit_override == Some(true) && auto.idle_exit_secs == Some(5));
+        let no_auto = parse_cli_args(vec!["--no-auto-exit".into(), "--idle-exit-secs".into(), "0".into()]).unwrap();
+        assert_eq!(no_auto.auto_exit_override, Some(false));
+        assert_eq!(no_auto.idle_exit_secs, Some(1));
     }
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // Mio allocates and clears a Windows completion buffer sized for this batch.
+        // A full batch leaves further completions queued for the next poll.
+        .max_io_events_per_tick(256)
         .max_blocking_threads(4)
         .thread_keep_alive(Duration::from_secs(10))
         .build()
@@ -140,8 +228,25 @@ async fn send_launcher_command(pipe_name: &str, command: IpcClientMsg) {
 }
 
 fn main() {
-    let cli = parse_cli_args();
+    use associations::AssociationInvocation;
+    let raw=std::env::args_os().skip(1).collect::<Vec<_>>();
+    let associated=associations::parse_invocation(&raw);
+    let cli=match &associated{
+        Some(Err(_))=>return,
+        Some(Ok(source))=>{
+            let urls=if let AssociationInvocation::Open(source)=source{vec![source.as_str().to_string()]}else{Vec::new()};
+            CliArgs{silent:!matches!(source,AssociationInvocation::Launch),no_tray:false,shutdown:false,auto_exit_override:None,idle_exit_secs:None,data_dir:None,pipe_name:None,urls}
+        }
+        None=>{
+            let Ok(args)=raw.into_iter().map(|s|s.into_string()).collect::<Result<Vec<_>,_>>() else{return};
+            if let Some(code)=cli::dispatch(&args){std::process::exit(code);}
+            let Some(args)=parse_cli_args(args)else{return};
+            args
+        }
+    };
     let isolated_mode = cli.data_dir.is_some() || cli.pipe_name.is_some();
+    let allow_auto_exit = cli.auto_exit_override.unwrap_or(!isolated_mode);
+    let idle_exit_delay = Duration::from_secs(cli.idle_exit_secs.unwrap_or(15));
     let pipe_name = cli.pipe_name.unwrap_or_else(default_ipc_pipe_name);
     let data_dir = cli.data_dir.unwrap_or_else(storage::Storage::default_data_dir);
 
@@ -190,6 +295,8 @@ fn main() {
         None
     };
     let startup_urls = cli.urls;
+    // The receiving coordinator validates local sources again before creating a draft.
+    drop(associated);
     let shutdown = CancellationToken::new();
 
     if cli.no_tray {
@@ -203,8 +310,10 @@ fn main() {
         let opts = CoordinatorOptions {
             data_dir,
             pipe_name,
-            enable_ui_launch: false,
+            enable_ui_launch: !isolated_mode,
             enable_autostart_sync: !isolated_mode,
+            allow_auto_exit,
+            idle_exit_delay,
             ws_port_override: None,
             startup_route,
             startup_urls,
@@ -234,6 +343,8 @@ fn main() {
             pipe_name,
             enable_ui_launch: true,
             enable_autostart_sync: !isolated_mode,
+            allow_auto_exit,
+            idle_exit_delay,
             ws_port_override: None,
             startup_route,
             startup_urls,
@@ -247,5 +358,10 @@ fn main() {
 
     let _ = win32::run_tray_loop(tray_tx, tray_handle);
     shutdown.cancel();
-    let _ = bg.join();
+    let normal_exit = bg.join().is_ok();
+    drop(_instance_guard);
+    if normal_exit && !isolated_mode && RESTART_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+        && let Ok(exe)=std::env::current_exe(){
+        let _=std::process::Command::new(exe).spawn();
+    }
 }

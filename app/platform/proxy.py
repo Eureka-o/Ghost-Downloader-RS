@@ -1,10 +1,31 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
-from urllib.request import getproxies_environment
 
 from loguru import logger
+
+
+def _getProxiesEnvironment() -> dict[str, str]:
+    # Mirrors urllib.request.getproxies_environment without pulling in urllib.request/ssl.
+    proxies: dict[str, str] = {}
+    entries: list[tuple[str, str, str]] = []
+    for name, value in os.environ.items():
+        if len(name) > 5 and name[-6] == "_" and name[-5:].lower() == "proxy":
+            key = name[:-6].lower()
+            entries.append((name, value, key))
+            if value:
+                proxies[key] = value
+    if "REQUEST_METHOD" in os.environ:
+        proxies.pop("http", None)
+    for name, value, key in entries:
+        if name[-6:] == "_proxy":
+            if value:
+                proxies[key] = value
+            else:
+                proxies.pop(key, None)
+    return proxies
 
 # Windows 的 https=host:port 是 HTTP CONNECT 代理，未指定版本的系统 SOCKS 默认由代理端解析 DNS
 PROXY_KEYS = (("http", "http"), ("https", "http"), ("all", "http"), ("socks", "socks5h"))
@@ -27,7 +48,7 @@ def parseWindowsProxyServer(raw: str) -> dict[str, str]:
 
 
 def loadSystemProxies() -> tuple[str, ...]:
-    raw = getproxies_environment()
+    raw = _getProxiesEnvironment()
     # getproxies_environment 会把 NO_PROXY 放入 raw["no"]，不能直接判断 bool(raw)
     if not any(raw.get(key, "").strip() for key, _ in PROXY_KEYS):
         raw = {}

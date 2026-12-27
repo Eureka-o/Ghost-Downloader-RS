@@ -1,0 +1,37 @@
+Ghost Downloader RS v0.2.1 使用说明
+Windows x64 · 支持 Windows 10 或 11
+
+安装与目录
+
+1. 若先前安装或运行了旧版 Ghost Downloader，请先暂停或完成下载并从系统托盘退出，避免浏览器扩展连接到旧实例。
+2. 运行 Ghost-Downloader-RS-v0.2.1-Windows-x64-Setup.exe。默认安装目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。
+3. 安装组件默认勾选“允许浏览器扩展唤醒 Ghost Downloader RS”，注册 ghostdownloader:// 协议关联，便于浏览器扩展在后台退出后重新唤醒本程序。若仅需免安装解压，可勾选“仅解压程序（不建快捷方式、不改协议关联）”，或使用命令行参数 /PORTABLE。
+4. 默认下载保存路径自动读取 Windows 系统“下载”文件夹（含自定义迁移目录），默认用户数据目录为 %LOCALAPPDATA%\GhostDownloaderRS。
+
+托盘、界面与空闲退出
+
+• Ghost-Downloader-RS.exe 为常驻 Rust 后台进程，提供原生 Fluent 风格系统托盘菜单。命令行 Ghost-Downloader-RS.exe --silent 可直接静默启动到托盘。
+• PySide6 Fluent 界面（Ghost-Downloader-UI.exe）按需启动。关闭主窗口选择“继续在后台运行”后界面进程退出，仅保留后台进程驻留内存。
+• 可在“设置 → 个性化 → 显示系统托盘图标”中隐藏或恢复系统托盘图标。隐藏后再次启动主程序即可打开界面。
+• 启用空闲自动退出时，在无下载任务、无已打开界面且无活动外部连接并超过空闲阈值后，后台进程按 MagicDeck 空闲策略自动退出；后续可通过开始菜单或浏览器扩展协议唤醒。
+
+浏览器扩展与设置
+
+• 兼容官方浏览器扩展 3.0.2（WebSocket v2，候选端口 14370/24370/34370/44370/38370）。发起连接后在确认框中允许配对即可。
+• 收到外部任务默认直接由后台开始下载（不拉起界面进程）；也可在“设置 → 浏览器扩展 → 收到外部任务时”切换为“弹窗确认后再下载”。
+• “设置 → 浏览器扩展 → 允许浏览器扩展唤醒”支持通过后台进程动态注册或取消 ghostdownloader:// 协议关联。
+• “设置 → Aria2 RPC 兼容”支持配置监听端口、令牌和启用状态，与后台 RPC 服务同步。
+• “设置 → 应用”支持配置通知方式（弹窗、系统通知、关闭）、下载完成提示音、剪贴板监听与复制链接后询问，并可在用户模式与 Portable 模式之间切换并迁移数据。
+
+下载与恢复
+
+• HTTP/HTTPS 多连接下载按偏移直接写入目标目录内的单个 .ghostdl.part 文件，.ghostdl.ghd 保存断点进度，完成后同目录重命名，无需分片合并。
+• 暂停后保留 .ghostdl.part 与 .ghostdl.ghd 可继续续传；若服务端内容变化、长度未知或手动重新下载，则需要重新传输。
+• 内置 GitHub 21 个镜像与 Hugging Face 镜像加速，访问令牌通过 Windows DPAPI 加密存储，不写入明文配置文件。
+• 包含敏感请求头或查询参数的任务及草稿受 Windows 当前账户保护，切换账户或设备后可能无法恢复。
+
+卸载与协议恢复
+
+• 通过 Windows“已安装的应用”或安装目录内的 Uninstall.exe 卸载。
+• 卸载时会移除未修改的快捷方式与开机启动项；若 ghostdownloader:// 关联仍指向本程序，会尝试恢复安装前的关联设置。
+• 卸载默认保留已下载文件以及 %LOCALAPPDATA%\GhostDownloaderRS 下的任务和配置。

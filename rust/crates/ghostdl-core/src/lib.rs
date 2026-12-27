@@ -1,12 +1,19 @@
 pub mod browser;
+pub mod category;
 pub mod config;
 pub mod filename;
 pub mod format;
+pub mod language;
+pub mod network_rules;
 pub mod ipc;
 pub mod segment;
+pub mod site;
 pub mod task;
+pub mod tools;
+pub mod template;
+pub mod upgrade;
 
-pub const APP_NAME: &str = "Ghost-Downloader-RS";
+pub const APP_NAME: &str = "Ghost Downloader RS";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
 pub const BROWSER_PROTOCOL_VERSION: u16 = 2;

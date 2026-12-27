@@ -5,13 +5,14 @@ import concurrent.futures
 import gc
 from typing import Any
 
-from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QPixmapCache, QShortcut
 from PySide6.QtWidgets import QApplication, QWidget
 from loguru import logger
 from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
 
 from app.config.cfg import cfg
+from app.config.constants import APP_NAME
 from app.platform.desktop import raiseWindow
 from app.rs_bridge.browser_service import RsBrowserService, RsPairRequest
 from app.rs_bridge.config_bridge import ConfigBridge
@@ -44,6 +45,7 @@ class RsAppSession(QObject):
     ) -> None:
         super().__init__(application)
         self._app = application
+        self._app.setApplicationDisplayName(APP_NAME)
         self._ipc = ipc
         self._taskService = taskService
         self._featureService = featureService
@@ -70,6 +72,10 @@ class RsAppSession(QObject):
     @property
     def window(self):
         return self._window
+
+    @property
+    def isExiting(self) -> bool:
+        return self._exiting
 
     def start(self) -> None:
         self._ipc.start()
@@ -135,7 +141,7 @@ class RsAppSession(QObject):
             state.get("activeCount"),
         )
         self._browserService.applyListenState(state.get("listenState"))
-        self._browserService.applyPairRequest(state.get("pendingPair"))
+        self._applyPairRequest(state.get("pendingPair"))
         self._browserService.applyDrafts(list(state.get("drafts") or []), emitNew=False)
 
         for pending in state.get("pendingRoutes") or []:
@@ -154,9 +160,7 @@ class RsAppSession(QObject):
                 data.get("activeCount"),
             )
         elif msgType == "PairRequestChanged":
-            self._browserService.applyPairRequest(data if isinstance(data, dict) else None)
-            if data is None and self._pairDialog is not None:
-                self._pairDialog.reject()
+            self._applyPairRequest(data if isinstance(data, dict) else None)
         elif msgType == "DraftsChanged" and isinstance(data, list):
             self._browserService.applyDrafts(data, emitNew=False)
         elif msgType == "ListenStateChanged" and isinstance(data, dict):
@@ -182,7 +186,7 @@ class RsAppSession(QObject):
             "warning": InfoBar.warning,
             "error": InfoBar.error,
         }.get(level, InfoBar.info)
-        factory("Ghost-Downloader-RS", message, duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self._window)
+        factory(APP_NAME, message, duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self._window)
 
     # ── Route Handling ───────────────────────────────────────────────────
 
@@ -217,8 +221,8 @@ class RsAppSession(QObject):
             host.resize(800, 600)
             self._standaloneHost = host
         draft = RsTaskDraft(self._runner, self._featureService, self._taskService.add, ipc=self._ipc)
-        dialog = TaskDraftDialog(draft, self._featureService, self._categoryService, parent=self._standaloneHost)
-        draft.confirmationFinished.connect(lambda _ok: QTimer.singleShot(0, self, self._onStandaloneDraftClosed))
+        dialog = TaskDraftDialog(draft, self._featureService, self._categoryService,
+                                 parent=self._standaloneHost, isRemote=True)
         dialog.finished.connect(lambda *_: QTimer.singleShot(0, self, self._onStandaloneDraftClosed))
         self._standaloneDraft = draft
         self._standaloneDraftDialog = dialog
@@ -240,7 +244,8 @@ class RsAppSession(QObject):
         if self._standaloneDraft.hasActiveDraftId(draftId):
             return
         # Serialize drafts that share the same URL because draft items are keyed by URL.
-        if self._standaloneDraft.itemByUrl(task.url) is not None:
+        existing = self._standaloneDraft.taskByUrl(task.url)
+        if existing is not None and existing.draftId:
             if draftId not in self._queuedDraftIds:
                 self._queuedDraftIds.append(draftId)
             return
@@ -257,36 +262,44 @@ class RsAppSession(QObject):
                 return
         self._maybeAutoExitTempUi()
 
-    def _presentPairRequest(self, requestId: str) -> None:
+    def _applyPairRequest(self, raw: dict[str, Any] | None) -> None:
+        previous = self._browserService.pendingPair
+        self._browserService.applyPairRequest(raw)
         req = self._browserService.pendingPair
-        if req is None or req.requestId != requestId:
-            return
-        if self._window is not None and self._window.isVisible():
-            self._window.onPairRequested(req, activate=False)
+        if self._pairDialog is not None and (req is None or previous is None or previous.handle != req.handle):
+            self._pairDialog.reject()
+
+    def _presentPairRequest(self, handle: str) -> None:
+        req = self._browserService.pendingPair
+        if req is None or req.handle != handle or self._pairDialog is not None:
             return
         self._showNonActivatingPairDialog(req)
 
     def _showNonActivatingPairDialog(self, req: RsPairRequest) -> None:
-        if self._pairDialog is not None:
-            self._pairDialog.reject()
-        content = self.tr(
-            "浏览器扩展正在请求连接到 Ghost-Downloader-RS。\n\n"
+        content = QCoreApplication.translate(
+            "MainWindow",
+            "浏览器扩展正在请求连接到 Ghost Downloader。\n\n"
             "来源: {0}\n扩展版本: {1}\n\n"
             "仅在你刚刚点击扩展里的\"自动配对\"时允许。"
-        ).format(req.peerAddress, req.extensionVersion or self.tr("未知"))
+        ).replace("Ghost Downloader", APP_NAME)
+        content = content.format(
+            req.peerAddress, req.extensionVersion or QCoreApplication.translate("MainWindow", "未知"),
+        )
 
-        dialog = Dialog(self.tr("浏览器扩展配对请求"), content, None)
+        dialog = Dialog(QCoreApplication.translate("MainWindow", "浏览器扩展配对请求"), content, None)
         dialog.setTitleBarVisible(False)
         dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        dialog.yesButton.setText(self.tr("允许配对"))
-        dialog.cancelButton.setText(self.tr("拒绝"))
+        dialog.yesButton.setText(QCoreApplication.translate("MainWindow", "允许配对"))
+        dialog.cancelButton.setText(QCoreApplication.translate("MainWindow", "拒绝"))
         dialog.contentLabel.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         def onAccepted() -> None:
             self._browserService.approvePair(req.requestId)
 
         def onRejected() -> None:
-            self._browserService.rejectPair(req.requestId)
+            pending = self._browserService.pendingPair
+            if pending is not None and pending.handle == req.handle:
+                self._browserService.rejectPair(req.requestId)
 
         def onFinished(_code: int) -> None:
             if self._pairDialog is dialog:

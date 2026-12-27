@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import struct
 import sys
 import time
@@ -11,6 +12,11 @@ from app.rs_bridge.protocol import (
     FrameDecoder,
     MAX_IPC_FRAME_BYTES,
     ProtocolError,
+    cmdAssociations,
+    cmdConfigureRpc,
+    cmdRpcStatus,
+    cmdStorageStatus,
+    cmdSwitchStorage,
     defaultPipeName,
     encodeFrame,
 )
@@ -57,6 +63,30 @@ def test_encode_frame_omits_data_for_unit_variants():
     length = struct.unpack_from("<I", raw, 0)[0]
     assert length == len(raw) - 4
     assert b'"data"' not in raw
+
+
+def test_new_parity_command_builders():
+    def decode(cmd_tuple):
+        cmd, data = cmd_tuple
+        raw = encodeFrame(1, cmd, data)
+        return json.loads(raw[4:].decode("utf-8"))["command"]
+
+    assert decode(cmdAssociations()) == {"type": "Associations", "data": {"change": None}}
+    assert decode(cmdAssociations(("app", True))) == {"type": "Associations", "data": {"change": ["app", True]}}
+    assert decode(cmdStorageStatus()) == {"type": "StorageStatus"}
+    assert decode(cmdSwitchStorage(True, False)) == {
+        "type": "SwitchStorage",
+        "data": {"portable": True, "migrate": False},
+    }
+    assert decode(cmdRpcStatus()) == {"type": "RpcStatus"}
+    assert decode(cmdConfigureRpc(True, 16800, "sec")) == {
+        "type": "ConfigureRpc",
+        "data": {"enabled": True, "port": 16800, "secret": "sec"},
+    }
+    assert decode(cmdConfigureRpc(False, 16801, None)) == {
+        "type": "ConfigureRpc",
+        "data": {"enabled": False, "port": 16801, "secret": None},
+    }
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Named Pipe only")
