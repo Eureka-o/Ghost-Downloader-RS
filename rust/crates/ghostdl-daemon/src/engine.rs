@@ -430,6 +430,9 @@ impl TransferFiles {
         state.category_change=Some(record.options.category_id.clone());
         Ok(())
     }
+    pub fn category_override(&self)->Option<Option<String>>{
+        self.0.lock().unwrap().category_change.clone()
+    }
     pub fn remember_login(&self, login:Option<ghostdl_core::task::FtpLogin>) {
         self.0.lock().unwrap().ftp_login=login;
     }
@@ -656,6 +659,12 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
         if ctx.config.categories.enabled && ctx.record.options.auto_directory
             && !ctx.record.has_explicit_name && !ctx.record.output_owned && resumed_segments.is_none()
             && !ctx.record.partial_path.exists() && !ctx.record.progress_path.exists(){
+            if ctx.record.options.category_id.is_none()
+                && ctx.files.category_override().is_none()
+                && let Some(matched) = ctx.config.categories.match_extension(&desired_name)
+            {
+                ctx.record.options.category_id = Some(matched.category_id.clone());
+            }
             let folder=ctx.config.categories.output(&ctx.config.download_folder, &desired_name);
             if folder!=ctx.record.output_folder{
                 if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err(){

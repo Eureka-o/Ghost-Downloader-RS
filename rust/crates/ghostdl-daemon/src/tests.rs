@@ -1923,6 +1923,7 @@ async fn failed_confirm_draft_preserves_draft_on_disk() {
             auto_start: false,
             conflict_policy: Some(ConflictPolicy::Skip),
             headers: None,
+            category_id: None,
         },
     )
     .await;
@@ -1945,6 +1946,7 @@ async fn failed_confirm_draft_preserves_draft_on_disk() {
             auto_start: false,
             conflict_policy: Some(ConflictPolicy::Rename),
             headers: Some(hdrs.clone()),
+            category_id: None,
         },
     )
     .await;

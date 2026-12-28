@@ -57,6 +57,87 @@ _NOTICE_MODE_TO_STYLE: dict[str, NoticeStyle] = {
     "off": NoticeStyle.OFF,
 }
 _NOTICE_STYLE_TO_MODE: dict[NoticeStyle, str] = {v: k for k, v in _NOTICE_MODE_TO_STYLE.items()}
+_RUST_MAX_HEADER_PRESETS = 32
+_RUST_MAX_PRESET_NAME_BYTES = 96
+_RUST_MAX_HEADER_VALUE_BYTES = 512
+_RUST_PRESET_HEADERS = frozenset({
+    "accept",
+    "accept-language",
+    "cache-control",
+    "dnt",
+    "pragma",
+    "sec-gpc",
+    "user-agent",
+})
+_RUST_LANG_TO_QT: dict[str, str] = {
+    "auto": "Auto",
+    "zh-CN": "zh_CN",
+    "en": "en_US",
+}
+
+
+def _qtLangToRust(lang: str) -> str:
+    raw = str(lang or "Auto").strip()
+    if raw in ("", "Auto", "auto"):
+        return "auto"
+    if raw.lower().startswith("zh") or raw == "yue_HK":
+        return "zh-CN"
+    return "en"
+
+
+def _truncateUtf8(text: str, maxBytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= maxBytes:
+        return text
+    return encoded[:maxBytes].decode("utf-8", errors="ignore").strip()
+
+
+def _sanitizeHeaderPresets(
+    presets: list[dict[str, Any]],
+    currentIndex: int,
+    existingPresets: list[dict[str, Any]] | None = None,
+    sitePresets: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    sanitized: list[dict[str, Any]] = []
+    seenNames: set[str] = set()
+    activeName: str | None = None
+    for idx, item in enumerate(presets):
+        if len(sanitized) >= _RUST_MAX_HEADER_PRESETS or not isinstance(item, dict):
+            continue
+        rawName = "".join(ch for ch in str(item.get("name") or "") if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+        name = _truncateUtf8(rawName, _RUST_MAX_PRESET_NAME_BYTES)
+        if not name or name.lower() in seenNames:
+            continue
+        headers: dict[str, str] = {}
+        rawHeaders = item.get("headers")
+        if isinstance(rawHeaders, dict):
+            for key, val in rawHeaders.items():
+                lowerKey = str(key).strip().lower()
+                if lowerKey not in _RUST_PRESET_HEADERS or lowerKey in headers:
+                    continue
+                valStr = str(val).strip()
+                if (
+                    not valStr
+                    or len(valStr.encode("utf-8")) > _RUST_MAX_HEADER_VALUE_BYTES
+                    or not all(0x20 <= ord(ch) <= 0x7E for ch in valStr)
+                ):
+                    continue
+                headers[lowerKey] = valStr
+        sanitized.append({"name": name, "headers": headers})
+        seenNames.add(name.lower())
+        if idx == currentIndex:
+            activeName = name
+    # Keep presets still referenced by sitePresets so SaveConfig never fails UnknownHeaderPreset.
+    if sitePresets and existingPresets:
+        byLower = {str(p.get("name") or "").lower(): p for p in existingPresets if isinstance(p, dict)}
+        for site in sitePresets:
+            if len(sanitized) >= _RUST_MAX_HEADER_PRESETS or not isinstance(site, dict):
+                continue
+            ref = str(site.get("headerPreset") or "")
+            if ref and ref.lower() not in seenNames and ref.lower() in byLower:
+                sanitized.append(copy.deepcopy(byLower[ref.lower()]))
+                seenNames.add(ref.lower())
+    return sanitized, activeName
 
 
 def _getNested(data: dict[str, Any], path: tuple[str, ...], default: Any = None) -> Any:
@@ -95,12 +176,14 @@ class ConfigBridge(QObject):
         cfgObj,
         *,
         onPairToken=None,
+        onCategoriesRemote=None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._ipc = ipc
         self._cfg = cfgObj
         self._onPairToken = onPairToken
+        self._onCategoriesRemote = onCategoriesRemote
 
         self._applyingRemote = False
         self._configRevision = 0
@@ -157,6 +240,14 @@ class ConfigBridge(QObject):
             ("hfMirror", c.hfMirror),
             ("hfCustomMirror", c.hfCustomMirror),
             ("hfAllowTokenOnMirror", c.hfAllowTokenOnMirror),
+            ("isCategoryEnabled", c.isCategoryEnabled),
+            ("categoryRules", c.categoryRules),
+            ("shouldPreserveLastModified", c.shouldPreserveLastModified),
+            ("shouldRemoveMissingTasks", c.shouldRemoveMissingTasks),
+            ("shouldUseLastFolder", c.shouldUseLastFolder),
+            ("language", c.language),
+            ("headersPresets", c.headersPresets),
+            ("currentHeadersPreset", c.currentHeadersPreset),
         ]
         if hasattr(c, "shouldShowTrayIcon"):
             mappings.append(("shouldShowTrayIcon", c.shouldShowTrayIcon))
@@ -225,6 +316,45 @@ class ConfigBridge(QObject):
                 c.set(c.isClipboardRequestEnabled, bool(config["clipboardInspect"]), save=False)
             if "theme" in config:
                 c.set(c.themeMode, themeToQt(config.get("theme")), save=False)
+            if "preserveModified" in config:
+                c.set(c.shouldPreserveLastModified, bool(config["preserveModified"]), save=False)
+            if "cleanMissing" in config:
+                c.set(c.shouldRemoveMissingTasks, bool(config["cleanMissing"]), save=False)
+            if "reuseFolder" in config:
+                c.set(c.shouldUseLastFolder, bool(config["reuseFolder"]), save=False)
+            if "language" in config:
+                remoteLang = str(config["language"])
+                mapped = _RUST_LANG_TO_QT.get(remoteLang)
+                if mapped is not None and (c.language.value == "Auto" or _qtLangToRust(c.language.value) != remoteLang):
+                    c.set(c.language, mapped, save=False)
+
+            categories = config.get("categories")
+            if isinstance(categories, dict):
+                if "enabled" in categories:
+                    c.set(c.isCategoryEnabled, bool(categories["enabled"]), save=False)
+                if "rules" in categories and isinstance(categories["rules"], list):
+                    if self._onCategoriesRemote is not None:
+                        self._onCategoriesRemote(copy.deepcopy(categories["rules"]))
+                    else:
+                        c.set(c.categoryRules, copy.deepcopy(categories["rules"]), save=False)
+
+            network = config.get("network")
+            if isinstance(network, dict):
+                remotePresets = network.get("headerPresets")
+                if isinstance(remotePresets, list) and remotePresets:
+                    validPresets = [
+                        {"name": str(p["name"]), "headers": {str(k): str(v) for k, v in (p.get("headers") or {}).items()}}
+                        for p in remotePresets
+                        if isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("headers"), dict)
+                    ]
+                    if validPresets:
+                        c.set(c.headersPresets, validPresets, save=False)
+                        activeName = str(network.get("activeHeaderPreset") or "")
+                        activeIdx = next(
+                            (i for i, p in enumerate(validPresets) if p["name"].lower() == activeName.lower()),
+                            0,
+                        )
+                        c.set(c.currentHeadersPreset, activeIdx, save=False)
 
             browser = config.get("browser") or {}
             if "enabled" in browser:
@@ -361,6 +491,31 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("huggingface", "customMirror"), text or None)
             elif field == "hfAllowTokenOnMirror":
                 _setNested(merged, ("huggingface", "allowTokenOnMirror"), bool(value))
+            elif field == "isCategoryEnabled":
+                _setNested(merged, ("categories", "enabled"), bool(value))
+            elif field == "categoryRules":
+                _setNested(merged, ("categories", "rules"), copy.deepcopy(list(value or [])))
+            elif field == "shouldPreserveLastModified":
+                merged["preserveModified"] = bool(value)
+            elif field == "shouldRemoveMissingTasks":
+                merged["cleanMissing"] = bool(value)
+            elif field == "shouldUseLastFolder":
+                merged["reuseFolder"] = bool(value)
+            elif field == "language":
+                merged["language"] = _qtLangToRust(str(value))
+        if "headersPresets" in patch or "currentHeadersPreset" in patch:
+            presets = list(patch.get("headersPresets", self._cfg.headersPresets.value) or [])
+            rawIdx = int(patch.get("currentHeadersPreset", self._cfg.currentHeadersPreset.value) or 0)
+            currentIdx = min(rawIdx, len(presets) - 1) if presets else 0
+            existingNet = merged.get("network") if isinstance(merged.get("network"), dict) else {}
+            sanitized, activeName = _sanitizeHeaderPresets(
+                presets,
+                currentIdx,
+                existingPresets=existingNet.get("headerPresets") if isinstance(existingNet.get("headerPresets"), list) else None,
+                sitePresets=existingNet.get("sitePresets") if isinstance(existingNet.get("sitePresets"), list) else None,
+            )
+            _setNested(merged, ("network", "headerPresets"), sanitized)
+            _setNested(merged, ("network", "activeHeaderPreset"), activeName)
         if any(field in patch for field in _WORKER_FIELDS):
             merged.update(self._normalizeWorkers(merged))
         return merged

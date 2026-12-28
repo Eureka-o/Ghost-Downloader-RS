@@ -1,29 +1,11 @@
 from __future__ import annotations
 
+from app.rs_bridge.category_service import RsCategoryService
 from app.services.port_listener import ListenState, ListenStatus
 from app.signal import Signal
 
 
-class RsCategoryService:
-    categoriesChanged = Signal()
-
-    def categories(self) -> list:
-        return []
-
-    def categoryById(self, categoryId):
-        return None
-
-    def categoryOf(self, task) -> str:
-        return ""
-
-    def matchByName(self, filename) -> str:
-        return ""
-
-    def folderOf(self, categoryId):
-        return None
-
-    def outputFolderOf(self, task):
-        return None, task.outputFolder
+__all__ = ["RsAria2Stub", "RsCategoryService", "RsUpdateStub"]
 
 
 class RsAria2Stub:

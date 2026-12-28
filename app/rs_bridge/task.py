@@ -96,6 +96,8 @@ class RsTask:
             self.rawStatus,
             self.generation,
             self.canPause,
+            self.category,
+            self.canEdit,
             str(self.lastError) if self.lastError else "",
         )
 
@@ -139,7 +141,13 @@ class RsTask:
         self.generation = newGeneration
 
         self.supportsRange = bool(summary.get("supportsRange", True))
+        self.category = str(summary.get("categoryId") or "")
         self.canPause = False if self.isTransitioning else bool(summary.get("canPause", False))
+        self.canEdit = (
+            not self.isTransitioning
+            and self.status != TaskStatus.COMPLETED
+            and self.provider in ("direct", "github", "hugging_face")
+        )
         self.canOpenFile = bool(summary.get("canOpenFile", self.status == TaskStatus.COMPLETED))
         self.canOpenFolder = bool(summary.get("canOpenFolder", True))
         self.createdAt = int(summary.get("createdAt") or self.createdAt or 0)
@@ -160,6 +168,8 @@ class RsTask:
             self.rawStatus,
             self.generation,
             self.canPause,
+            self.category,
+            self.canEdit,
             str(self.lastError) if self.lastError else "",
         )
         return curMeta != prevMeta

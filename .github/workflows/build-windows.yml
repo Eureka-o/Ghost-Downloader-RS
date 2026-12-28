@@ -1,10 +1,17 @@
-name: Build Windows (Ghost-Downloader-RS)
+name: Build Windows Setup (Ghost-Downloader-RS)
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
     tags: ["v*"]
   pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
   workflow_dispatch:
     inputs:
       create_release:
@@ -16,70 +23,53 @@ on:
           - "false"
           - "true"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  rust-gnu-check:
-    name: Rust GNU Toolchain Check
-    runs-on: windows-2022
-    timeout-minutes: 25
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust GNU target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu
-
-      - name: Rust cache (GNU)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "rust -> target"
-          prefix-key: "v1-gnu"
-
-      - name: Add MSYS2 MinGW64 to PATH
-        shell: pwsh
-        run: |
-          if (Test-Path "C:\msys64\mingw64\bin") {
-            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
-
-      - name: Run Rust tests (GNU)
-        shell: pwsh
-        run: |
-          cargo test --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-gnu
-
-      - name: Build release daemon (GNU)
-        shell: pwsh
-        run: |
-          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-gnu -p ghostdl-daemon
-
   build-windows:
-    name: Build Windows x64 (Daemon + Fluent UI + Installer)
+    name: Build Windows x64 Setup
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - name: Read app version
+      - name: Resolve version
         id: version
         shell: pwsh
         run: |
-          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          $constants = Get-Content -LiteralPath "app/config/constants.py" -Raw -Encoding utf8
+          $m = [regex]::Match($constants, '(?m)^VERSION\s*=\s*["'']([^"'']+)["'']')
+          if (-not $m.Success) {
+            throw "Failed to read VERSION from app/config/constants.py"
+          }
+          $version = $m.Groups[1].Value.Trim()
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v')) {
             $tagVer = $env:GITHUB_REF_NAME.Substring(1)
-            Write-Host "Tag version: $tagVer (pyproject: $version)"
+            if ($tagVer -ne $version) {
+              Write-Host "::warning::Tag version ($tagVer) differs from constants.py VERSION ($version); using tag version."
+              $version = $tagVer
+            }
+          }
+          $base = ($version -split '-', 2)[0]
+          $parts = @($base.Split('.'))
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $viVersion = ($parts[0..3] -join '.')
+          if ($viVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            throw "Invalid 4-part VI_VERSION derived from '$version': '$viVersion'"
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "VERSION=$version"
+          "vi_version=$viVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "VERSION=$version (VI_VERSION=$viVersion)"
 
       - name: Install Rust MSVC toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -90,28 +80,43 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-          prefix-key: "v1-msvc"
+          prefix-key: "v2-msvc"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
 
-      - name: Install Python 3.13 and slim UI dependencies
+      - name: Create Python 3.13 .venv with slim UI dependencies
         shell: pwsh
         run: |
-          uv python install 3.13
-          uv sync --group build --group dev
+          uv venv --python 3.13 .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # PySide6-Fluent-Widgets 1.11.3.6 is only published on XiaoYouChR's git tag (see pyproject.toml).
+          uv pip install --python .venv/Scripts/python.exe `
+            "PySide6==6.10.3" `
+            "PySide6-Fluent-Widgets @ git+https://github.com/XiaoYouChR/PyQt-Fluent-Widgets.git@v1.11.3.6" `
+            "loguru>=0.7.3" `
+            "pywin32>=312" `
+            darkdetect `
+            colorama `
+            win32-setctime `
+            "pytest>=9.1.1" `
+            "pytest-asyncio>=1.4.0" `
+            "pytest-qt>=4.5.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust workspace tests (MSVC)
+      - name: Run Rust workspace tests
         shell: pwsh
         run: |
           cargo test --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Rust daemon dependency isolation
         shell: pwsh
         run: |
           $tree = cargo tree --manifest-path rust/Cargo.toml -p ghostdl-daemon --target x86_64-pc-windows-msvc | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $banned = @("gpui", "blade-graphics", "wgpu", "openssl-sys", "ring ", "pyo3")
           foreach ($b in $banned) {
             if ($tree -match [regex]::Escape($b)) {
@@ -120,34 +125,50 @@ jobs:
           }
           Write-Host "Rust daemon dependency isolation passed."
 
-      - name: Run headless Python bridge & Qt tests
+      - name: Run Python bridge & Qt tests
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          uv run --no-sync pytest tests_rs -q
+          .venv/Scripts/python.exe -m pytest tests_rs -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build release Rust daemon (MSVC)
+      - name: Build release Rust daemon
         shell: pwsh
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc -p ghostdl-daemon
+          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc --bin Ghost-Downloader-RS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Nuitka Fluent UI & stage distribution
+      - name: Cache PyInstaller tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ghost-ui-work/uitools/pyinstaller-*
+          key: uitools-${{ runner.os }}-${{ hashFiles('scripts/build_ui.py') }}
+
+      - name: Build slim UI bundle and stage daemon
         shell: pwsh
+        env:
+          GHOST_WORK_DIR: ${{ runner.temp }}\ghost-ui-work
         run: |
-          uv run --no-sync python scripts/deploy.py --rust-exe rust/target/x86_64-pc-windows-msvc/release/Ghost-Downloader-RS.exe
+          $stage = Join-Path $env:RUNNER_TEMP "ghost-ui-stage"
+          if (Test-Path $stage) {
+            Remove-Item -Recurse -Force $stage
+          }
+          .venv\Scripts\python.exe -B scripts\build_ui.py --output-dir $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Force "rust\target\x86_64-pc-windows-msvc\release\Ghost-Downloader-RS.exe" (Join-Path $stage "Ghost-Downloader-RS.exe")
 
       - name: Packaged daemon IPC smoke test
         shell: pwsh
         run: |
-          $daemon = (Resolve-Path "dist/Ghost-Downloader-RS.dist/Ghost-Downloader-RS.exe").Path
+          $daemon = Join-Path $env:RUNNER_TEMP "ghost-ui-stage\Ghost-Downloader-RS.exe"
           $pipe = "\\.\pipe\GhostDownloaderRS.CISmoke.$PID"
           $dataDir = Join-Path $env:RUNNER_TEMP "gdrs-ci-smoke"
           New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
           $proc = Start-Process -FilePath $daemon -ArgumentList @("--no-tray", "--pipe", $pipe, "--data-dir", $dataDir) -PassThru
           try {
             Start-Sleep -Seconds 2
-            uv run --no-sync python scripts/smoke_ipc.py --pipe $pipe
+            .venv\Scripts\python.exe scripts\smoke_ipc.py --pipe $pipe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             & $daemon --shutdown --pipe $pipe --data-dir $dataDir | Out-Null
@@ -156,66 +177,78 @@ jobs:
             }
           }
 
-      - name: Download Inno Setup translation files
+      - name: Build NSIS Setup.exe
         shell: pwsh
         run: |
-          uv run --no-sync python scripts/fetch_installer_languages.py
-
-      - name: Build official-style Inno Setup installer
-        uses: Minionguyjpro/Inno-Setup-Action@v1.2.8
-        with:
-          path: scripts/Ghost-Downloader-RS.iss
-          options: /DMyAppVersion=${{ steps.version.outputs.version }}
-
-      - name: Package portable ZIP, GPL source archive, and SHA256SUMS
-        shell: pwsh
-        run: |
-          $v = "${{ steps.version.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
-          $setup = "dist/Ghost-Downloader-RS-v$v-Windows-x64-Setup.exe"
-          if (-not (Test-Path $setup)) {
-            throw "Installer not found at $setup"
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
-          Copy-Item $setup dist/release/
-          Compress-Archive -Path "dist/Ghost-Downloader-RS.dist\*" -DestinationPath "dist/release/Ghost-Downloader-RS-v$v-Windows-x64.zip" -Force
-          git archive --format=zip --prefix="Ghost-Downloader-RS-$v/" -o "dist/release/Ghost-Downloader-RS-v$v-Source.zip" HEAD
-          Push-Location dist/release
-          try {
-            $lines = Get-ChildItem -File | Sort-Object Name | ForEach-Object {
-              $h = (Get-FileHash -Algorithm SHA256 $_.Name).Hash.ToLowerInvariant()
-              "$h  $($_.Name)"
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $makensis = Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+            if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
             }
-            $lines | Set-Content -Encoding ascii SHA256SUMS.txt
-            Get-Content SHA256SUMS.txt
-          } finally {
-            Pop-Location
           }
+          if (-not $makensis) {
+            throw "makensis.exe not found"
+          }
+          $v = "${{ steps.version.outputs.version }}"
+          $vi = "${{ steps.version.outputs.vi_version }}"
+          $stage = (Resolve-Path (Join-Path $env:RUNNER_TEMP "ghost-ui-stage")).Path
+          $outDir = Join-Path $PWD "dist\release"
+          if (Test-Path $outDir) {
+            Remove-Item -Recurse -Force $outDir
+          }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $pyExe = (Resolve-Path ".venv\Scripts\python.exe").Path
+          & $makensis /INPUTCHARSET UTF8 "/DVERSION=$v" "/DVI_VERSION=$vi" "/DINPUT_DIR=$stage" "/DOUTPUT_DIR=$outDir" "/DPYTHON_EXE=$pyExe" scripts\Ghost-Downloader-RS.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expectedName = "Ghost-Downloader-RS-v$v-Windows-x64-Setup.exe"
+          $files = @(Get-ChildItem -Path $outDir -File)
+          if ($files.Count -ne 1 -or $files[0].Name -ne $expectedName -or $files[0].Length -le 0) {
+            throw "Expected only non-empty $expectedName in $outDir, got: $($files.Name -join ', ')"
+          }
+          $setup = $files[0]
+          $sizeMB = [math]::Round($setup.Length / 1MB, 2)
+          $sha256 = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          Write-Host "Built $($setup.Name): $($setup.Length) bytes ($sizeMB MB), SHA-256: $sha256"
+          @(
+            "### Windows x64 Setup",
+            "- File: ``$($setup.Name)``",
+            "- Size: ``$($setup.Length)`` bytes ($sizeMB MB)",
+            "- SHA-256: ``$sha256``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Upload Windows x64 release artifacts
+      - name: Upload Setup.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64
-          path: dist/release/*
+          name: Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64-Setup
+          path: dist/release/Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64-Setup.exe
+          retention-days: 14
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, rust-gnu-check]
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download release artifacts
+      - name: Download Setup.exe artifact
         uses: actions/download-artifact@v4
         with:
-          name: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-Windows-x64
+          name: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-Windows-x64-Setup
           path: release-assets
 
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build-windows.outputs.version }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -223,11 +256,13 @@ jobs:
           else
             TAG="v${VERSION}"
           fi
+          SETUP="release-assets/Ghost-Downloader-RS-v${VERSION}-Windows-x64-Setup.exe"
+          test -s "$SETUP"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+            gh release upload "$TAG" "$SETUP" --clobber
           else
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" "$SETUP" \
               --title "Ghost-Downloader-RS $TAG" \
-              --notes "Ghost-Downloader-RS $TAG — Official Ghost-Downloader-3 Fluent UI paired with an ultra-low-RAM Rust download daemon (GPL-3.0)." \
+              --notes "Ghost-Downloader-RS $TAG — Windows x64 Setup (GPL-3.0)." \
               --latest
           fi

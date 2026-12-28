@@ -3,14 +3,16 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlsplit
 
-from app.models.task import TaskError, TaskOptions
+from app.models.task import TaskError, TaskOptions, TaskStatus
 from app.rs_bridge.acceleration import RsGithubConfig, RsHuggingFaceConfig, RsVirtualPack
+from app.rs_bridge.cards import RsTaskCard
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
 from app.rs_bridge.protocol import cmdProbeUrl
 from app.rs_bridge.task import RsTask
 from app.view.cards.draft_cards import DraftCard
 from app.view.cards.task_cards import TaskCard
-from app.view.components.option_cards import HeadersEditCard, OutputFolderCard, SubworkerCountCard
+from app.view.components.option_cards import HeadersEditCard, OutputFolderCard, SubworkerCountCard, UrlEditCard
+from app.view.dialogs.edit_task import LiveEditDialog
 from app.view.dialogs.task_drawer import TaskDrawer
 
 
@@ -47,7 +49,12 @@ class RsFeatureService:
             parsed = urlsplit(url.strip())
         except ValueError:
             return False
-        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+        scheme = parsed.scheme.lower()
+        if scheme in {"http", "https", "thunder", "flashget", "qqdl"}:
+            return bool(parsed.netloc)
+        if scheme == "arxiv":
+            return bool(parsed.path.strip())
+        return False
 
     def matchPassive(self, url: str) -> bool:
         return self.match(url)
@@ -65,6 +72,8 @@ class RsFeatureService:
         return RsTask.fromProbe(options.url, probe, options)
 
     def taskCard(self, task: RsTask, parent=None) -> TaskCard:
+        if task.supportsRange and task.fileSize > 0:
+            return RsTaskCard(task, self._taskService, self, self._categoryService, parent)
         return TaskCard(task, self._taskService, self, self._categoryService, parent)
 
     def draftCard(self, task: RsTask, parent=None) -> DraftCard:
@@ -85,13 +94,26 @@ class RsFeatureService:
         ]
 
     def editCards(self, task: RsTask, parent=None) -> list:
-        return []
+        return [
+            UrlEditCard(parent, initial=task.url),
+            SubworkerCountCard(parent, initial=task.subworkerCount, isRemote=True),
+            HeadersEditCard(parent, initial=task.headers),
+        ]
 
     def createTaskDrawer(self, task: RsTask, parent=None) -> TaskDrawer:
         return TaskDrawer(task, self._taskService, self._categoryService, [], [], parent)
 
     def createEditDialog(self, task: RsTask, parent=None):
-        return None
+        if not task.canEdit or task.status == TaskStatus.COMPLETED:
+            return None
+        return LiveEditDialog(
+            task,
+            self.editCards(task, parent),
+            self._coroutineRunner,
+            self,
+            self._taskService,
+            parent,
+        )
 
     def pages(self) -> list:
         return []

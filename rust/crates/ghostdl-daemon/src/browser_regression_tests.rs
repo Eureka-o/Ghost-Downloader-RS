@@ -121,6 +121,7 @@ mod browser_regression {
             auto_start: false,
             conflict_policy: Some(ConflictPolicy::Rename),
             headers: None,
+            category_id: None,
         };
         let tasks_dir = storage.tasks_dir();
         std::fs::remove_dir(&tasks_dir).unwrap();

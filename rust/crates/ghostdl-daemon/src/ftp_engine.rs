@@ -481,6 +481,12 @@ fn apply_target(
         && !ctx.record.partial_path.exists()
         && !ctx.record.progress_path.exists()
     {
+        if ctx.record.options.category_id.is_none()
+            && ctx.files.category_override().is_none()
+            && let Some(matched) = ctx.config.categories.match_extension(&desired)
+        {
+            ctx.record.options.category_id = Some(matched.category_id.clone());
+        }
         let folder = ctx
             .config
             .categories

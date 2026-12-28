@@ -399,6 +399,24 @@ fn current_user_sid_string() -> Result<String, String> {
     }
 }
 
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+pub fn set_keep_awake(active: bool) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
 pub fn set_efficiency_mode(enabled: bool) {
     let state = if enabled {
         PROCESS_POWER_THROTTLING_STATE {

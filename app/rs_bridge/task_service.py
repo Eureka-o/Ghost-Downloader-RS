@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from loguru import logger
 
@@ -13,16 +14,38 @@ from app.platform.filesystem import isExisting
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
 from app.rs_bridge.protocol import (
     cmdConfirmDraft,
-    cmdCreateTask,
+    cmdCreateTransfer,
+    cmdEditTransfer,
     cmdMoveToFront,
     cmdPauseAll,
     cmdResumeAll,
+    cmdSetCategory,
     cmdTaskAction,
     conflictToRust,
 )
 from app.rs_bridge.speed_meter import RsSpeedMeter
 from app.rs_bridge.task import RsTask
 from app.signal import Signal
+
+_MANAGED_EDIT_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection",
+    "range", "if-range", "accept-encoding", "proxy-authorization",
+})
+
+
+def _originOf(url: str) -> tuple[str, str, int | None] | None:
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return (scheme, host, port)
 
 
 class RsTaskService:
@@ -55,10 +78,18 @@ class RsTaskService:
     taskChanged = Signal(object)
     commandFailed = Signal(object)
 
-    def __init__(self, ipc: DaemonIpcClient, speedMeter: RsSpeedMeter, coroutineRunner) -> None:
+    def __init__(
+        self,
+        ipc: DaemonIpcClient,
+        speedMeter: RsSpeedMeter,
+        coroutineRunner,
+        *,
+        categoryService=None,
+    ) -> None:
         self._ipc = ipc
         self._speedMeter = speedMeter
         self._coroutineRunner = coroutineRunner
+        self._categoryService = categoryService
         self._tasks: dict[str, RsTask] = {}
         self._waitingOrder: list[str] = []
         self._hydrated = False
@@ -195,32 +226,53 @@ class RsTaskService:
         choice: str | None = None,
     ) -> concurrent.futures.Future[Any]:
         policy = conflictToRust(choice if choice is not None else getattr(task, "conflictPolicy", None))
+        if self._categoryService is not None:
+            categoryId, targetFolder = self._categoryService.outputFolderOf(task)
+        else:
+            categoryId, targetFolder = task.category, task.outputFolder
+
+        if task.category == "":
+            wireCategoryId: str | None = ""
+        elif categoryId:
+            wireCategoryId = str(categoryId)
+        else:
+            wireCategoryId = None
+
         draftId = getattr(task, "draftId", None)
         if draftId:
             cmd, data = cmdConfirmDraft(
                 draftId=draftId,
                 filename=task.name,
-                folder=str(task.outputFolder),
+                folder=str(targetFolder),
                 workers=task.subworkerCount,
                 autoStart=autoStart,
                 conflictPolicy=policy,
                 headers=dict(task.headers) if task.headers else {},
+                categoryId=wireCategoryId,
             )
         else:
-            cmd, data = cmdCreateTask(
-                url=task.url,
-                filename=task.name,
-                folder=str(task.outputFolder),
-                headers=dict(task.headers) if task.headers else {},
-                workers=task.subworkerCount,
-                conflictPolicy=policy,
-                draftId=None,
-                autoStart=autoStart,
-            )
+            spec = {
+                "url": task.url,
+                "filename": task.name,
+                "folder": str(targetFolder),
+                "headers": dict(task.headers) if task.headers else {},
+                "workers": task.subworkerCount,
+                "conflictPolicy": policy,
+                "draftId": None,
+                "autoStart": bool(autoStart),
+            }
+            options: dict[str, Any] = {}
+            if wireCategoryId is not None:
+                options["categoryId"] = wireCategoryId
+            cmd, data = cmdCreateTransfer(spec, options)
         return self._ipc.request(cmd, data, timeoutMs=15000)
 
     def probeConflict(self, task: RsTask) -> Path | None:
-        candidate = Path(task.outputFolder) / task.name
+        if self._categoryService is not None:
+            _cid, targetFolder = self._categoryService.outputFolderOf(task)
+        else:
+            targetFolder = task.outputFolder
+        candidate = Path(targetFolder) / task.name
         return candidate if isExisting(candidate) else None
 
     def start(self, task: RsTask) -> None:
@@ -260,7 +312,46 @@ class RsTaskService:
         cmd, data = cmdMoveToFront(taskIds)
         self._sendAction(cmd, data)
 
-    def _sendAction(self, command: str, data: dict[str, Any] | None) -> None:
+    def setCategory(self, task: RsTask, categoryId: str) -> None:
+        cmd, data = cmdSetCategory([task.taskId], categoryId or None)
+        self._sendAction(cmd, data, editTask=task)
+
+    def setCategoryBatch(self, tasks: list[RsTask], categoryId: str) -> None:
+        taskIds = [t.taskId for t in tasks if t is not None]
+        if not taskIds:
+            return
+        cmd, data = cmdSetCategory(taskIds, categoryId or None)
+        self._sendAction(cmd, data)
+
+    def edit(self, task: RsTask, options: dict[str, Any], newTask: RsTask | None = None) -> concurrent.futures.Future[Any]:
+        self._cancelChecksumInternal(task.taskId, emitStop=False)
+        newUrl = str((newTask.url if newTask is not None else options.get("url")) or task.url).strip()
+        oldOrigin = _originOf(task.url)
+        newOrigin = _originOf(newUrl)
+        crossOrigin = oldOrigin is None or newOrigin is None or oldOrigin != newOrigin
+        rawHeaders = {} if crossOrigin else (options["headers"] if "headers" in options else task.headers)
+        headers = {
+            str(k): str(v)
+            for k, v in (rawHeaders or {}).items()
+            if str(k).lower() not in _MANAGED_EDIT_HEADERS
+        }
+        workers = int(options.get("subworkerCount") or task.subworkerCount)
+        editPayload: dict[str, Any] = {
+            "url": newUrl,
+            "workers": workers,
+            "resume": task.status in (TaskStatus.RUNNING, TaskStatus.WAITING),
+            "headers": headers,
+        }
+        cmd, data = cmdEditTransfer(task.taskId, task.generation, editPayload)
+        return self._sendAction(cmd, data, editTask=task)
+
+    def _sendAction(
+        self,
+        command: str,
+        data: dict[str, Any] | None,
+        *,
+        editTask: RsTask | None = None,
+    ) -> concurrent.futures.Future[Any]:
         future = self._ipc.request(command, data)
 
         def onDone(f: concurrent.futures.Future[Any]) -> None:
@@ -269,9 +360,12 @@ class RsTaskService:
                 return
             err = exc.toTaskError() if isinstance(exc, IpcCommandError) else toTaskError(exc)
             logger.warning("Task command {} failed: {}", command, err)
+            if editTask is not None:
+                self._coroutineRunner.post(self.editFailed.emit, editTask, err)
             self._coroutineRunner.post(self.commandFailed.emit, err)
 
         future.add_done_callback(onDone)
+        return future
 
     # ── Checksum (local on UI side, tied to task.generation) ─────────────
 
@@ -337,11 +431,6 @@ class RsTaskService:
                 self.checksumStopped.emit(task, None)
 
     # ── Unsupported upstream operations (controlled error) ───────────────
-
-    def setCategory(self, task: RsTask, categoryId: str) -> None:
-        err = TaskError("{detail}", detail=f"{APP_NAME} 暂不支持任务分类")
-        self.editFailed.emit(task, err)
-        self.commandFailed.emit(err)
 
     def updateSelection(self, task: RsTask, selectedIndexes: set[int]) -> None:
         err = TaskError("{detail}", detail=f"{APP_NAME} 暂不支持多文件选择")

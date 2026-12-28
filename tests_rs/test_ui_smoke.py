@@ -177,21 +177,21 @@ def test_ui_smoke_and_no_banned_imports(qapp, qtTrap, tmp_path):
             time.sleep(0.01)
         assert getattr(settingWrapper, "_loadingView", None) is None
         limits = {card.titleLabel.text(): card.spinBox for card in settingWrapper.findChildren(SpinBoxSettingCard)}
-        assert limits["单任务连接上限"].value() == 48
-        assert limits["全局连接预算"].value() == 64
-        limits["全局连接预算"].setValue(80)
-        limits["全局连接预算"].editingFinished.emit()
+        assert limits[QCoreApplication.translate("SettingPage", "单任务连接上限")].value() == 48
+        assert limits[QCoreApplication.translate("SettingPage", "全局连接预算")].value() == 64
+        limits[QCoreApplication.translate("SettingPage", "全局连接预算")].setValue(80)
+        limits[QCoreApplication.translate("SettingPage", "全局连接预算")].editingFinished.emit()
         cfgBridge.flush()
         savedConfig = next(data["config"] for cmd, data in ipc.calls if cmd == "SaveConfig")
         assert savedConfig["maxGlobalWorkers"] == 80
 
         dialog = win._draftDialog
         connectionCard = dialog.findChild(SubworkerCountCard)
-        assert connectionCard.titleLabel.text() == "起始连接数参考上限"
+        assert connectionCard.titleLabel.text() == QCoreApplication.translate("SubworkerCountCard", "起始连接数参考上限")
         assert connectionCard.slider.value() == 8
         assert connectionCard.slider.maximum() == 48
         cfgBridge.onConfigChanged({**state["config"], "autoSpeedup": False}, 2)
-        assert connectionCard.titleLabel.text() == "固定连接数目标"
+        assert connectionCard.titleLabel.text() == QCoreApplication.translate("SubworkerCountCard", "固定连接数目标")
 
         # Route an extension draft with a warning and confirm its edited worker count.
         from app.rs_bridge.session import RsAppSession
@@ -286,6 +286,48 @@ def test_rs_setting_names_keep_existing_english_translations(qapp):
         qapp.removeTranslator(translator)
 
 
+def test_remote_setting_page_under_en_us_locale(qapp, qtTrap):
+    translator = QTranslator()
+    qm = Path(__file__).resolve().parents[1] / "app" / "assets" / "i18n" / "gd3.en_US.qm"
+    assert translator.load(str(qm))
+    assert qapp.installTranslator(translator)
+    runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
+    runner.start()
+    try:
+        ipc = FakeUiIpc()
+        meter = RsSpeedMeter()
+        cat = RsCategoryService()
+        taskSvc = RsTaskService(ipc, meter, runner, categoryService=cat)
+        browserSvc = RsBrowserService(ipc, coroutineRunner=runner)
+        cfgBridge = ConfigBridge(ipc, cfg, onPairToken=browserSvc.applyPairToken, onCategoriesRemote=cat.applyRemoteRules)
+        featSvc = RsFeatureService(ipc, taskSvc, cat, runner, cfgBridge)
+        page = SettingPage(featSvc, browserSvc, RsAria2Stub(), runner, cat, taskSvc, None)
+        for step in page.buildSteps():
+            step()
+        qapp.processEvents()
+        trSetting = lambda s: QCoreApplication.translate("SettingPage", s)
+        titles = {card.titleLabel.text() for card in page.findChildren(SettingCard)}
+        assert hasattr(page, "categoryRulesCard")
+        for key in (
+            "保留文件修改时间",
+            "自动移除缺失的任务",
+            "显示系统托盘图标",
+            "允许浏览器扩展唤醒",
+            "通知方式",
+            "下载完成提示音",
+            "数据存储模式",
+            "启用 Aria2 RPC 兼容",
+        ):
+            assert trSetting(key) in titles
+        assert trSetting("模拟浏览器指纹") not in titles
+        page.deleteLater()
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    finally:
+        runner.stop()
+        qapp.removeTranslator(translator)
+
+
 def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_path, monkeypatch):
     loadResources(qapp)
     runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
@@ -338,7 +380,8 @@ def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_p
         time.sleep(0.02)
         qapp.processEvents()
 
-        # Verify all unhidden groups and cards exist
+        # Verify all unhidden groups and cards exist (locale-independent)
+        assert hasattr(page, "categoryRulesCard")
         assert hasattr(page, "urlSchemeCard")
         assert hasattr(page, "aria2RpcGroup")
         assert hasattr(page, "aria2EnableCard")
@@ -346,14 +389,17 @@ def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_p
         assert hasattr(page, "aria2TokenCard")
         assert hasattr(page, "migrateCard")
         assert hasattr(page, "clipboardAskCard")
+        trSetting = lambda s: QCoreApplication.translate("SettingPage", s)
         titles = {card.titleLabel.text() for card in page.findChildren(SettingCard)}
-        assert "显示系统托盘图标" in titles
-        assert "允许浏览器扩展唤醒" in titles
-        assert "通知方式" in titles
-        assert "下载完成提示音" in titles
-        assert "数据存储模式" in titles
-        assert "启用 Aria2 RPC 兼容" in titles
-        assert "模拟浏览器指纹" not in titles
+        assert trSetting("保留文件修改时间") in titles
+        assert trSetting("自动移除缺失的任务") in titles
+        assert trSetting("显示系统托盘图标") in titles
+        assert trSetting("允许浏览器扩展唤醒") in titles
+        assert trSetting("通知方式") in titles
+        assert trSetting("下载完成提示音") in titles
+        assert trSetting("数据存储模式") in titles
+        assert trSetting("启用 Aria2 RPC 兼容") in titles
+        assert trSetting("模拟浏览器指纹") not in titles
 
         # Hydration must NOT echo back mutating Associations or ConfigureRpc calls
         assert [data for cmd, data in ipc.calls if cmd == "Associations"] == [{"change": None}]
@@ -461,15 +507,17 @@ def test_recommended_subworker_count_and_compact_browser_draft(qapp, qtTrap, tmp
         assert dialog.urlEdit.isHidden()
         assert dialog.batchButton.isHidden()
         assert not dialog.toggleUrlsButton.isHidden()
-        assert dialog.toggleUrlsButton.text() == "编辑链接"
+        assert dialog.toggleUrlsButton.text() == QCoreApplication.translate("TaskDraftDialog", "编辑链接")
         assert dialog.urlEdit.textCursor().position() == 0
         assert dialog.urlEdit.horizontalScrollBar().value() == 0
 
         # Smart chunk-aware recommendation survives showStandalone -> _resetOptions
         subCard = dialog.optionGroup.findChild(SubworkerCountCard)
         assert subCard.slider.value() == 1
-        assert "预计 1 线程" in subCard.modeLabel.text()
-        assert "上限 16" in subCard.modeLabel.text()
+        expectedMode = QCoreApplication.translate(
+            "SubworkerCountCard", "按最小分块智能调用（预计 {0} 线程，上限 {1}）"
+        ).format(1, 16)
+        assert subCard.modeLabel.text() == expectedMode
 
         # Manual slider override is preserved across hint updates until reset
         subCard.slider.setValue(6)
@@ -480,7 +528,7 @@ def test_recommended_subworker_count_and_compact_browser_draft(qapp, qtTrap, tmp
         dialog.toggleUrlsButton.click()
         assert not dialog.urlEdit.isHidden()
         assert not dialog.batchButton.isHidden()
-        assert dialog.toggleUrlsButton.text() == "收起链接"
+        assert dialog.toggleUrlsButton.text() == QCoreApplication.translate("TaskDraftDialog", "收起链接")
         assert dialog.urlEdit.horizontalScrollBar().value() == 0
         dialog.toggleUrlsButton.click()
         assert dialog.urlEdit.isHidden()

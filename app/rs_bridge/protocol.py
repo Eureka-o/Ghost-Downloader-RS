@@ -270,19 +270,20 @@ def cmdConfirmDraft(
     autoStart: bool = True,
     conflictPolicy: str | None = None,
     headers: dict[str, str] | None = None,
+    categoryId: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    return (
-        "ConfirmDraft",
-        {
-            "draftId": draftId,
-            "filename": filename,
-            "folder": folder,
-            "workers": int(workers),
-            "autoStart": bool(autoStart),
-            "conflictPolicy": conflictToRust(conflictPolicy),
-            "headers": dict(headers) if headers is not None else None,
-        },
-    )
+    payload: dict[str, Any] = {
+        "draftId": draftId,
+        "filename": filename,
+        "folder": folder,
+        "workers": int(workers),
+        "autoStart": bool(autoStart),
+        "conflictPolicy": conflictToRust(conflictPolicy),
+        "headers": dict(headers) if headers is not None else None,
+    }
+    if categoryId is not None:
+        payload["categoryId"] = categoryId
+    return ("ConfirmDraft", payload)
 
 
 def cmdDismissDraft(draftId: str) -> tuple[str, dict[str, Any]]:
@@ -364,3 +365,57 @@ def cmdRpcStatus() -> tuple[str, None]:
 
 def cmdConfigureRpc(enabled: bool, port: int, secret: str | None) -> tuple[str, dict[str, Any]]:
     return ("ConfigureRpc", {"enabled": bool(enabled), "port": int(port), "secret": secret})
+
+
+def cmdSetCategory(taskIds: list[str], categoryId: str | None) -> tuple[str, dict[str, Any]]:
+    return ("SetCategory", {"taskIds": list(taskIds), "categoryId": categoryId})
+
+
+def cmdCreateTransfer(spec: dict[str, Any], options: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+    return ("CreateTransfer", {"spec": dict(spec), "options": dict(options or {})})
+
+
+def cmdEditTransfer(
+    taskId: str,
+    expectedGeneration: int,
+    edit: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    return (
+        "EditTransfer",
+        {
+            "taskId": taskId,
+            "expectedGeneration": int(expectedGeneration),
+            "edit": dict(edit),
+        },
+    )
+
+
+def cmdSchedule(
+    action: str,
+    path: str | None = None,
+    delaySeconds: int = 60,
+) -> tuple[str, dict[str, Any]]:
+    return (
+        "Schedule",
+        {
+            "action": str(action),
+            "path": path,
+            "delaySeconds": int(delaySeconds),
+        },
+    )
+
+
+def cmdCancelSchedule() -> tuple[str, None]:
+    return ("CancelSchedule", None)
+
+
+def cmdScheduleStatus() -> tuple[str, None]:
+    return ("ScheduleStatus", None)
+
+
+def cmdUseClipboard() -> tuple[str, None]:
+    return ("UseClipboard", None)
+
+
+def cmdBatchAction(taskIds: list[str], action: str) -> tuple[str, dict[str, Any]]:
+    return ("BatchAction", {"taskIds": list(taskIds), "action": str(action)})

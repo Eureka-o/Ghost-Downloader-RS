@@ -196,6 +196,7 @@ class TaskCard(CardWidget):
         self._dragStartPos = QPoint()
         self._lastStatus: TaskStatus | None = None
         self._lastRawStatus: str = ""
+        self._lastCategory: str | None = task.category
 
         self.setFixedHeight(self.ROW_HEIGHT)
 
@@ -309,6 +310,9 @@ class TaskCard(CardWidget):
 
         self._refreshForStatus(task)
         self._refreshButtons()
+        if force or self._lastCategory != task.category:
+            self._refreshCategoryIcon()
+            self._lastCategory = task.category
         self._lastStatus = task.status
         self._lastRawStatus = rawStatus
 
@@ -438,6 +442,8 @@ class TaskCard(CardWidget):
 
     def _onEditClicked(self) -> None:
         dialog = self._featureService.createEditDialog(self._task, self.window())
+        if dialog is None:
+            return
         dialog.exec()
         dialog.deleteLater()
         self.refresh()
@@ -478,7 +484,7 @@ class TaskCard(CardWidget):
         copyUrl.triggered.connect(lambda: QApplication.instance().clipboardListener.setText(self._task.url))
         menu.addAction(copyUrl)
 
-        if not isRemote and self._task.canEdit and self._task.status != TaskStatus.COMPLETED:
+        if self._task.canEdit and self._task.status != TaskStatus.COMPLETED:
             edit = Action(FluentIcon.SETTING, self.tr("编辑任务参数..."), self)
             edit.triggered.connect(self._onEditClicked)
             menu.addAction(edit)

@@ -580,8 +580,11 @@ class TaskPage(QWidget):
             return
 
         def moveTo(categoryId):
-            for task in targets:
-                self._taskService.setCategory(task, categoryId)
+            if hasattr(self._taskService, "setCategoryBatch"):
+                self._taskService.setCategoryBatch(targets, categoryId)
+            else:
+                for task in targets:
+                    self._taskService.setCategory(task, categoryId)
             self.setSelectionMode(False)
             self._refreshList()
 
@@ -775,7 +778,7 @@ class TaskPage(QWidget):
         card = self._liveCards.get(task.taskId)
         if card is not None:
             card.refresh(force=True)
-        if self._filterMode != FilterMode.ALL or self._sortField in (
+        if self._filterMode != FilterMode.ALL or bool(self._categoryFilter) or self._sortField in (
             SortField.NAME, SortField.SIZE, SortField.COMPLETED_AT, SortField.QUEUE_POSITION,
         ):
             self._refreshListTimer.start()

@@ -1,10 +1,10 @@
-Ghost Downloader RS v0.2.1 使用说明
+Ghost Downloader RS v0.2.2 使用说明
 Windows x64 · 支持 Windows 10 或 11
 
 安装与目录
 
 1. 若先前安装或运行了旧版 Ghost Downloader，请先暂停或完成下载并从系统托盘退出，避免浏览器扩展连接到旧实例。
-2. 运行 Ghost-Downloader-RS-v0.2.1-Windows-x64-Setup.exe。默认安装目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。
+2. 运行 Ghost-Downloader-RS-v0.2.2-Windows-x64-Setup.exe。默认安装目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。
 3. 安装组件默认勾选“允许浏览器扩展唤醒 Ghost Downloader RS”，注册 ghostdownloader:// 协议关联，便于浏览器扩展在后台退出后重新唤醒本程序。若仅需免安装解压，可勾选“仅解压程序（不建快捷方式、不改协议关联）”，或使用命令行参数 /PORTABLE。
 4. 默认下载保存路径自动读取 Windows 系统“下载”文件夹（含自定义迁移目录），默认用户数据目录为 %LOCALAPPDATA%\GhostDownloaderRS。
 
@@ -17,7 +17,7 @@ Windows x64 · 支持 Windows 10 或 11
 
 浏览器扩展与设置
 
-• 兼容官方浏览器扩展 3.0.2（WebSocket v2，候选端口 14370/24370/34370/44370/38370）。发起连接后在确认框中允许配对即可。
+• 兼容官方浏览器扩展 3.0.3（WebSocket v2，候选端口 14370/24370/34370/44370/38370）。发起连接后在确认框中允许配对即可。
 • 收到外部任务默认直接由后台开始下载（不拉起界面进程）；也可在“设置 → 浏览器扩展 → 收到外部任务时”切换为“弹窗确认后再下载”。
 • “设置 → 浏览器扩展 → 允许浏览器扩展唤醒”支持通过后台进程动态注册或取消 ghostdownloader:// 协议关联。
 • “设置 → Aria2 RPC 兼容”支持配置监听端口、令牌和启用状态，与后台 RPC 服务同步。
@@ -25,6 +25,10 @@ Windows x64 · 支持 Windows 10 或 11
 
 下载与恢复
 
+• 下载列表支持按分类规则筛选并自动归类到对应下载目录，可在设置中增删改分类规则及扩展名。
+• 支持队列完成后计划任务（关机、重启、睡眠、退出程序、打开文件）。
+• 支持在任务运行期间编辑任务参数，修改链接后可重新解析。
+• 下载进度条支持多分段进度显示。
 • HTTP/HTTPS 多连接下载按偏移直接写入目标目录内的单个 .ghostdl.part 文件，.ghostdl.ghd 保存断点进度，完成后同目录重命名，无需分片合并。
 • 暂停后保留 .ghostdl.part 与 .ghostdl.ghd 可继续续传；若服务端内容变化、长度未知或手动重新下载，则需要重新传输。
 • 内置 GitHub 21 个镜像与 Hugging Face 镜像加速，访问令牌通过 Windows DPAPI 加密存储，不写入明文配置文件。

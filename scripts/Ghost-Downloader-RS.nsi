@@ -14,7 +14,12 @@ SetCompressorDictSize 64
 !include "x64.nsh"
 
 !define PRODUCT "Ghost Downloader RS"
-!define VERSION "0.2.1"
+!ifndef VERSION
+    !define VERSION "0.2.2"
+!endif
+!ifndef VI_VERSION
+    !define VI_VERSION "0.2.2.0"
+!endif
 !define EXE "Ghost-Downloader-RS.exe"
 !ifndef PYTHON_EXE
     !define PYTHON_EXE "python.exe"
@@ -48,7 +53,7 @@ SetCompressorDictSize 64
 
 Name "${PRODUCT}"
 OutFile "${OUTPUT_DIR}\Ghost-Downloader-RS-v${VERSION}-Windows-x64-Setup.exe"
-VIProductVersion "0.2.1.0"
+VIProductVersion "${VI_VERSION}"
 VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${PRODUCT} Windows x64 Setup"

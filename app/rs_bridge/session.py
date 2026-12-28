@@ -18,9 +18,10 @@ from app.rs_bridge.browser_service import RsBrowserService, RsPairRequest
 from app.rs_bridge.config_bridge import ConfigBridge
 from app.rs_bridge.feature_service import RsFeatureService
 from app.rs_bridge.ipc import DaemonIpcClient
-from app.rs_bridge.protocol import cmdRouteHandled, cmdShutdownDaemon
+from app.rs_bridge.protocol import cmdRouteHandled, cmdShutdownDaemon, cmdUseClipboard
 from app.rs_bridge.speed_meter import RsSpeedMeter
-from app.rs_bridge.stubs import RsAria2Stub, RsCategoryService
+from app.rs_bridge.stubs import RsAria2Stub
+from app.rs_bridge.category_service import RsCategoryService
 from app.rs_bridge.task import RsTask
 from app.rs_bridge.task_draft import RsTaskDraft
 from app.rs_bridge.task_service import RsTaskService
@@ -41,6 +42,7 @@ class RsAppSession(QObject):
         configBridge: ConfigBridge,
         coroutineRunner,
         *,
+        plan=None,
         windowFactory=None,
     ) -> None:
         super().__init__(application)
@@ -54,6 +56,7 @@ class RsAppSession(QObject):
         self._speedMeter = speedMeter
         self._configBridge = configBridge
         self._runner = coroutineRunner
+        self._plan = plan
         self._windowFactory = windowFactory
 
         self._window = None
@@ -95,7 +98,7 @@ class RsAppSession(QObject):
                 self._categoryService,
                 self._speedMeter,
                 self._runner,
-                None,
+                self._plan,
                 None,
                 session=self,
             )
@@ -143,6 +146,8 @@ class RsAppSession(QObject):
         self._browserService.applyListenState(state.get("listenState"))
         self._applyPairRequest(state.get("pendingPair"))
         self._browserService.applyDrafts(list(state.get("drafts") or []), emitNew=False)
+        if self._plan is not None:
+            self._plan.syncFromDaemon()
 
         for pending in state.get("pendingRoutes") or []:
             if isinstance(pending, dict):
@@ -170,6 +175,9 @@ class RsAppSession(QObject):
             revision = int(data.get("revision") or 0)
             if isinstance(config, dict):
                 self._configBridge.onConfigChanged(config, revision)
+        elif msgType == "ScheduleStatus" and isinstance(data, dict):
+            if self._plan is not None:
+                self._plan.applyStatus(data)
         elif msgType == "ShowOrFocusUi" and isinstance(data, dict):
             routeId = data.get("routeId")
             route = data.get("route")
@@ -203,6 +211,8 @@ class RsAppSession(QObject):
             win.addUrls([])
         elif kind == "draft" and targetId:
             self._presentBrowserDraft(str(targetId))
+        elif kind == "clipboard":
+            self._useClipboardLink()
         elif kind == "pair" and targetId:
             self._presentPairRequest(str(targetId))
         else:
@@ -211,6 +221,35 @@ class RsAppSession(QObject):
         if routeId is not None:
             cmd, data = cmdRouteHandled(int(routeId))
             self._ipc.request(cmd, data)
+
+    def _useClipboardLink(self) -> None:
+        cmd, data = cmdUseClipboard()
+        future = self._ipc.request(cmd, data)
+
+        def onDone(f: concurrent.futures.Future[Any]) -> None:
+            QTimer.singleShot(0, self, lambda: self._onClipboardLinkReceived(f))
+
+        future.add_done_callback(onDone)
+
+    def _onClipboardLinkReceived(self, future: concurrent.futures.Future[Any]) -> None:
+        exc = future.exception()
+        if exc is not None:
+            logger.warning("UseClipboard failed: {}", exc)
+            self._maybeAutoExitTempUi()
+            return
+        result = future.result() or {}
+        url = result.get("data")
+        if not isinstance(url, str) or not url.strip():
+            self._maybeAutoExitTempUi()
+            return
+        url = url.strip()
+        if (self._window is not None and self._window.isVisible()) or not cfg.isClipboardRequestEnabled.value:
+            win = self._showMainWindow(activate=True)
+            win.addUrls([url])
+        else:
+            dialog = self._ensureStandaloneDraftDialog()
+            dialog.addUrls([url])
+            dialog.showStandalone(activate=True)
 
     def _ensureStandaloneDraftDialog(self):
         if self._standaloneDraftDialog is not None:

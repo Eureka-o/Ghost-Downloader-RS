@@ -103,6 +103,7 @@ def startUi(application, pipeName: str, initialRoute: str | None = None):
         RsBrowserService,
         RsCategoryService,
         RsFeatureService,
+        RsPlanService,
         RsSpeedMeter,
         RsTaskService,
     )
@@ -144,9 +145,16 @@ def startUi(application, pipeName: str, initialRoute: str | None = None):
     ipc = DaemonIpcClient(pipeName, parent=application)
     speedMeter = RsSpeedMeter()
     categoryService = RsCategoryService()
-    taskService = RsTaskService(ipc, speedMeter, runner)
+    planService = RsPlanService(ipc, runner)
+    taskService = RsTaskService(ipc, speedMeter, runner, categoryService=categoryService)
     browserService = RsBrowserService(ipc, coroutineRunner=runner)
-    configBridge = ConfigBridge(ipc, cfg, onPairToken=browserService.applyPairToken, parent=application)
+    configBridge = ConfigBridge(
+        ipc,
+        cfg,
+        onPairToken=browserService.applyPairToken,
+        onCategoriesRemote=categoryService.applyRemoteRules,
+        parent=application,
+    )
     featureService = RsFeatureService(ipc, taskService, categoryService, runner, configBridge)
 
     application.clipboardListener = ClipboardListener(featureService.matchPassive, parent=application)
@@ -162,6 +170,7 @@ def startUi(application, pipeName: str, initialRoute: str | None = None):
         speedMeter,
         configBridge,
         runner,
+        plan=planService,
     )
 
     signalBus.exceptionCaught.connect(

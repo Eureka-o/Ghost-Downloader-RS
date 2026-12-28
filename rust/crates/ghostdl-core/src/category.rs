@@ -106,13 +106,18 @@ impl Categories {
         Ok(())
     }
 
-    pub fn classify(&self, filename:&str)->Option<&Category> {
+    pub fn match_extension(&self, filename:&str)->Option<&Category> {
         let name=filename.trim_start_matches('.').to_lowercase();
         // Prefer compound suffixes such as tar.gz. For ties the first rule wins.
         for (i,_) in name.match_indices('.').rev().take(3).collect::<Vec<_>>().into_iter().rev() {
             if let Some(c)=self.rules.iter().find(|c| c.extensions.iter().any(|ext|ext==&name[i+1..])) {return Some(c);}
         }
-        self.rules.iter().find(|c| c.category_id=="cat_other")
+        None
+    }
+
+    pub fn classify(&self, filename:&str)->Option<&Category> {
+        self.match_extension(filename)
+            .or_else(|| self.rules.iter().find(|c| c.category_id=="cat_other"))
     }
 
     pub fn output(&self,root:&Path,filename:&str)->PathBuf {
@@ -135,6 +140,9 @@ mod tests {
         assert_eq!(c.output(root,"Report.Pdf"),root.join("Documents"));
         c.rules[0].extensions.push("gz".into());
         assert_eq!(c.output(root,"a.1.taR.GZ"),root.join("Archives"));
+        assert_eq!(c.match_extension("a.1.taR.GZ").map(|v|v.category_id.as_str()),Some("cat_archive"));
+        assert!(c.match_extension(".env").is_none());
+        assert!(c.match_extension("unknown").is_none());
         assert_eq!(c.output(root,".env"),root);
         assert_eq!(c.output(root,"unknown"),root);
         c.rules[0].extensions.push(".GZ".into());

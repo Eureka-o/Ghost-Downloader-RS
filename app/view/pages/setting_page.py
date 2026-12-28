@@ -188,8 +188,7 @@ class SettingPage(QWidget):
         self.downloadFolderPicker.setPath(cfg.downloadFolder.value)
         addCardWidget(self.downloadFolderCard, self.downloadFolderPicker)
 
-        if not self._isRemote:
-            self.categoryRulesCard = CategoryRulesCard(self._categoryService)
+        self.categoryRulesCard = CategoryRulesCard(self._categoryService)
 
         self.speedLimitationCard = SpinBoxSettingCard(
             FluentIcon.SPEED_OFF, self.tr("下载限速"),
@@ -222,31 +221,22 @@ class SettingPage(QWidget):
             ),
             self.speedLimitationCard,
         ])
-        if not self._isRemote:
-            generalCards.append(
-                SwitchSettingCard(FluentIcon.HISTORY, self.tr("保留文件修改时间"),
-                                  self.tr("下载完成后将文件的修改时间设为服务器提供的 Last-Modified 值"),
-                                  cfg.shouldPreserveLastModified),
-            )
         generalCards.extend([
+            SwitchSettingCard(FluentIcon.HISTORY, self.tr("保留文件修改时间"),
+                              self.tr("下载完成后将文件的修改时间设为服务器提供的 Last-Modified 值"),
+                              cfg.shouldPreserveLastModified),
             self.downloadFolderCard,
             SwitchSettingCard(FluentIcon.HISTORY, self.tr("记住上次使用的下载路径"),
                               self.tr("新建任务默认使用上次下载的文件夹，无记录时使用默认下载路径"),
                               cfg.shouldUseLastFolder),
-        ])
-        if not self._isRemote:
-            generalCards.append(self.categoryRulesCard)
-        generalCards.append(
+            self.categoryRulesCard,
             ComboBoxSettingCard(cfg.nameConflict, FluentIcon.COPY, self.tr("同名文件"),
                                 self.tr("下载目录中已有同名文件时的处理方式"),
                                 texts=[self.tr("保留两者"), self.tr("覆盖"), self.tr("询问")]),
-        )
-        if not self._isRemote:
-            generalCards.append(
-                SwitchSettingCard(FluentIcon.BROOM, self.tr("自动移除缺失的任务"),
-                                  self.tr("文件被删除、移走或所在磁盘未连接时，自动从列表中移除已完成的任务"),
-                                  cfg.shouldRemoveMissingTasks),
-            )
+            SwitchSettingCard(FluentIcon.BROOM, self.tr("自动移除缺失的任务"),
+                              self.tr("文件被删除、移走或所在磁盘未连接时，自动从列表中移除已完成的任务"),
+                              cfg.shouldRemoveMissingTasks),
+        ])
         self.generalGroup.addSettingCards(generalCards)
         self.addSettingGroup(self.generalGroup)
 

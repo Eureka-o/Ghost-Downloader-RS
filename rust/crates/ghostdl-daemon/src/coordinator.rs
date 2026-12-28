@@ -122,7 +122,10 @@ impl TaskEntry {
     fn apply_record(&mut self,mut record:TaskRecord){
         // An FTP worker deliberately strips credentials from every event.
         record.options.ftp_login=self.record.options.ftp_login.take();
-        record.options.category_id=self.record.options.category_id.take();
+        record.options.category_id=match self.files.category_override(){
+            Some(choice)=>choice,
+            None=>record.options.category_id,
+        };
         if record.output_owned {record.options.output_identity=self.files.identity();}
         self.record=record;
     }
@@ -285,6 +288,7 @@ pub struct DaemonCoordinator {
 
     idle_since: Option<Instant>,
     idle_optimized: bool,
+    keep_awake: bool,
     allow_auto_exit: bool,
     idle_exit_delay: Duration,
     idle_exit_since: Option<Instant>,
@@ -415,6 +419,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         tray_handle: opts.tray_handle,
         idle_since: Some(Instant::now()),
         idle_optimized: false,
+        keep_awake: false,
         allow_auto_exit: opts.allow_auto_exit,
         idle_exit_delay: opts.idle_exit_delay,
         idle_exit_since: None,
@@ -1024,9 +1029,18 @@ impl DaemonCoordinator {
         }
     }
 
+    fn sync_keep_awake(&mut self, active: bool) {
+        if self.keep_awake != active {
+            win32::set_keep_awake(active);
+            self.keep_awake = active;
+        }
+    }
+
     fn update_idle_state(&mut self) {
         if self.batching {return;}
-        if self.ui_clients.has_ui() || self.tasks.values().any(|t| t.record.status.is_transferring()) {
+        let transferring = self.tasks.values().any(|t| t.record.status.is_transferring());
+        self.sync_keep_awake(transferring);
+        if self.ui_clients.has_ui() || transferring {
             self.idle_since = None;
             if self.idle_optimized {
                 win32::set_efficiency_mode(false);
@@ -1139,6 +1153,7 @@ impl DaemonCoordinator {
         if queue_changed {
             self.persist_waiting_order();
         }
+        self.sync_keep_awake(active > 0);
     }
 
     fn handle_engine_event(&mut self, ev: EngineEvent) {
@@ -1905,6 +1920,7 @@ impl DaemonCoordinator {
                         auto_start,
                         conflict_policy,
                         headers,
+                        category_id,
                     } => {
                         let msg = self.handle_confirm_draft(
                             &draft_id,
@@ -1914,6 +1930,7 @@ impl DaemonCoordinator {
                             auto_start,
                             conflict_policy,
                             headers,
+                            category_id,
                         );
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
@@ -2036,11 +2053,52 @@ impl DaemonCoordinator {
         self.create_transfer(spec,Default::default())
     }
 
+    fn resolve_category(
+        &self,
+        category_id: Option<String>,
+        filename: &str,
+        explicit_folder: bool,
+    ) -> Result<(Option<String>, Option<PathBuf>, bool), TaskError> {
+        match category_id {
+            // Empty string explicitly selects "uncategorized" and skips auto-routing.
+            Some(id) if id.trim().is_empty() => Ok((
+                None,
+                (!explicit_folder).then(|| self.config.download_folder.clone()),
+                false,
+            )),
+            Some(id) => {
+                let Some(rule) = self.config.categories.rules.iter().find(|c| c.category_id == id) else {
+                    return Err(TaskError::permanent(
+                        "invalid_category",
+                        "分类已更改，请重新选择。",
+                        None,
+                    ));
+                };
+                let route = (!explicit_folder).then(|| {
+                    rule.directory(&self.config.download_folder)
+                        .unwrap_or_else(|| self.config.download_folder.clone())
+                });
+                Ok((Some(id), route, false))
+            }
+            None => {
+                let matched = self
+                    .config
+                    .categories
+                    .enabled
+                    .then(|| self.config.categories.match_extension(filename))
+                    .flatten()
+                    .map(|c| c.category_id.clone());
+                Ok((matched, None, !explicit_folder))
+            }
+        }
+    }
+
     fn create_transfer(&mut self, mut spec:CreateTaskSpec,mut options:ghostdl_core::task::TransferOptions)->IpcServerMsg{
         if let Some(proxy)=&options.proxy&&let Err(msg)=edit_transfer::proxy_valid(proxy){return IpcServerMsg::Error(TaskError::permanent("invalid_proxy",msg,None));}
         options.output_identity=None;
         options.verify_existing=false;
-        options.auto_directory=spec.folder.is_none();
+        let explicit_folder=spec.folder.is_some();
+        options.auto_directory=!explicit_folder;
         let (url,hint)=if options.media.as_ref().is_some_and(|media|media.local_manifest){
             let stem=Path::new(&spec.url).file_stem().and_then(|s|s.to_str()).map(|s|format!("{s}.mp4"));
             (spec.url.clone(),stem)
@@ -2058,13 +2116,6 @@ impl DaemonCoordinator {
         }
         if options.torrent.is_some()&&!self.config.torrent_enabled{return IpcServerMsg::Error(transfers::bt_consent());}
         if let Err(err)=transfers::validate_options(&spec,&options){return IpcServerMsg::Error(err);}
-        if let Some(id)=options.category_id.as_ref(){
-            let Some(rule)=self.config.categories.rules.iter().find(|c|&c.category_id==id)else{
-                return IpcServerMsg::Error(TaskError::permanent("invalid_category","分类已更改，请重新选择。",None));
-            };
-            if spec.folder.is_none(){spec.folder=rule.directory(&self.config.download_folder);}
-            options.auto_directory=false;
-        }
         if let Some(item)=&options.zip_entry && spec.filename.is_none(){spec.filename=item.rsplit('/').next().map(str::to_string);}
         if let Some(media)=&options.media{
             if let Err(e)=crate::runtimes::check_media(&self.storage,&spec.url,media){return IpcServerMsg::Error(e);}
@@ -2087,7 +2138,15 @@ impl DaemonCoordinator {
             })
             .unwrap_or_else(|| format!("download_{task_id}"));
 
-        let folder=spec.folder.unwrap_or_else(||self.config.categories.output(&self.config.download_folder,&check_name));
+        let (category_id, category_folder, auto_directory) =
+            match self.resolve_category(options.category_id.take(), &check_name, explicit_folder) {
+                Ok(v) => v,
+                Err(err) => return IpcServerMsg::Error(err),
+            };
+        options.category_id = category_id;
+        options.auto_directory = auto_directory;
+
+        let folder=spec.folder.or(category_folder).unwrap_or_else(||self.config.categories.output(&self.config.download_folder,&check_name));
         if !folder.is_absolute() || std::fs::create_dir_all(&folder).is_err() {
             return IpcServerMsg::Error(TaskError::permanent(
                 "invalid_folder",format!("无效或无法创建的保存目录: {}",folder.display()),None
@@ -2171,6 +2230,7 @@ impl DaemonCoordinator {
         auto_start: bool,
         conflict_policy: Option<ConflictPolicy>,
         headers: Option<BTreeMap<String, String>>,
+        category_id: Option<String>,
     ) -> IpcServerMsg {
         let Some(draft) = self.drafts.get(draft_id).cloned() else {
             return IpcServerMsg::Error(TaskError::permanent(
@@ -2228,6 +2288,13 @@ impl DaemonCoordinator {
                 None,
             ));
         }
+        let (resolved_category, _, _) =
+            match self.resolve_category(category_id, &entry.record.name, true) {
+                Ok(v) => v,
+                Err(err) => return IpcServerMsg::Error(err),
+            };
+        entry.record.options.category_id = resolved_category;
+        entry.record.options.auto_directory = false;
         if torrent{entry.record.provider=ProviderKind::Torrent;entry.record.options.torrent=Some(self.config.torrent.clone());}
         // Commit the task durably BEFORE removing the draft from memory or disk.
         if let Err(e) = self.storage.save_task(&entry.record) {
@@ -2822,6 +2889,13 @@ impl DaemonCoordinator {
             Err(err) => return reject(err.message),
         };
         entry.record.options.auto_directory=payload.path.as_deref().is_none_or(|s|s.trim().is_empty());
+        if self.config.categories.enabled {
+            entry.record.options.category_id = self
+                .config
+                .categories
+                .match_extension(&entry.record.name)
+                .map(|c| c.category_id.clone());
+        }
         if let Some(media)=payload.media{
             entry.record.provider=ProviderKind::Media;
             entry.record.options.media=Some(media);
@@ -2894,6 +2968,16 @@ impl DaemonCoordinator {
             .await;
         if let Some(tray) = &self.tray_handle {
             tray.request_close();
+        }
+        self.sync_keep_awake(false);
+    }
+}
+
+impl Drop for DaemonCoordinator {
+    fn drop(&mut self) {
+        if self.keep_awake {
+            win32::set_keep_awake(false);
+            self.keep_awake = false;
         }
     }
 }

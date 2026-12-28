@@ -109,8 +109,16 @@ def test_task_service_identity_signals_and_actions(qapp):
         svc.moveToFront(["t2"])
         assert ipc.calls[-1] == ("MoveToFront", {"taskIds": ["t2"]})
 
-        # Unsupported ops emit controlled error
+        # Real category updates send SetCategory IPC command
         svc.setCategory(t1, "cat")
+        assert ipc.calls[-1] == ("SetCategory", {"taskIds": ["t1"], "categoryId": "cat"})
+        svc.setCategory(t1, "")
+        assert ipc.calls[-1] == ("SetCategory", {"taskIds": ["t1"], "categoryId": None})
+        svc.setCategoryBatch([t1, svc.taskById("t2")], "cat_video")
+        assert ipc.calls[-1] == ("SetCategory", {"taskIds": ["t1", "t2"], "categoryId": "cat_video"})
+
+        # Unsupported ops emit controlled error
+        svc.updateSelection(t1, {0})
         assert any(e[0] == "cmdFailed" for e in events)
 
         # Complete -> tasksAllCompleted

@@ -226,6 +226,8 @@ pub enum IpcClientMsg {
         conflict_policy: Option<ConflictPolicy>,
         #[serde(default)]
         headers: Option<BTreeMap<String, String>>,
+        #[serde(default)]
+        category_id: Option<String>,
     },
     PinDraft{draft_id:DraftId,pinned:bool},
     DismissDraft {

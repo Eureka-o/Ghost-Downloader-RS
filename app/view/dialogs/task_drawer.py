@@ -269,6 +269,9 @@ class InfoCard(DetailCard):
         self.pathRow.setValue(self._task.outputPath)
         self.sizeRow.setVisible(self._task.fileSize > 0)
         self.sizeRow.setValue(toReadableSize(self._task.fileSize))
+        category = self._categoryService.categoryById(self._task.category) if self._task.category else None
+        self.categoryRow.setVisible(cfg.isCategoryEnabled.value)
+        self.categoryRow.setValue(toCategoryName(category) if category else self.tr("未分类"))
         self.completedRow.setVisible(bool(self._task.completedAt))
         self.completedRow.setValue(toTimeText(self._task.completedAt) if self._task.completedAt else "")
 
