@@ -298,7 +298,8 @@ def main():
     common = {"initialWorkers": 8, "minSegmentBytes": 2 * MIB}
     settings = {"previous": common, "candidate": common, "defaults": {"autoSpeedup": True},
                 "previous8": {**common, "autoSpeedup": False},
-                "candidate4": {**common, "initialWorkers": 4},
+                **{f"candidate{n}": {**common, "initialWorkers": n, "autoSpeedup": False}
+                   for n in (1, 2, 4, 8)},
                 "dense": {**common, "sparseFiles": False}}
     executables = {name: args.baseline.resolve() if name.startswith("previous") else args.candidate.resolve()
                    for name in settings}
@@ -314,7 +315,7 @@ def main():
             if case in ("short", "capped"):
                 engines.append("defaults")
             if case == "fast":
-                engines += ["previous8", "candidate4", "dense"]
+                engines += ["previous8", "candidate1", "candidate2", "candidate4", "candidate8", "dense"]
             for i in range(args.rounds):
                 for name in engines[i:] + engines[:i]:
                     entry = measure(case, name, runner, executables, settings)
