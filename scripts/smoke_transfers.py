@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from concurrent.futures import Future
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +26,13 @@ class Origin(ThreadingHTTPServer):
 
     def __init__(self):
         self.content = memoryview(payload(8 * MIB))
+        self.zipFiles = {"nested/selected.txt": b"selected ZIP content\n" * 128,
+                         "nested/unselected.txt": b"unselected ZIP content\n"}
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+            for name, content in self.zipFiles.items():
+                zipped.writestr(name, content)
+        self.zipContent = memoryview(archive.getvalue())
         self.resume = threading.Event()
         self.requests = []
         self.lock = threading.Lock()
@@ -43,11 +52,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin"):
+        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin", "/archive.zip"):
             self.send_error(404)
             return
         origin = self.server
-        content = origin.content
+        content = origin.zipContent if self.path == "/archive.zip" else origin.content
         header = self.headers.get("Range")
         start, end = 0, len(content) - 1
         if header:
@@ -221,6 +230,49 @@ def assessCli(exe, pipeName, origin, folder):
     print(f"PASS {version} CLI subprocess add/wait, JSON, exit 0 and exact output", flush=True)
 
 
+def smokeArchive(client, origin, folder):
+    url = f"http://127.0.0.1:{origin.server_port}/archive.zip"
+    entries = call(client, "ListArchive", {"url": url, "headers": {}})
+    paths = {item["relativePath"]: item for item in entries}
+    if set(paths) != set(origin.zipFiles) or any(
+        paths[name]["url"] != url or paths[name]["size"] != len(content)
+        for name, content in origin.zipFiles.items()
+    ):
+        raise RuntimeError(f"Unexpected ZIP catalog: {entries}")
+    selected = "nested/selected.txt"
+    target = folder.joinpath(*selected.split("/"))
+    reply = call(client, "CreateTransfer", {
+        "spec": {"url": paths[selected]["url"], "filename": target.name,
+                 "folder": str(target.parent), "headers": {},
+                 "conflictPolicy": "RENAME", "autoStart": True},
+        "options": {"zipEntry": selected},
+    })
+    completed = waitTask(client, reply["taskId"], "completed")
+    if (Path(completed["outputFolder"]) / completed["name"] != target
+            or not target.is_file() or target.read_bytes() != origin.zipFiles[selected]
+            or folder.joinpath("nested", "unselected.txt").exists()):
+        raise RuntimeError(f"Unexpected ZIP selection output: {completed}")
+    requests = [item for item in origin.snapshot() if item[0] == "/archive.zip"]
+    if not requests or any(not item[4] for item in requests):
+        raise RuntimeError(f"ZIP requests were not range-only: {requests}")
+    print("PASS loopback ZIP catalog and selected file exact output", flush=True)
+
+
+def smokeToolsStatus(client, origin):
+    beforeTasks = call(client, "GetState")["tasks"]
+    beforeRequests = origin.snapshot()
+    status = call(client, "ToolsStatus")
+    if (not isinstance(status, dict) or not isinstance(status.get("status"), dict)
+            or not isinstance(status["status"].get("directory"), str)
+            or {item.get("tool") for item in status["status"].get("tools", [])}
+            != {"ffmpeg", "yt-dlp", "aria2c", "kelpie", "deno"}
+            or status.get("latest") is not None):
+        raise RuntimeError(f"Unexpected tools status: {status}")
+    if call(client, "GetState")["tasks"] != beforeTasks or origin.snapshot() != beforeRequests:
+        raise RuntimeError("ToolsStatus changed tasks or made a loopback request")
+    print("PASS UI ToolsStatus reports tools without starting a download", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path, help="Path to packaged daemon .exe")
@@ -255,12 +307,18 @@ def main():
         serverThread.start()
         process = None
         pipe = None
+        uiPipe = None
         try:
             process = subprocess.Popen([str(exe), "--no-tray", "--silent", "--pipe", pipeName,
                                         "--data-dir", str(profile)], stdin=subprocess.DEVNULL)
             pipe = connect(pipeName, process)
             client = Daemon(pipe)
             call(client, "Hello", {"clientId": "transfer-smoke", "role": "launcher"})
+            uiPipe = connect(pipeName, process)
+            uiClient = Daemon(uiPipe)
+            call(uiClient, "Hello", {"clientId": "transfer-smoke-ui", "role": "ui"})
+            smokeToolsStatus(uiClient, origin)
+            smokeArchive(uiClient, origin, output)
             smokeTransfers(client, origin, output, sha256(origin.content).hexdigest())
             assessCli(exe, pipeName, origin, output)
             call(client, "ShutdownDaemon")
@@ -277,6 +335,8 @@ def main():
             finally:
                 if pipe is not None:
                     pipe.close()
+                if uiPipe is not None:
+                    uiPipe.close()
                 origin.shutdown()
                 serverThread.join(timeout=2)
 
