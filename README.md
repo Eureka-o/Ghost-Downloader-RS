@@ -22,9 +22,12 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 └── MSFluentWindow, TaskPage, TaskCard, TaskDraftDialog, TaskDrawer, SettingPage
 ```
 
-## Features (v0.2.3)
+## Features (v0.2.4)
 
-Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.3.md).
+Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.4.md).
+
+- **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks the matching daemon to shut down and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
+- **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
 - **Single-file HTTP recovery.** Workers write to their assigned offsets in one partial file. A progress map records confirmed ranges. When a server ignores Range, the downloader can compare existing bytes and fill gaps. The completed file is renamed in place without a full-file merge. A crash can lose progress since the last successful checkpoint.
@@ -83,8 +86,11 @@ $env:APPDATA = "$testRoot\roaming"
 ```powershell
 cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc -p ghostdl-daemon
 .\.venv\Scripts\python.exe -B scripts\build_ui.py --output-dir ..\ghost-rs-validation\ui-build
+Copy-Item rust\target\x86_64-pc-windows-msvc\release\Ghost-Downloader-RS.exe ..\ghost-rs-validation\ui-build
 makensis /INPUTCHARSET UTF8 /DPYTHON_EXE="$PWD\.venv\Scripts\python.exe" /DINPUT_DIR="<stage_dir>" /DOUTPUT_DIR="<out_dir>" scripts\Ghost-Downloader-RS.nsi
 ```
+
+The NSIS script embeds the matching `setup-upgrade.exe` from the Rust release directory. Set `/DUPGRADE_EXE=...` if using a custom target directory. Only the daemon belongs in the UI stage.
 
 ## License & Attribution
 
