@@ -273,6 +273,30 @@ jobs:
             "- SHA-256: ``$sha256``"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
+      - name: Verify portable extraction against the tested Windows bundle
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $setup = Get-Item -LiteralPath "dist\release\Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64-Setup.exe"
+          $stage = Join-Path $env:RUNNER_TEMP "ghost-ui-stage"
+          $target = Join-Path $env:RUNNER_TEMP "rs-portable-check"
+          if (Test-Path -LiteralPath $target) { throw "Expected a fresh extraction directory" }
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList "/S /PORTABLE /D=$target" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Setup /PORTABLE failed with code $($process.ExitCode)" }
+          $files = @(Get-ChildItem -LiteralPath $stage -Recurse -Force -File)
+          $installed = @(Get-ChildItem -LiteralPath $target -Recurse -Force -File)
+          if ($files.Count -eq 0 -or $files.Count -ne $installed.Count) {
+            throw "Unexpected portable file count: $($installed.Count) versus $($files.Count)"
+          }
+          foreach ($file in $files) {
+            $name = [IO.Path]::GetRelativePath($stage, $file.FullName)
+            $path = Join-Path $target $name
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $path).Hash) {
+              throw "Extracted file differs from the tested build: $name"
+            }
+          }
+          Write-Host "PASS portable Setup extracted $($files.Count) files, all matching SHA-256"
+
       - name: Upload Setup.exe artifact
         uses: actions/upload-artifact@v4
         with:

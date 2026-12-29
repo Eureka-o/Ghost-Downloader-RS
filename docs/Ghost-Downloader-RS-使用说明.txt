@@ -3,7 +3,7 @@ Windows x64 · 支持 Windows 10 或 11
 
 安装与目录
 
-1. 若先前安装或运行了旧版 Ghost Downloader，请先暂停或完成下载并从系统托盘退出，避免浏览器扩展连接到旧实例。
+1. 请先暂停或完成下载并从系统托盘退出旧版。若已安装旧版 Ghost Downloader RS，请先从 Windows“已安装的应用”卸载旧程序，再安装新版。卸载程序会保留默认用户目录中的配置与任务、下载目录中的文件和断点。若先前仅解压使用，请将新版解压到新的空目录，保留旧目录和用户数据。
 2. 运行 Ghost-Downloader-RS-v0.2.3-Windows-x64-Setup.exe。默认安装目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。
 3. 安装组件默认勾选“允许浏览器扩展唤醒 Ghost Downloader RS”，注册 ghostdownloader:// 协议关联，便于浏览器扩展在后台退出后重新唤醒本程序。若仅需免安装解压，可勾选“仅解压程序（不建快捷方式、不改协议关联）”，或使用命令行参数 /PORTABLE。
 4. 默认下载保存路径自动读取 Windows 系统“下载”文件夹（含自定义迁移目录），默认用户数据目录为 %LOCALAPPDATA%\GhostDownloaderRS。
