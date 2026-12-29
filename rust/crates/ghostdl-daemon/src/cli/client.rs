@@ -2,7 +2,7 @@ use super::parse::Endpoint;
 use super::{CliError, Result};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
-    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, default_ipc_pipe_name,
+    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, agent_ipc_pipe_name, default_ipc_pipe_name,
     encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -26,23 +26,25 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(100);
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Endpoint {
-    pub(super) fn name(&self) -> String {
+    fn name(&self, agent: bool) -> String {
         if let Some(pipe) = &self.pipe {
             pipe.clone()
         } else if let Some(dir) = &self.data_dir {
             let mut key = DefaultHasher::new();
             dir.hash(&mut key);
             format!(r"\\.\pipe\GhostDownloaderRS.Cli.{:016x}", key.finish())
+        } else if agent {
+            agent_ipc_pipe_name()
         } else {
             default_ipc_pipe_name()
         }
     }
 
-    fn start(&self, name: &str) -> Result<()> {
+    fn start(&self, name: &str, agent: bool) -> Result<()> {
         let error = || CliError::new("daemon_start", "Could not start the background service.");
         let exe = std::env::current_exe().map_err(|_| error())?;
         let mut child = Command::new(exe);
-        child.arg("--silent");
+        child.arg(if agent { "--agent-daemon" } else { "--silent" });
         if let Some(dir) = &self.data_dir {
             child
                 .arg("--no-tray")
@@ -50,6 +52,10 @@ impl Endpoint {
                 .arg(name)
                 .arg("--data-dir")
                 .arg(dir);
+        } else if !agent {
+            // A CLI cold start owns its idle policy. Never change a running
+            // desktop instance's settings or the saved user preference.
+            child.arg("--auto-exit");
         }
         // Stdio::null redirects the daemon's standard streams, but Windows can
         // still inherit the CLI's pipe handles and keep its caller waiting for EOF.
@@ -87,7 +93,8 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self> {
-        let name = endpoint.name();
+        let agent = endpoint.pipe.is_none() && endpoint.data_dir.is_none() && crate::agent::use_agent();
+        let name = endpoint.name(agent);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut startup = None;
         let mut previous_missing = false;
@@ -112,7 +119,7 @@ impl Client {
                             ));
                         }
                         if let Some(guard) = startup_guard(&name)? {
-                            endpoint.start(&name)?;
+                            endpoint.start(&name, agent)?;
                             startup = Some(guard);
                         }
                     }

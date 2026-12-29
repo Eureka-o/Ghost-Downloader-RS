@@ -28,6 +28,10 @@ pub fn default_ipc_pipe_name() -> String {
     format!(r"\\.\pipe\GhostDownloaderRS.Ipc.{tag}")
 }
 
+pub fn agent_ipc_pipe_name() -> String {
+    format!("{}.Agent", default_ipc_pipe_name())
+}
+
 pub fn encode_ipc_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let payload = serde_json::to_vec(value).map_err(|e| format!("ipc serialize error: {e}"))?;
     if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {

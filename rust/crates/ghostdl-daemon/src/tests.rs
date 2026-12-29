@@ -722,7 +722,8 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
         pipe_name: pipe_name.clone(),
         enable_ui_launch: false,
         enable_autostart_sync: false,
-        allow_auto_exit: false,
+        agent_mode: false,
+        auto_exit_override: Some(false),
         idle_exit_delay: Duration::from_secs(15),
         ws_port_override: Some(0),
         startup_route: None,
@@ -1388,7 +1389,8 @@ async fn start_test_daemon(
         pipe_name: pipe_name.clone(),
         enable_ui_launch: false,
         enable_autostart_sync: false,
-        allow_auto_exit: false,
+        agent_mode: false,
+        auto_exit_override: Some(false),
         idle_exit_delay: Duration::from_secs(15),
         ws_port_override: Some(0),
         startup_route: None,
@@ -2150,7 +2152,8 @@ async fn start_auto_exit_test_daemon(
         pipe_name: pipe_name.clone(),
         enable_ui_launch: false,
         enable_autostart_sync: false,
-        allow_auto_exit: true,
+        agent_mode: false,
+        auto_exit_override: None,
         idle_exit_delay: Duration::from_millis(80),
         ws_port_override: Some(0),
         startup_route: None,
@@ -2160,6 +2163,30 @@ async fn start_auto_exit_test_daemon(
         shutdown_token: shutdown.clone(),
     }));
     (pipe_name, shutdown, handle)
+}
+
+#[tokio::test]
+async fn auto_exit_waits_until_the_last_cli_disconnects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (pipe, _shutdown, daemon) =
+        start_auto_exit_test_daemon(tmp.path().join("data"), tmp.path().join("dl"), |_| {}).await;
+    let mut callers = Vec::new();
+    for _ in 0..2 {
+        let mut cli = ipc_connect(&pipe).await;
+        ipc_send(&mut cli, 1, IpcClientMsg::Hello {
+            client_id: "cli".into(), role: ClientRole::Launcher,
+        }).await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 1).await.message, IpcServerMsg::HelloAck { .. }));
+        callers.push(cli);
+    }
+    callers.pop();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!daemon.is_finished(), "one CLI is still connected");
+    ipc_send(&mut callers[0], 2, IpcClientMsg::GetState).await;
+    assert!(matches!(ipc_recv_reply(&mut callers[0], 2).await.message, IpcServerMsg::State(_)));
+    drop(callers);
+    tokio::time::timeout(Duration::from_secs(2), daemon).await
+        .expect("daemon stayed alive after both clients disconnected").unwrap().unwrap();
 }
 
 #[tokio::test]

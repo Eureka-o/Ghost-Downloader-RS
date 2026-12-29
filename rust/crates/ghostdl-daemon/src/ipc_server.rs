@@ -6,6 +6,7 @@ use ghostdl_core::ipc::{
 };
 use ghostdl_core::task::TaskError;
 use std::collections::{BTreeMap, VecDeque};
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +19,8 @@ const PIPE_BUFFER_BYTES: u32 = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum IpcCommand {
+    LauncherConnected { conn_id: u64, host: Option<crate::agent::Host> },
+    LauncherDisconnected { conn_id: u64 },
     PanelConnected {conn_id:u64,outbox:IpcOutbox},
     PanelDisconnected {conn_id:u64},
     PanelAction {conn_id:u64,request_id:u64,action:ghostdl_core::ipc::PanelAction},
@@ -215,6 +218,7 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<NamedPipeServer,
 pub async fn run_ipc_server(
     pipe_name: String,
     daemon_id: String,
+    agent_mode: bool,
     cmd_tx: mpsc::UnboundedSender<IpcCommand>,
     accept_cancel: CancellationToken,
     force_close_cancel: CancellationToken,
@@ -252,7 +256,7 @@ pub async fn run_ipc_server(
                 let did = daemon_id.clone();
                 let c = force_close_cancel.clone();
                 tokio::spawn(async move {
-                    handle_pipe_client(conn_id, connected, did, tx, c).await;
+                    handle_pipe_client(conn_id, connected, did, agent_mode, tx, c).await;
                 });
             }
         }
@@ -279,9 +283,17 @@ async fn handle_pipe_client(
     conn_id: u64,
     pipe: NamedPipeServer,
     daemon_id: String,
+    agent_mode: bool,
     cmd_tx: mpsc::UnboundedSender<IpcCommand>,
     cancel: CancellationToken,
 ) {
+    // Use the kernel's pipe peer PID. Never trust a process ID from the wire.
+    let mut peer = 0;
+    if agent_mode {
+        unsafe {
+            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut peer);
+        }
+    }
     let (mut reader, mut writer) = tokio::io::split(pipe);
 
     // 3-second initial handshake expecting ClientFrame with Hello.
@@ -311,8 +323,8 @@ async fn handle_pipe_client(
         return;
     }
 
-    let role = match first.command {
-        IpcClientMsg::Hello { role, .. } => role,
+    let (role, client_id) = match first.command {
+        IpcClientMsg::Hello { role, client_id } => (role, client_id),
         _ => {
             let err_frame = ServerFrame {
                 version: IPC_PROTOCOL_VERSION,
@@ -331,6 +343,18 @@ async fn handle_pipe_client(
         }
     };
 
+    let is_launcher = role == ClientRole::Launcher;
+    if agent_mode && !is_launcher {
+        return;
+    }
+    if is_launcher {
+        let host = if agent_mode && peer != 0 && client_id == "cli" {
+            crate::agent::caller(peer)
+        } else {
+            None
+        };
+        let _ = cmd_tx.send(IpcCommand::LauncherConnected { conn_id, host });
+    }
     let outbox = IpcOutbox::default();
     let writer_cancel = cancel.child_token();
     let writer_cancel_task = writer_cancel.clone();
@@ -418,6 +442,15 @@ async fn handle_pipe_client(
             continue;
         }
 
+        // An agent process has no desktop, browser bridge or configurable RPC listener.
+        if agent_mode && !matches!(frame.command,
+            IpcClientMsg::GetState | IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeFtp { .. }
+            | IpcClientMsg::ListArchive { .. } | IpcClientMsg::ListFiles { .. }
+            | IpcClientMsg::ListTorrent { .. } | IpcClientMsg::CreateTransfer { .. }
+            | IpcClientMsg::BatchAction { .. } | IpcClientMsg::RpcStatus | IpcClientMsg::ShutdownDaemon
+        ) {
+            break;
+        }
         if is_panel {
             let IpcClientMsg::Panel(action)=frame.command else {
                 outbox.send_frame(&ServerFrame{version:IPC_PROTOCOL_VERSION,request_id:Some(frame.request_id),revision:0,
@@ -505,6 +538,9 @@ async fn handle_pipe_client(
     {
         writer_cancel.cancel();
         let _ = writer_task.await;
+    }
+    if is_launcher {
+        let _ = cmd_tx.send(IpcCommand::LauncherDisconnected { conn_id });
     }
     if is_panel{let _=cmd_tx.send(IpcCommand::PanelDisconnected{conn_id});}
     if is_ui {

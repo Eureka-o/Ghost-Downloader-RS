@@ -19,8 +19,11 @@ fn fail(message:&str)->IpcServerMsg{
     IpcServerMsg::Error(TaskError::permanent("rpc_setup",message,None))
 }
 impl Service{
-    pub(super) fn load(root:&Path)->Self{
+    pub(super) fn load(root:&Path, allow_listener:bool)->Self{
         let path=root.join("aria2.dpapi");
+        if !allow_listener {
+            return Self { path, settings: Settings::default(), handle: None };
+        }
         let settings=std::fs::read(&path).ok().filter(|b|b.len()<16384)
             .and_then(|b|win32::dpapi_unprotect(&b).ok())
             .and_then(|b|serde_json::from_slice::<Settings>(&b).ok())

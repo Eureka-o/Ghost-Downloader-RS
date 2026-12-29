@@ -59,7 +59,8 @@ pub struct CoordinatorOptions {
     pub pipe_name: String,
     pub enable_ui_launch: bool,
     pub enable_autostart_sync: bool,
-    pub allow_auto_exit: bool,
+    pub agent_mode: bool,
+    pub auto_exit_override: Option<bool>,
     pub idle_exit_delay: Duration,
     pub ws_port_override: Option<u16>,
     pub startup_route: Option<UiRoute>,
@@ -289,7 +290,9 @@ pub struct DaemonCoordinator {
     idle_since: Option<Instant>,
     idle_optimized: bool,
     keep_awake: bool,
-    allow_auto_exit: bool,
+    auto_exit_override: Option<bool>,
+    launchers: BTreeSet<u64>,
+    agent_hosts: BTreeMap<u32, crate::agent::Host>,
     idle_exit_delay: Duration,
     idle_exit_since: Option<Instant>,
     daemon_idle_since: Option<Instant>,
@@ -320,7 +323,14 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         Some(p)=>Storage::for_profile(p)?,
         None=>Storage::open(opts.data_dir.clone())?,
     };
-    let config = storage.load_or_init_config()?;
+    let mut config = storage.load_or_init_config()?;
+    if opts.agent_mode {
+        config.browser.enabled = false;
+        config.clipboard_suggestions = false;
+        config.download_panel = false;
+        config.notify_complete = false;
+        config.notify_failure = false;
+    }
     ghostdl_core::language::select(&config.language);
     if let Some(tray) = &opts.tray_handle {
         tray.set_theme(config.theme);
@@ -420,7 +430,9 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         idle_since: Some(Instant::now()),
         idle_optimized: false,
         keep_awake: false,
-        allow_auto_exit: opts.allow_auto_exit,
+        auto_exit_override: opts.auto_exit_override,
+        launchers: BTreeSet::new(),
+        agent_hosts: BTreeMap::new(),
         idle_exit_delay: opts.idle_exit_delay,
         idle_exit_since: None,
         daemon_idle_since: None,
@@ -444,6 +456,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
     let ipc_task = tokio::spawn(run_ipc_server(
         opts.pipe_name.clone(),
         daemon_id,
+        opts.agent_mode,
         ipc_tx,
         ipc_accept_cancel,
         ipc_force_close.clone(),
@@ -460,8 +473,10 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         coord.ensure_ui(route);
     }
 
-    let mut rpc=rpc_control::Service::load(&coord.data_dir);
+    let mut rpc=rpc_control::Service::load(&coord.data_dir, !opts.agent_mode);
     let mut tray_rx = opts.tray_rx;
+    let mut host_check = tokio::time::interval(Duration::from_secs(2));
+    host_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -536,6 +551,11 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
                 }
             } => {
                 coord.handle_tray_command(tcmd);
+            }
+            // Poll retained handles only while a known host is alive. No new
+            // process snapshots are needed between CLI calls.
+            _ = host_check.tick(), if !coord.agent_hosts.is_empty() => {
+                coord.agent_hosts.retain(|_, host| host.running());
             }
             // A quiet tray process waits for one deadline and then only for
             // real events. Poll solely for pending snapshots and child exits.
@@ -1015,8 +1035,9 @@ impl DaemonCoordinator {
     }
 
     fn can_auto_exit(&self, rpc_running: bool) -> bool {
-        self.allow_auto_exit
-            && self.config.auto_exit_idle
+        self.auto_exit_override.unwrap_or(self.config.auto_exit_idle)
+            && self.launchers.is_empty()
+            && self.agent_hosts.is_empty()
             && self.daemon_idle(rpc_running)
             && self.ws_sessions.connected_count() == 0
     }
@@ -1686,6 +1707,15 @@ impl DaemonCoordinator {
 
     fn handle_ipc_command(&mut self, cmd: IpcCommand) {
         match cmd {
+            IpcCommand::LauncherConnected { conn_id, host } => {
+                self.launchers.insert(conn_id);
+                if let Some(host) = host {
+                    self.agent_hosts.insert(host.pid, host);
+                }
+            }
+            IpcCommand::LauncherDisconnected { conn_id } => {
+                self.launchers.remove(&conn_id);
+            }
             IpcCommand::PanelConnected{conn_id,outbox}=>self.panel_connect(conn_id,outbox),
             IpcCommand::PanelDisconnected{conn_id}=>self.panels.remove(conn_id),
             IpcCommand::PanelAction{conn_id,request_id,action}=>self.panel_action(conn_id,request_id,action),

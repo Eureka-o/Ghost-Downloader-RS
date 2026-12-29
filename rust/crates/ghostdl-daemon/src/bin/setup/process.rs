@@ -1,6 +1,6 @@
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
-    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, default_ipc_pipe_name,
+    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, agent_ipc_pipe_name, default_ipc_pipe_name,
     encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::io;
@@ -64,7 +64,12 @@ pub fn stop(root: &Path) -> Result<(), String> {
         runtime.block_on(async {
             // The verified pipe may be unreachable or unresponsive. Always allow the
             // processes time to exit before falling back to their retained handles.
-            let _ = tokio::time::timeout(IPC_TIMEOUT, request_shutdown(&processes)).await;
+            let _ = tokio::time::timeout(IPC_TIMEOUT, async {
+                tokio::join!(
+                    request_shutdown(&processes, default_ipc_pipe_name()),
+                    request_shutdown(&processes, agent_ipc_pipe_name()),
+                )
+            }).await;
         });
     }
 
@@ -219,14 +224,15 @@ fn open_target(pid: u32, root: &Path, targets: &[PathBuf; 2]) -> Result<Option<P
     Ok(Some(process))
 }
 
-async fn request_shutdown(processes: &[Process]) -> Option<()> {
-    let pipe_name = default_ipc_pipe_name();
+async fn request_shutdown(processes: &[Process], pipe_name: String) -> Option<()> {
+    let started = Instant::now();
     let mut pipe = loop {
         match ClientOptions::new().open(&pipe_name) {
             Ok(pipe) => break pipe,
             Err(err)
                 if matches!(err.raw_os_error(), Some(code)
-                    if code == ERROR_PIPE_BUSY as i32 || code == ERROR_FILE_NOT_FOUND as i32) =>
+                    if code == ERROR_PIPE_BUSY as i32 || (code == ERROR_FILE_NOT_FOUND as i32
+                        && started.elapsed() < Duration::from_millis(500))) =>
             {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }

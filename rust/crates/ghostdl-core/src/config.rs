@@ -266,7 +266,7 @@ pub struct AppConfig {
     pub start_in_tray: bool,
     #[serde(default)]
     pub auto_start: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_exit_idle: bool,
     #[serde(default="default_close_action")]
     pub close_action:String,
@@ -357,7 +357,7 @@ impl Default for AppConfig {
             huggingface: HuggingFaceConfig::default(),
             start_in_tray: true,
             auto_start: false,
-            auto_exit_idle: false,
+            auto_exit_idle: true,
             close_action:default_close_action(),
             download_panel:false,
             notify_complete: false,
@@ -593,11 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn default_config_disables_auto_exit_and_serializes_browser_fields() {
+    fn default_config_enables_auto_exit_and_serializes_browser_fields() {
         let cfg = AppConfig::default();
-        assert!(!cfg.auto_exit_idle);
+        assert!(cfg.auto_exit_idle);
         let value = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(value["autoExitIdle"], false);
+        assert_eq!(value["autoExitIdle"], true);
+        assert!(serde_json::from_str::<AppConfig>("{}").unwrap().auto_exit_idle);
+        assert!(!serde_json::from_str::<AppConfig>(r#"{"autoExitIdle":false}"#).unwrap().auto_exit_idle);
         assert_eq!(value["hideTrayIcon"], false);
         assert_eq!(value["browser"]["port"], 14370);
         assert_eq!(value["browser"]["autoSelectPort"], true);

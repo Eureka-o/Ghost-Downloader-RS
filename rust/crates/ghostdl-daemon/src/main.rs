@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod associations;
+mod agent;
 mod clipboard;
 mod browser_ws;
 mod catalog;
@@ -230,6 +231,7 @@ async fn send_launcher_command(pipe_name: &str, command: IpcClientMsg) {
 fn main() {
     use associations::AssociationInvocation;
     let raw=std::env::args_os().skip(1).collect::<Vec<_>>();
+    let agent_mode = raw.len() == 1 && raw[0] == "--agent-daemon";
     let associated=associations::parse_invocation(&raw);
     let cli=match &associated{
         Some(Err(_))=>return,
@@ -245,10 +247,18 @@ fn main() {
         }
     };
     let isolated_mode = cli.data_dir.is_some() || cli.pipe_name.is_some();
-    let allow_auto_exit = cli.auto_exit_override.unwrap_or(!isolated_mode);
-    let idle_exit_delay = Duration::from_secs(cli.idle_exit_secs.unwrap_or(15));
-    let pipe_name = cli.pipe_name.unwrap_or_else(default_ipc_pipe_name);
-    let data_dir = cli.data_dir.unwrap_or_else(storage::Storage::default_data_dir);
+    let auto_exit_override = if agent_mode {
+        Some(true)
+    } else {
+        cli.auto_exit_override.or(isolated_mode.then_some(false))
+    };
+    let idle_exit_delay = Duration::from_secs(if agent_mode { 60 } else { cli.idle_exit_secs.unwrap_or(15) });
+    let (pipe_name, data_dir) = if agent_mode {
+        (ghostdl_core::ipc::agent_ipc_pipe_name(), storage::Storage::default_data_dir().join("Agent"))
+    } else {
+        (cli.pipe_name.unwrap_or_else(default_ipc_pipe_name),
+         cli.data_dir.unwrap_or_else(storage::Storage::default_data_dir))
+    };
 
     if cli.shutdown {
         if let Ok(rt) = build_runtime() {
@@ -258,8 +268,9 @@ fn main() {
     }
 
     let _instance_guard = if !isolated_mode {
-        match SingleInstanceGuard::acquire() {
+        match SingleInstanceGuard::acquire(agent_mode) {
             Ok(Some(g)) => Some(g),
+            Ok(None) if agent_mode => return,
             Ok(None) => {
                 if !cli.urls.is_empty() {
                     if let Ok(rt) = build_runtime() {
@@ -289,7 +300,7 @@ fn main() {
         None
     };
 
-    let startup_route = if !cli.silent && !cli.no_tray && cli.urls.is_empty() {
+    let startup_route = if !agent_mode && !cli.silent && !cli.no_tray && cli.urls.is_empty() {
         Some(UiRoute::Main)
     } else {
         None
@@ -299,7 +310,7 @@ fn main() {
     drop(associated);
     let shutdown = CancellationToken::new();
 
-    if cli.no_tray {
+    if cli.no_tray || agent_mode {
         let rt = match build_runtime() {
             Ok(r) => r,
             Err(e) => {
@@ -310,9 +321,10 @@ fn main() {
         let opts = CoordinatorOptions {
             data_dir,
             pipe_name,
-            enable_ui_launch: !isolated_mode,
-            enable_autostart_sync: !isolated_mode,
-            allow_auto_exit,
+            enable_ui_launch: !isolated_mode && !agent_mode,
+            enable_autostart_sync: !isolated_mode && !agent_mode,
+            agent_mode,
+            auto_exit_override,
             idle_exit_delay,
             ws_port_override: None,
             startup_route,
@@ -343,7 +355,8 @@ fn main() {
             pipe_name,
             enable_ui_launch: true,
             enable_autostart_sync: !isolated_mode,
-            allow_auto_exit,
+            agent_mode: false,
+            auto_exit_override,
             idle_exit_delay,
             ws_port_override: None,
             startup_route,
