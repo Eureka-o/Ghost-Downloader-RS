@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from unicodedata import category
 from urllib.parse import urlsplit
 
 from app.rs_bridge.ipc import IpcCommandError
@@ -22,12 +23,46 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
+@dataclass
+class FtpsLogin:
+    source: CollectionSource
+    username: str = field(repr=False)
+    password: str = field(repr=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def payload(self, source: CollectionSource, url: str) -> dict[str, str]:
+        origin = parseOrigin(source.url)
+        if self.source != source or source.isArchive or origin[0] != "ftps" or parseOrigin(url) != origin:
+            raise ValueError("登录信息仅适用于同源 FTPS 目录。")
+        with self._lock:
+            if not self.username:
+                raise ValueError("FTPS 登录信息已清除。")
+            return {"username": self.username, "password": self.password}
+
+    def clear(self):
+        with self._lock:
+            self.username = ""
+            self.password = ""
+
+
+def parseLogin(source: CollectionSource, username: str, password: str) -> FtpsLogin:
+    if source.isArchive or parseOrigin(source.url)[0] != "ftps":
+        raise ValueError("登录仅适用于 FTPS 目录。")
+    if (not username.strip() or ":" in username
+            or len((username + password).encode("utf-8", errors="replace")) > 2048
+            or any(category(ch) in {"Cc", "Cs"} for value in (username, password) for ch in value)):
+        raise ValueError("请检查 FTPS 用户名和密码。")
+    return FtpsLogin(source, username, password)
+
+
 @dataclass(frozen=True)
 class CollectionSource:
     url: str
     isArchive: bool
 
-    def request(self):
+    def request(self, login: FtpsLogin | None = None):
+        if login is not None:
+            return "ListFiles", {"url": self.url, "ftpLogin": login.payload(self, self.url)}
         if self.isArchive:
             return "ListArchive", {"url": self.url, "headers": {}}
         return "ListFiles", {"url": self.url}
@@ -152,7 +187,7 @@ def checkOutput(root: Path, parts: tuple[str, ...]) -> Path:
     return target
 
 
-def buildTransfer(source: CollectionSource, job: CollectionJob, folder: str):
+def buildTransfer(source: CollectionSource, job: CollectionJob, folder: str, login: FtpsLogin | None = None):
     entry = job.entry
     output = checkOutput(Path(folder), entry.parts)
     spec = {
@@ -164,6 +199,8 @@ def buildTransfer(source: CollectionSource, job: CollectionJob, folder: str):
         "autoStart": job.autoStart,
     }
     options = {}
+    if login is not None:
+        options["ftpLogin"] = login.payload(source, entry.url)
     if job.categoryId is not None:
         options["categoryId"] = job.categoryId
     if entry.sha256 is not None:
@@ -173,14 +210,25 @@ def buildTransfer(source: CollectionSource, job: CollectionJob, folder: str):
     return cmdCreateTransfer(spec, options)
 
 
-async def fetchCatalog(ipc, source: CollectionSource) -> list[CollectionEntry]:
-    command, data = source.request()
-    response = await asyncio.wrap_future(ipc.request(command, data, timeoutMs=REQUEST_TIMEOUT_MS))
-    return parseCatalog(source, response)
+async def fetchCatalog(
+    ipc, source: CollectionSource, login: FtpsLogin | None = None,
+) -> list[CollectionEntry] | None:
+    try:
+        command, data = source.request(login)
+        pending = ipc.request(command, data, timeoutMs=REQUEST_TIMEOUT_MS)
+        del data
+        response = await asyncio.wrap_future(pending)
+        return parseCatalog(source, response)
+    except Exception:
+        if login is None:
+            raise
+        # The runner logs uncaught exceptions with tracebacks.
+        return None
 
 
 async def submitBatch(
     ipc, source: CollectionSource, jobs: list[CollectionJob], folder: str, stopped: Event,
+    login: FtpsLogin | None = None,
 ) -> list[CollectionResult]:
     if len(jobs) > MAX_BATCH:
         raise ValueError(f"一次最多提交 {MAX_BATCH} 项。")
@@ -196,14 +244,16 @@ async def submitBatch(
                 checkOutput(output.parent, parsePath(output.name))
                 command, data = cmdTaskAction(job.taskId, "resume")
             else:
-                command, data = buildTransfer(source, job, folder)
+                command, data = buildTransfer(source, job, folder, login)
         except (OSError, ValueError) as error:
             results.append(CollectionResult(job.index, job.taskId, str(error), autoStart=job.autoStart))
             continue
         if stopped.is_set() or not ipc.isConnected:
             break
         try:
-            response = await asyncio.wrap_future(ipc.request(command, data, timeoutMs=REQUEST_TIMEOUT_MS))
+            pending = ipc.request(command, data, timeoutMs=REQUEST_TIMEOUT_MS)
+            del data
+            response = await asyncio.wrap_future(pending)
             if job.taskId:
                 if response.get("type") != "Ack":
                     raise ValueError
@@ -215,7 +265,8 @@ async def submitBatch(
                         not TASK_ID.fullmatch(taskId) or payload.get("drafted") is not False):
                     raise ValueError
         except IpcCommandError as error:
-            results.append(CollectionResult(job.index, job.taskId, str(error), autoStart=job.autoStart))
+            detail = str(error) if login is None else "FTPS 操作失败，请检查登录信息或目录权限。"
+            results.append(CollectionResult(job.index, job.taskId, detail, autoStart=job.autoStart))
         except Exception:
             results.append(CollectionResult(
                 job.index, job.taskId, "服务未确认操作结果，请在任务列表中核对。",

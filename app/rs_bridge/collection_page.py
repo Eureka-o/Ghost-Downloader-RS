@@ -7,7 +7,8 @@ from threading import Event
 from PySide6.QtCore import QSortFilterProxyModel, Qt, Slot
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QGridLayout, QHeaderView, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHeaderView,
+    QLineEdit, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, ComboBox, FluentIcon, LineEdit, PrimaryPushButton, PushButton,
@@ -17,8 +18,66 @@ from qfluentwidgets import (
 from app.config.cfg import cfg
 from app.format import toReadableSize
 from app.rs_bridge.collection import (
-    MAX_BATCH, CollectionEntry, CollectionJob, CollectionResult, fetchCatalog, parseSource, submitBatch,
+    MAX_BATCH, CollectionEntry, CollectionJob, CollectionResult, fetchCatalog, parseLogin,
+    parseOrigin, parseSource, submitBatch,
 )
+
+
+class FtpsLoginDialog(QDialog):
+    def __init__(self, source, parent=None):
+        super().__init__(parent)
+        self.source = source
+        self.login = None
+        self._initWidget()
+        self._initLayout()
+        self._bind()
+
+    def _initWidget(self):
+        self.setWindowTitle(self.tr("登录 FTPS 目录"))
+        self.usernameEdit = QLineEdit(self)
+        self.passwordEdit = QLineEdit(self)
+        for edit in (self.usernameEdit, self.passwordEdit):
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            edit.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+            edit.setAcceptDrops(False)
+            edit.setInputMethodHints(
+                Qt.InputMethodHint.ImhHiddenText | Qt.InputMethodHint.ImhSensitiveData |
+                Qt.InputMethodHint.ImhNoPredictiveText
+            )
+        self.notice = BodyLabel(self.tr(
+            "请分开输入用户名和密码。创建任务后，账号和密码随任务由 Windows DPAPI 保护保存。"
+        ), self)
+        self.notice.setWordWrap(True)
+        self.notice.setMaximumWidth(360)
+        self.errorLabel = BodyLabel("", self)
+        self.buttons = QDialogButtonBox(self)
+        self.buttons.addButton(self.tr("登录"), QDialogButtonBox.ButtonRole.AcceptRole)
+        self.buttons.addButton(self.tr("取消"), QDialogButtonBox.ButtonRole.RejectRole)
+
+    def _initLayout(self):
+        layout = QFormLayout(self)
+        layout.addRow(self.notice)
+        layout.addRow(self.tr("用户名"), self.usernameEdit)
+        layout.addRow(self.tr("密码"), self.passwordEdit)
+        layout.addRow(self.errorLabel)
+        layout.addRow(self.buttons)
+
+    def _bind(self):
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+    def accept(self):
+        try:
+            self.login = parseLogin(self.source, self.usernameEdit.text(), self.passwordEdit.text())
+        except ValueError as error:
+            self.errorLabel.setText(str(error))
+            return
+        super().accept()
+
+    def clear(self):
+        self.login = None
+        self.usernameEdit.setText("")
+        self.passwordEdit.setText("")
 
 
 @dataclass
@@ -45,6 +104,9 @@ class RsCollectionPage(QWidget):
         self._submitting = False
         self._batchStop = Event()
         self._source = None
+        self._login = None
+        self._loginDialog = None
+        self._loginResults = {}
         self._rows = []
         self._selected = set()
         self._results = {}
@@ -54,6 +116,7 @@ class RsCollectionPage(QWidget):
         self.modeBox = ComboBox(self)
         self.urlEdit = LineEdit(self)
         self.fetchButton = PrimaryPushButton(self.tr("获取清单"), self)
+        self.loginButton = PushButton(self.tr("登录 FTPS"), self)
         self.folderEdit = LineEdit(self)
         self.folderButton = PushButton(self.tr("选择目录"), self)
         self.searchEdit = SearchLineEdit(self)
@@ -105,9 +168,10 @@ class RsCollectionPage(QWidget):
         source = QGridLayout()
         source.addWidget(self.modeBox, 0, 0)
         source.addWidget(self.urlEdit, 0, 1)
-        source.addWidget(self.fetchButton, 0, 2)
+        source.addWidget(self.loginButton, 0, 2)
+        source.addWidget(self.fetchButton, 0, 3)
         source.addWidget(self.folderEdit, 1, 0, 1, 2)
-        source.addWidget(self.folderButton, 1, 2)
+        source.addWidget(self.folderButton, 1, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
         source.setColumnStretch(1, 1)
         layout.addLayout(source)
 
@@ -133,6 +197,7 @@ class RsCollectionPage(QWidget):
         self.urlEdit.textChanged.connect(self._onSourceChanged)
         self.urlEdit.returnPressed.connect(self.fetch)
         self.fetchButton.clicked.connect(self.fetch)
+        self.loginButton.clicked.connect(self._openLogin)
         self.folderButton.clicked.connect(self._chooseFolder)
         self.searchEdit.textChanged.connect(self.proxy.setFilterFixedString)
         self.selectButton.clicked.connect(self._selectShown)
@@ -156,21 +221,73 @@ class RsCollectionPage(QWidget):
 
     @Slot()
     def _onSourceChanged(self):
+        self._clearLogin()
         if self._submitting:
-            return
+            self._batchStop.set()
+        self._clearCatalog()
+        self._render()
+
+    def _clearCatalog(self):
         self._source = None
         self._rows.clear()
         self._selected.clear()
         self.model.removeRows(0, self.model.rowCount())
         self.searchEdit.clear()
         self.messageLabel.clear()
+
+    def _canLogin(self):
+        if self.modeBox.currentIndex() != 0:
+            return False
+        try:
+            return parseOrigin(self.urlEdit.text().strip())[0] == "ftps"
+        except ValueError:
+            return False
+
+    @Slot()
+    def _openLogin(self):
+        if (self._closing or not self._connected or self._listing or self._submitting
+                or self._loginDialog is not None or not self._canLogin()):
+            return
+        if self._login is not None:
+            self._clearLogin()
+            self._clearCatalog()
+            self._render()
+            return
+        dialog = FtpsLoginDialog(parseSource(self.urlEdit.text(), False), self)
+        self._loginDialog = dialog
+        dialog.finished.connect(self._onLoginFinished)
+        dialog.open()
         self._render()
+
+    @Slot(int)
+    def _onLoginFinished(self, result):
+        dialog = self._loginDialog
+        self._loginDialog = None
+        try:
+            if (result == QDialog.DialogCode.Accepted and self._connected and not self._closing
+                    and self._canLogin()):
+                self._login = dialog.login
+                self._clearCatalog()
+        finally:
+            dialog.clear()
+            dialog.deleteLater()
+        self._render()
+        if self._login is not None:
+            self.fetch()
+
+    def _clearLogin(self):
+        if self._login is not None:
+            self._login.clear()
+        self._login = None
+        self._loginResults.clear()
+        if self._loginDialog is not None:
+            self._loginDialog.reject()
 
     @Slot()
     def fetch(self):
-        if self._closing or not self._connected or self._listing or self._submitting:
+        if self._closing or not self._connected or self._listing or self._submitting or self._loginDialog:
             return
-        self._onSourceChanged()
+        self._clearCatalog()
         try:
             self._source = parseSource(self.urlEdit.text(), self.modeBox.currentIndex() == 1)
         except ValueError as error:
@@ -180,15 +297,23 @@ class RsCollectionPage(QWidget):
         self._listing = True
         self._render()
         self._runner.submit(
-            fetchCatalog(self._ipc, self._source), done=self._onCatalog, failed=self._onCatalogFailed, owner=self,
+            fetchCatalog(self._ipc, self._source, self._login),
+            done=self._onCatalog, failed=self._onCatalogFailed, owner=self,
         )
 
     def _key(self, entry):
         return self._source, entry.path, entry.url
 
+    def _catalogResults(self):
+        return self._loginResults if self._login is not None else self._results
+
     def _onCatalog(self, entries):
         self._listing = False
         if self._closing or self._source is None:
+            self._render()
+            return
+        if entries is None:
+            self.messageLabel.setText(self.tr("获取 FTPS 清单失败，请检查登录信息、目录权限或连接。"))
             self._render()
             return
         with self._updating():
@@ -200,7 +325,7 @@ class RsCollectionPage(QWidget):
                 status = QStandardItem()
                 for cell in (item, size, status):
                     cell.setEditable(False)
-                row = CollectionRow(entry, item, status, self._results.get(self._key(entry)))
+                row = CollectionRow(entry, item, status, self._catalogResults().get(self._key(entry)))
                 self._rows.append(row)
                 self.model.appendRow([item, size, status])
                 self._setRow(row)
@@ -211,7 +336,9 @@ class RsCollectionPage(QWidget):
         self._listing = False
         if not self._closing:
             if self._source is not None:
-                self.messageLabel.setText(self.tr("获取清单失败：{}").format(str(error)))
+                text = (self.tr("获取 FTPS 清单失败。") if self._login is not None
+                        else self.tr("获取清单失败：{}").format(str(error)))
+                self.messageLabel.setText(text)
             self._render()
 
     def _task(self, row):
@@ -234,7 +361,8 @@ class RsCollectionPage(QWidget):
         detail = result.error if result else ""
         if state == "failed":
             error = task.get("lastError")
-            detail = detail or (error.get("message", "") if isinstance(error, dict) else "")
+            if self._login is None and isinstance(error, dict):
+                detail = detail or error.get("message", "")
             status = self.tr("下载失败")
         elif result and result.isUncertain and not state:
             status = self.tr("待核对")
@@ -310,7 +438,8 @@ class RsCollectionPage(QWidget):
         self._render()
 
     def submit(self, autoStart, *, retry=False):
-        if self._closing or not self._connected or self._submitting or self._listing or self._source is None:
+        if (self._closing or not self._connected or self._submitting or self._listing
+                or self._source is None or self._loginDialog):
             return
         jobs = []
         folder = self.folderEdit.text().strip()
@@ -335,7 +464,7 @@ class RsCollectionPage(QWidget):
         self.messageLabel.setText(self.tr("正在提交 {} 项…").format(len(jobs)))
         self._render()
         self._runner.submit(
-            submitBatch(self._ipc, self._source, jobs, folder, self._batchStop),
+            submitBatch(self._ipc, self._source, jobs, folder, self._batchStop, self._login),
             done=lambda results: self._onBatch(results, len(jobs)),
             failed=self._onBatchFailed,
             owner=self,
@@ -345,11 +474,14 @@ class RsCollectionPage(QWidget):
         self._submitting = False
         if self._closing:
             return
+        if self._source is None:
+            self._render()
+            return
         with self._updating():
             for result in results:
                 row = self._rows[result.index]
                 row.result = result
-                self._results[self._key(row.entry)] = result
+                self._catalogResults()[self._key(row.entry)] = result
                 self._setRow(row)
         failed = sum(bool(result.error) for result in results)
         self.messageLabel.setText(
@@ -362,7 +494,9 @@ class RsCollectionPage(QWidget):
     def _onBatchFailed(self, error):
         self._submitting = False
         if not self._closing:
-            self.messageLabel.setText(self.tr("提交中断，请核对任务列表：{}").format(str(error)))
+            text = (self.tr("提交中断，请核对任务列表。") if self._login is not None or self._source is None
+                    else self.tr("提交中断，请核对任务列表：{}").format(str(error)))
+            self.messageLabel.setText(text)
             self._render()
 
     @Slot(str, object, object)
@@ -400,6 +534,9 @@ class RsCollectionPage(QWidget):
         self._connected = False
         if self._submitting:
             self._batchStop.set()
+        if self._login is not None or self._loginDialog is not None:
+            self._clearLogin()
+            self._clearCatalog()
         if not self._closing:
             self.messageLabel.setText(self.tr("下载服务已断开。"))
             self._render()
@@ -411,7 +548,7 @@ class RsCollectionPage(QWidget):
         self._render()
 
     def _render(self):
-        isBusy = self._listing or self._submitting
+        isBusy = self._listing or self._submitting or self._loginDialog is not None
         isReady = self._connected and not self._closing and not isBusy
         for widget in (self.modeBox, self.urlEdit):
             widget.setEnabled(not self._closing and not self._submitting)
@@ -419,6 +556,10 @@ class RsCollectionPage(QWidget):
             widget.setEnabled(not self._closing and not isBusy)
         self.searchEdit.setEnabled(not self._closing)
         self.fetchButton.setEnabled(isReady and bool(self.urlEdit.text().strip()))
+        canLogin = self._canLogin()
+        self.loginButton.setVisible(canLogin)
+        self.loginButton.setEnabled(isReady and canLogin)
+        self.loginButton.setText(self.tr("退出登录") if self._login is not None else self.tr("登录 FTPS"))
         self.selectButton.setEnabled(not self._closing and not isBusy and bool(self._rows))
         self.clearButton.setEnabled(not self._closing and not isBusy and bool(self._selected))
         canCreate = any(self._rows[index].result is None for index in self._selected)

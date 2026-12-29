@@ -12,8 +12,8 @@ import pytest
 from PySide6.QtCore import QObject, Qt, Signal
 
 from app.rs_bridge.collection import (
-    MAX_BATCH, MAX_CATALOG, CollectionJob, buildTransfer, checkOutput, parseCatalog,
-    parsePath, parseSource, submitBatch,
+    MAX_BATCH, MAX_CATALOG, CollectionEntry, CollectionJob, buildTransfer, checkOutput,
+    parseCatalog, parseLogin, parsePath, parseSource, submitBatch,
 )
 from app.rs_bridge.collection_page import RsCollectionPage
 from app.rs_bridge.ipc import IpcCommandError
@@ -126,6 +126,30 @@ def test_uses_zip_source_safe_subdirectory_and_keep_both(tmp_path):
     assert existing.read_bytes() == b"keep"
 
 
+def test_ftps_login_rejects_other_sources_and_unsafe_children(tmp_path):
+    source = parseSource("ftps://example.com/root/", False)
+    login = parseLogin(source, "account", "passphrase")
+    assert "account" not in repr(login) and "passphrase" not in repr(login)
+    with pytest.raises(ValueError):
+        parseLogin(parseSource("ftp://example.com/root/", False), "account", "passphrase")
+    with pytest.raises(ValueError):
+        parseLogin(source, "account", "bad\nvalue")
+    with pytest.raises(ValueError):
+        parseSource("ftps://example.com/other/", False).request(login)
+    for url in (
+        "ftp://example.com/root/a", "ftps://elsewhere.example/root/a",
+        "ftps://example.com:21/root/a", "ftps://account@example.com/root/a",
+    ):
+        with pytest.raises(ValueError):
+            parseCatalog(source, catalog(item("a", url)))
+        job = CollectionJob(0, CollectionEntry("a", ("a",), url, None, None), None, True)
+        with pytest.raises(ValueError):
+            buildTransfer(source, job, str(tmp_path), login)
+    login.clear()
+    with pytest.raises(ValueError):
+        source.request(login)
+
+
 def test_rejects_invalid_catalog_metadata():
     source = parseSource("https://example.com/a.zip", True)
     for response in (
@@ -230,3 +254,54 @@ def test_page_switch_retry_and_never_resubmit_success(qapp, qtTrap, tmp_path):
     assert [command for command, _ in ipc.calls].count("CreateTransfer") == 3
     ipc.shuttingDown.emit()
     assert not page.fetchButton.isEnabled()
+
+
+def test_page_ftps_login_is_scoped_to_source_and_cleared_on_exit(qapp, qtTrap, tmp_path):
+    source = "ftps://example.com/root/"
+    child = "ftps://EXAMPLE.com:990/root/a.bin"
+    response = catalog(item("a.bin", child))
+    ipc = FakeIpc(
+        response, IpcCommandError("denied", "account: passphrase"),
+        catalog(), IpcCommandError("denied", "account: passphrase"),
+    )
+    runner = FakeRunner()
+    page = RsCollectionPage(ipc, runner, SimpleNamespace(matchByName=lambda name: ""))
+    page.folderEdit.setText(str(tmp_path))
+    page.urlEdit.setText("ftp://example.com/root/")
+    assert page.loginButton.isHidden()
+    page.urlEdit.setText(source)
+    assert not page.loginButton.isHidden()
+    page.loginButton.click()
+    dialog = page._loginDialog
+    dialog.usernameEdit.setText("account")
+    dialog.passwordEdit.setText("passphrase")
+    dialog.accept()
+    assert not dialog.usernameEdit.text() and not dialog.passwordEdit.text()
+    runner.finish()
+    login = {"username": "account", "password": "passphrase"}
+    assert ipc.calls[0] == ("ListFiles", {"url": source, "ftpLogin": login})
+    page.selectButton.click()
+    page.laterButton.click()
+    runner.finish()
+    command, data = ipc.calls[1]
+    assert command == "CreateTransfer"
+    assert data["spec"]["url"] == child
+    assert data["options"]["ftpLogin"] == login
+    assert "passphrase" not in page.model.item(0, 2).text()
+    assert not page._results
+
+    newSource = "ftps://example.com/other/"
+    page.urlEdit.setText(newSource)
+    assert page._login is None and not page._loginResults
+    page.fetch()
+    runner.finish()
+    assert ipc.calls[2] == ("ListFiles", {"url": newSource})
+    page.loginButton.click()
+    dialog = page._loginDialog
+    dialog.usernameEdit.setText("account")
+    dialog.passwordEdit.setText("passphrase")
+    dialog.accept()
+    runner.finish()
+    assert "passphrase" not in page.messageLabel.text()
+    ipc.shuttingDown.emit()
+    assert page._login is None and not page.loginButton.isEnabled()
