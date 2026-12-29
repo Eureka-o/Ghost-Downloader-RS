@@ -262,13 +262,14 @@ impl Adaptive {
     ) -> Self {
         let max = maximum.min(size_slots).max(1);
         let start = if automatic {
-            let suggested = match size_slots {
+            // Short transfers can finish before the first observation window.
+            let width = match size_slots {
                 0..=1 => 1,
-                2..=3 => hint.unwrap_or(2).min(2),
-                4..=7 => hint.unwrap_or(3).min(4),
-                _ => hint.unwrap_or(4).min(8),
+                2..=3 => 2,
+                4..=7 => 4,
+                _ => 8,
             };
-            suggested.min(requested)
+            hint.unwrap_or(width).min(width).min(requested)
         } else {
             requested
         };

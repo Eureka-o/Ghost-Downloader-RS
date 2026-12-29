@@ -16,10 +16,15 @@ fn starting_count_respects_size_site_user_and_mode() {
     assert_eq!(auto(2, 8, None), 2);
     assert_eq!(auto(3, 8, Some(8)), 2);
     assert_eq!(auto(3, 8, Some(1)), 1);
-    assert_eq!(auto(4, 8, None), 3);
+    assert_eq!(auto(4, 8, None), 4);
+    assert_eq!(auto(4, 1, None), 1);
     assert_eq!(auto(6, 8, Some(15)), 4);
     assert_eq!(auto(6, 2, Some(8)), 2);
-    assert_eq!(auto(20, 8, None), 4);
+    assert_eq!(auto(8, 8, None), 8);
+    assert_eq!(auto(20, 8, None), 8);
+    assert_eq!(auto(20, 16, None), 8);
+    assert_eq!(auto(20, 4, None), 4);
+    assert_eq!(Adaptive::new(true, 8, 5, 16, None).target(), 5);
     assert_eq!(auto(20, 8, Some(2)), 2);
     assert_eq!(auto(20, 8, Some(8)), 8);
     assert_eq!(auto(20, 1, Some(8)), 1);
@@ -46,7 +51,7 @@ fn observe_never_ramps_past_remaining_min_segments() {
     );
     assert_eq!(tight.target(), 2);
 
-    let mut capped = Adaptive::new(true, 8, 16, 16, None);
+    let mut capped = Adaptive::new(true, 4, 16, 16, None);
     assert_eq!(capped.target(), 4);
     capped.observe(
         capped.window_start + OBSERVATION,
@@ -61,7 +66,7 @@ fn observe_never_ramps_past_remaining_min_segments() {
 
 #[test]
 fn probes_use_committed_bytes_and_return_unproductive_connections() {
-    let mut policy = Adaptive::new(true, 8, 12, 20, None);
+    let mut policy = Adaptive::new(true, 4, 12, 20, None);
     policy.observe(
         policy.window_start + Duration::from_secs(1),
         100,
@@ -110,7 +115,7 @@ fn persistent_slowdown_shrinks_while_one_noisy_sample_does_not() {
 
 #[test]
 fn end_of_file_bandwidth_limit_or_contention_do_not_train() {
-    let mut policy = Adaptive::new(true, 8, 12, 40, None);
+    let mut policy = Adaptive::new(true, 4, 12, 40, None);
     for (running, left, limited) in [(4, 180, false), (3, LARGE, false), (4, LARGE, true)] {
         policy.observe(
             policy.window_start + OBSERVATION,

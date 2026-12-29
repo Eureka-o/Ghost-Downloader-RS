@@ -134,18 +134,14 @@ def recommendedSubworkerCount(
     maxWorkers = max(1, int(maxWorkers))
     initialWorkers = max(1, int(initialWorkers))
     if fileSize <= 0:
-        return min(4, maxWorkers) if autoSpeedUp else min(initialWorkers, maxWorkers)
+        return min(8, initialWorkers, maxWorkers) if autoSpeedUp else min(initialWorkers, maxWorkers)
     slots = max(1, int(fileSize) // max(1, int(minSegmentBytes)))
     cap = max(1, min(maxWorkers, slots))
     if not autoSpeedUp:
         return max(1, min(initialWorkers, cap))
-    if slots <= 1:
-        return 1
-    if slots <= 3:
-        return min(2, cap)
-    if slots <= 7:
-        return min(3, cap)
-    return min(4, cap, initialWorkers)
+    # Mirror Adaptive::new before the daemon applies its per-site history.
+    width = 8 if slots >= 8 else 4 if slots >= 4 else 2
+    return min(width, cap, initialWorkers)
 
 
 class SubworkerCountCard(OptionCard):

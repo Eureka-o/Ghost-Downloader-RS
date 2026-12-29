@@ -565,7 +565,7 @@ fn default_max_active_tasks() -> u16 {
     3
 }
 fn default_initial_workers() -> u16 {
-    4
+    8
 }
 fn default_max_workers() -> u16 {
     16
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(value["browser"]["autoSelectPort"], true);
         assert_eq!(value["browser"]["pairToken"], "");
         assert_eq!(cfg.browser.should_draft_taken_download, false);
-        assert_eq!(cfg.initial_workers, 4);
+        assert_eq!(cfg.initial_workers, 8);
         let parsed: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(!parsed.browser.should_draft_taken_download);
         let mut lowered = AppConfig {

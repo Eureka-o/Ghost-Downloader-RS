@@ -455,9 +455,12 @@ def test_recommended_subworker_count_and_compact_browser_draft(qapp, qtTrap, tmp
     assert recommendedSubworkerCount(0, 2 * mib, 16, 8, False) == 8
     assert recommendedSubworkerCount(851 * 1024, 2 * mib, 16, 4, True) == 1
     assert recommendedSubworkerCount(4 * mib, 2 * mib, 16, 4, True) == 2
-    assert recommendedSubworkerCount(10 * mib, 2 * mib, 16, 4, True) == 3
+    assert recommendedSubworkerCount(10 * mib, 2 * mib, 16, 4, True) == 4
+    assert recommendedSubworkerCount(10 * mib, 2 * mib, 16, 1, True) == 1
     assert recommendedSubworkerCount(20 * mib, 2 * mib, 16, 4, True) == 4
-    assert recommendedSubworkerCount(20 * mib, 2 * mib, 16, 8, True) == 4
+    assert recommendedSubworkerCount(20 * mib, 2 * mib, 16, 8, True) == 8
+    assert recommendedSubworkerCount(20 * mib, 2 * mib, 6, 8, True) == 6
+    assert recommendedSubworkerCount(0, 2 * mib, 16, 2, True) == 2
     assert recommendedSubworkerCount(20 * mib, 2 * mib, 16, 2, True) == 2
     # Manual mode still caps at min(maxWorkers, slots)
     assert recommendedSubworkerCount(851 * 1024, 2 * mib, 16, 8, False) == 1
