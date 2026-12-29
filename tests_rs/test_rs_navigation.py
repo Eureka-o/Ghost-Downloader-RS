@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+import warnings
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -143,7 +144,11 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         rect = collection.table.visualRect(collection.proxy.index(1, 0))
         location = rect.center()
         location.setX(rect.left() + 18)
-        QTest.mouseClick(collection.table.viewport(), Qt.MouseButton.LeftButton, pos=location)
+        # Fluent Widgets 1.11.3.6 calls Qt 6's deprecated event.pos() on release.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", r".*QMouseEvent\.pos\(\)", DeprecationWarning,
+                                    r"qfluentwidgets\.components\.widgets\.table_view")
+            QTest.mouseClick(collection.table.viewport(), Qt.MouseButton.LeftButton, pos=location)
         assert collection.model.item(1, 2).text() == "未勾选"
         qapp.processEvents()
         capture(win, f"collection-{theme.value.lower()}.png")
