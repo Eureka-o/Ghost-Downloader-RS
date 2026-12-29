@@ -142,28 +142,32 @@ def loadOffset(checkpoint, size):
     return offset
 
 
-def smokeRecovery(exe, origin, profile, output):
+def smokeRecovery(exe, origin, profile, output, pipeName, upgrade):
     target = output / "recovery.bin"
     size = len(origin.content)
     digest = sha256(origin.content).hexdigest()
-    pipeName = rf"\\.\pipe\GhostDownloaderRS.RecoverySmoke.{uuid.uuid4().hex}"
     with startDaemon(exe, pipeName, profile) as (process, client):
         taskId = addTask(client, origin, target, digest)
         checkpoint = target.with_name(f"{target.name}.{taskId}.ghostdl.ghd")
         partial = checkpoint.with_suffix(".part")
         waitTask(client, taskId, "running", lambda task: loadOffset(checkpoint, size) == 4 * MIB)
         if target.exists() or not partial.is_file():
-            raise RuntimeError("Expected an unpublished partial file before the crash")
+            raise RuntimeError("Expected an unpublished partial file before restart")
         identity = fileIdentity(partial)
         if process.poll() is not None:
-            raise RuntimeError(f"Daemon exited before crash simulation ({process.returncode})")
-        process.terminate()
-        if process.wait(timeout=5) == 0:
-            raise RuntimeError("Expected abnormal daemon exit")
+            raise RuntimeError(f"Daemon exited before restart ({process.returncode})")
+        if upgrade is None:
+            process.terminate()
+            if process.wait(timeout=5) == 0:
+                raise RuntimeError("Expected abnormal daemon exit")
+        else:
+            upgrade()
+            if process.wait(timeout=5) != 0:
+                raise RuntimeError("Installer did not gracefully stop the downloading daemon")
 
     offset = loadOffset(checkpoint, size)
     if offset != 4 * MIB or not partial.is_file() or target.exists():
-        raise RuntimeError(f"Partial checkpoint did not survive the crash (offset {offset})")
+        raise RuntimeError(f"Partial checkpoint did not survive restart (offset {offset})")
     origin.allowResume(offset)
     with startDaemon(exe, pipeName, profile) as (process, client):
         restored = waitTask(client, taskId, "paused")
@@ -191,16 +195,7 @@ def smokeRecovery(exe, origin, profile, output):
     return offset
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", required=True, type=Path, help="Path to packaged daemon .exe")
-    exe = parser.parse_args().exe.resolve()
-    if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("RUNNER_OS") != "Windows"):
-        parser.error("This smoke test requires a Windows GitHub Actions runner")
-    if exe.suffix.lower() != ".exe" or not exe.is_file():
-        parser.error(f"Missing packaged daemon .exe: {exe}")
-
+def runRecovery(exe, pipeName, *, upgrade=None):
     with tempfile.TemporaryDirectory(prefix="ghost-recovery-") as temp, Origin() as origin:
         profile = Path(temp) / "profile"
         output = Path(temp) / "downloads"
@@ -223,12 +218,25 @@ def main():
         serverThread = threading.Thread(target=origin.serve_forever, daemon=True)
         serverThread.start()
         try:
-            offset = smokeRecovery(exe, origin, profile, output)
+            offset = smokeRecovery(exe, origin, profile, output, pipeName, upgrade)
         finally:
             origin.release.set()
             origin.shutdown()
             serverThread.join(timeout=2)
-    print(f"PASS crash recovery skipped {offset} checkpointed bytes, verified SHA-256 and cleanup")
+    mode = "crash" if upgrade is None else "in-place upgrade"
+    print(f"PASS {mode} recovery skipped {offset} checkpointed bytes, verified SHA-256, NTFS file ID and cleanup")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", required=True, type=Path, help="Path to packaged daemon .exe")
+    exe = parser.parse_args().exe.resolve()
+    if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_OS") != "Windows"):
+        parser.error("This smoke test requires a Windows GitHub Actions runner")
+    if exe.suffix.lower() != ".exe" or not exe.is_file():
+        parser.error(f"Missing packaged daemon .exe: {exe}")
+    runRecovery(exe, rf"\\.\pipe\GhostDownloaderRS.RecoverySmoke.{uuid.uuid4().hex}")
 
 
 if __name__ == "__main__":

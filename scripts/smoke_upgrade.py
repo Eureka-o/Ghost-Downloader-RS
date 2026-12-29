@@ -148,14 +148,18 @@ def main():
         notice.write_bytes(original)
         print("PASS changed payload rejected without overwriting user data", flush=True)
 
-        old = subprocess.Popen([str(install / EXE), "--silent", "--no-tray", "--data-dir", str(oldData)])
-        waitPipe(defaultPipe, old)
         other = subprocess.Popen([str(stage / EXE), "--silent", "--no-tray", "--pipe", otherPipe,
                                   "--data-dir", str(otherData)])
         waitPipe(otherPipe, other)
 
-        runInstaller(setup, "/S")
-        require(old.wait(timeout=60) == 0, "old daemon did not exit normally")
+        if args.old_version == "0.2.3":
+            from smoke_recovery import runRecovery
+            runRecovery(install / EXE, defaultPipe, upgrade=lambda: runInstaller(setup, "/S"))
+        else:
+            old = subprocess.Popen([str(install / EXE), "--silent", "--no-tray", "--data-dir", str(oldData)])
+            waitPipe(defaultPipe, old)
+            runInstaller(setup, "/S")
+            require(old.wait(timeout=60) == 0, "old daemon did not exit normally")
         require(other.poll() is None, "upgrade stopped the unrelated daemon")
         waitPipe(otherPipe, other)
         checkPayload(stage, install)

@@ -37,9 +37,6 @@ permissions:
 
 jobs:
   build-windows:
-    permissions:
-      contents: read
-      actions: read
     name: Build Windows x64 Setup
     runs-on: windows-2022
     timeout-minutes: 20
@@ -310,18 +307,13 @@ jobs:
         run: |
           $hashes = [ordered]@{
             "0.2.3" = "24c85a3fe81d85c3365118c0abe72247bfda73b2bdbd476286f4653d67b7baba"
-            "0.2.2" = "fed90277297434b86817a627a7e47238438ba47065ca4c155964e65531ad355f"
             "0.2.1" = "3699e922dcdc848dee1f8a52b268aa4edba1bc153f3ebeca973ce2ac656190fa"
           }
           $version = "${{ steps.version.outputs.version }}"
           $setup = "dist\release\Ghost-Downloader-RS-v$version-Windows-x64-Setup.exe"
           foreach ($old in $hashes.Keys) {
             $name = "Ghost-Downloader-RS-v$old-Windows-x64-Setup"
-            if ($old -eq "0.2.2") {
-              gh run download 52343534387 -n $name -D $env:RUNNER_TEMP
-            } else {
-              gh release download "v$old" -p "$name.exe" -D $env:RUNNER_TEMP
-            }
+            gh release download "v$old" -p "$name.exe" -D $env:RUNNER_TEMP
             $previous = Join-Path $env:RUNNER_TEMP "$name.exe"
             if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $previous).Hash -ne $hashes[$old]) {
               throw "Previous setup checksum mismatch"
