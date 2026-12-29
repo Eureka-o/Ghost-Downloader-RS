@@ -1,5 +1,7 @@
 # Ghost-Downloader-RS
 
+[Install on Windows](#install-on-windows) · [Agent setup](#agent-setup) · [中文安装与 Agent 接入](README_zh.md)
+
 **Ghost-Downloader-RS** is a fork of [XiaoYouChR/Ghost-Downloader-3](https://github.com/XiaoYouChR/Ghost-Downloader-3) (GPL-3.0) that keeps the PySide6 Fluent Widgets desktop UI while replacing the resident download engine and background tray service with a low-memory Rust daemon.
 
 ## Architecture
@@ -28,7 +30,7 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 
 - **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
-- **Agent downloads.** Recognized CLI callers share a separate headless process. Closing the last caller leaves active downloads running. The process exits after 60 idle seconds.
+- **Agent downloads.** Agents share a headless queue separate from the desktop. By default the service stays idle for 15, 120 or 300 seconds based on recent submissions. An agent can also [choose when to exit](#agent-lifetime).
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
 - **Single-file HTTP recovery.** Workers write to their assigned offsets in one partial file. A progress map records confirmed ranges. When a server ignores Range, the downloader can compare existing bytes and fill gaps. The completed file is renamed in place without a full-file merge. A crash can lose progress since the last successful checkpoint.
@@ -37,21 +39,87 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 
 - **HTTP/HTTPS multi-segment downloads**: Range probing, adaptive worker scheduling, single-file offset writes (`.ghostdl.part` + `.ghostdl.ghd`), pause/resume/redownload/move-to-front/remove, speed limiting, conflict policy (`RENAME`/`OVERWRITE`/`ASK`/`SKIP`), and checksum verification.
 - **GitHub & HuggingFace acceleration**: 21 built-in GitHub mirrors, Auto/Custom `{url}` template, latency probing, HuggingFace mirror routing, and DPAPI-protected Bearer token storage.
-- **Official Browser Extension compatibility (WS v2, v3.0.2)**: pairing confirmation, token copy/regeneration, draft vs immediate takeover, non-activating standalone dialogs, and default-enabled `ghostdownloader://` wake association.
+- **Official Browser Extension compatibility (WS v2, v3.0.3)**: pairing confirmation, token copy/regeneration, draft vs immediate takeover, non-activating standalone dialogs, and default-enabled `ghostdownloader://` wake association.
 - **Settings** include tray icon visibility, browser wake association, notifications, clipboard suggestions, User/Portable storage migration and Aria2 RPC configuration.
 - **Low-memory background residency**: closing the main window in background mode terminates the Python UI process, leaving `Ghost-Downloader-RS.exe` in the tray; idle auto-exit stops the daemon when no tasks, UI, or connections remain.
 - **Windows x64 NSIS installer**: `scripts/Ghost-Downloader-RS.nsi` installs to `%LOCALAPPDATA%\Programs\Ghost Downloader RS` with default-enabled protocol wake registration, optional `/PORTABLE` extraction, and safe association rollback on uninstall.
 
-## Command line
+## Install on Windows
 
-The Windows executable accepts terminal commands directly. Run `Ghost-Downloader-RS.exe help` to list them. For one HTTP(S) URL in `$url` and a destination in `$folder`, use the following PowerShell 7 example. The first command can start the background service. Add `--no-start` to `add` if the client must use an existing service.
+On Windows 10 or 11 x64, download the `Windows-x64-Setup.exe` asset from the [latest stable release](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). Check its SHA-256 against `SHA256SUMS.txt`, then run Setup. Keep the existing directory when upgrading. Setup closes the old desktop and Agent processes in that directory. A new installation defaults to `%LOCALAPPDATA%\Programs\Ghost Downloader RS`.
+
+### Unattended installation
+
+An agent with permission to install or upgrade software can use PowerShell 7 below. Skip this step if RS v0.2.5 or newer is already installed and meets your needs. This downloads the installer once, verifies the release asset digest and runs Setup silently for the current user. It needs no additional package manager.
 
 ```powershell
-$exe = ".\Ghost-Downloader-RS.exe"
+$releases = 'https://github.com/Eureka-o/Ghost-Downloader-RS/releases'
+$page = Invoke-WebRequest "$releases/latest" -ErrorAction Stop
+$tag = $page.BaseResponse.RequestMessage.RequestUri.Segments[-1]
+if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Expected a stable release' }
+$base = "$releases/download/$tag"
+$name = "Ghost-Downloader-RS-$tag-Windows-x64-Setup.exe"
+$sums = Invoke-RestMethod "$base/Ghost-Downloader-RS-$tag-SHA256SUMS.txt" -ErrorAction Stop
+$entry = @($sums -split '\r?\n' | Where-Object { $_.EndsWith("  $name") })
+if ($entry.Count -ne 1 -or $entry[0] -notmatch '^[0-9a-f]{64}  ') { throw 'Missing installer checksum' }
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString())) -ErrorAction Stop
+$setup = Join-Path $dir.FullName $name
+Invoke-WebRequest "$base/$name" -OutFile $setup -ErrorAction Stop
+$hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256 -ErrorAction Stop).Hash
+if ("$hash  $name" -ne $entry[0]) { throw 'Installer checksum mismatch' }
+$install = Start-Process -FilePath $setup -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+if ($install.ExitCode -ne 0) { throw "Setup failed with exit code $($install.ExitCode)" }
+```
+
+### Locate and verify the CLI
+
+Run this in the **agent's own Windows shell** to find the registered installation, including custom directories. For a portable copy, set `$exe` to its absolute path instead of reading the registry. The status check does not start a download or wake a stopped service.
+
+```powershell
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GhostDownloaderRS'
+$root = Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation -ErrorAction Stop
+$exe = Join-Path $root 'Ghost-Downloader-RS.exe'
+if ([version](Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.ProductVersion -lt [version]'0.2.5') { throw 'Upgrade RS for Agent controls' }
+$state = & $exe agent-status | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$state.result.defaultMode) { throw 'Agent status unavailable' }
+$state.result
+```
+
+`defaultMode` shows where a plain `add` goes. If it is `desktop`, set `$env:GHOSTDL_MODE = 'agent'` only in the agent's download process and repeat the check. Use the same environment for each subsequent command, including retries in a fresh shell. `running: false` is expected before the first download.
+
+## Agent setup
+
+Install RS on the Windows machine where the agent runs commands. Append the following instruction to each client's user rules, or distribute it through your shared instructions. Keep existing rules. Substitute the full `$exe` path from the check above for `<RS_EXE>`. Start a new session so the client reloads its instructions.
+
+```text
+For direct HTTP(S) file downloads on Windows, use Ghost Downloader RS at "<RS_EXE>".
+Set GHOSTDL_MODE=agent for each downloader process. Submit once with
+add <URL> --folder <absolute-folder> --conflict keep. Parse JSON, save result[0].taskId
+and run wait <taskId> --timeout 600. On timeout query or wait on the same ID.
+Report success only after exit code 0, status completed and checking outputFolder + name.
+Use the default auto policy for several downloads. On the final wait add
+--agent-keepalive exit. Keep Git, package managers and API calls on their native tools.
+```
+
+| Client | Default user instruction file (`~` is your home directory) |
+| --- | --- |
+| [Codex](https://developers.openai.com/codex/guides/agents-md/) | `~/.codex/AGENTS.md` or the active `AGENTS.override.md` in Codex home |
+| [Claude Code](https://code.claude.com/docs/en/memory) | `~/.claude/CLAUDE.md` |
+| [Gemini CLI](https://geminicli.com/docs/cli/gemini-md/) and [Antigravity](https://antigravity.google/docs/rules/) | `~/.gemini/GEMINI.md` |
+| [OpenCode](https://opencode.ai/docs/instructions/) | `~/.config/opencode/AGENTS.md` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | `~/.copilot/copilot-instructions.md` |
+
+For a single project, use the instruction file your client reads in that repository. To verify adoption, ask for a small file you can download and check that the agent reports an RS task ID and the saved path. Process detection only routes calls that reach RS. For enforced use, configure the host's download tool to call the CLI. A remote agent needs access to a Windows runner with RS installed.
+
+## Command line
+
+Run `& $exe help` to list commands. Use the [verified executable](#locate-and-verify-the-cli), one HTTP(S) URL in `$url` and the destination directory in `$folder`. The first command can start the service. Add `--no-start` to `add` if the client must use an existing service.
+
+```powershell
 $added = & $exe add $url --folder $folder --conflict keep | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or !$added.result[0].taskId) { throw "Could not add download" }
 $taskId = $added.result[0].taskId
-$done = & $exe wait $taskId --timeout 600 --no-start | ConvertFrom-Json
+$done = & $exe wait $taskId --timeout 600 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "Check task $taskId before retrying" }
 $file = Join-Path $done.result[0].outputFolder $done.result[0].name
 Get-Item -LiteralPath $file -ErrorAction Stop
@@ -73,7 +141,7 @@ Use the same mode for `add`, `wait` and later queries. To override detection, se
 
 ### Agent lifetime
 
-Use `agent-status` before deciding how to manage an existing Agent process. It returns JSON even when stopped. Check `defaultMode` to see which queue a plain `add` or `wait` would use. If it reports `desktop` for an automation script, set `GHOSTDL_MODE=agent` for all of its download commands. `running` and `busy` describe the Agent service. `hostDetected`, `policy` and `idleSeconds` describe this caller. `otherHolds` counts other reservations. `remainingSeconds` is the shared idle countdown, or `null` while busy or held by a live host.
+`agent-status` returns a JSON `result` object even when stopped. `defaultMode` shows which queue a plain `add` or `wait` would use. `running` and `busy` describe the Agent service. `hostDetected`, `policy` and `idleSeconds` describe this caller. `otherHolds` counts other reservations. `remainingSeconds` is the shared idle countdown, or `null` while busy or held by a live host.
 
 | Expected work | Agent option |
 | --- | --- |

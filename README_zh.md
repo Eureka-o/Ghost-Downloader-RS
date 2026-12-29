@@ -2,6 +2,30 @@
   简体中文 | <a href="README.md">English</a>
 </h4>
 
+## Ghost Downloader RS 安装与 Agent 接入
+
+1. **安装。** Windows 10/11 x64 用户从 [RS 最新稳定版](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest) 下载以 `Windows-x64-Setup.exe` 结尾的安装包，按同页 `SHA256SUMS.txt` 核对 SHA-256。覆盖升级时保留原目录，安装器会通知该目录下的桌面和 Agent 后台保存进度并退出。已获安装授权的 Agent 可使用 [PowerShell 7 安装脚本](README.md#unattended-installation)，需要后台控制功能时请使用 v0.2.5 或更高版本。
+2. **找到程序。** 在 Agent 实际执行命令的 Windows 环境中运行[路径和版本检查](README.md#locate-and-verify-the-cli)。它从当前用户的安装记录读取 `$exe`，支持自定义目录。免安装版直接指定 `Ghost-Downloader-RS.exe` 的完整路径。
+3. **配置规则。** 将下方的 `<程序完整路径>` 换成 `$exe` 的实际值，追加到[各 Agent 的用户指令](README.md#agent-setup)或统一分发的规则中。保留已有内容，开启新会话后生效。仅在一个项目使用时，写入该客户端读取的项目指令即可。
+
+```text
+在 Windows 下载 HTTP(S) 直链文件时，优先用 "<程序完整路径>"。
+每次调用下载器时在子进程设置 GHOSTDL_MODE=agent。
+用 add <URL> --folder <绝对目录> --conflict keep 提交一次，保存 JSON 的 result[0].taskId。
+用 wait <taskId> --timeout 600 等待。超时后按原 ID 查询或等待，避免重复提交。
+退出码为 0、状态为 completed 且 outputFolder 和 name 拼出的文件存在时，再报告成功。
+连续下载用默认 auto，最后一次 wait 加 --agent-keepalive exit。
+Git、包管理器和 API 请求沿用各自工具。
+```
+
+**验证接入。** 让 Agent 下载一个可以公开访问的小文件，检查它返回的任务 ID 和实际保存路径。`agent-status` 只查询状态，`result.defaultMode` 为 `agent` 表示下一条下载命令会走独立队列。`running` 为 `false` 表示当前没有后台，首次提交时会自动启动。进程识别只对已经调用 RS 的命令生效。需要强制执行时，请在宿主的下载工具中指定 RS，远程 Agent 还需能访问安装了 RS 的 Windows 执行环境。
+
+详见 [RS 命令示例](README.md#command-line)、[空闲退出策略](README.md#agent-lifetime)和[中文使用说明](docs/Ghost-Downloader-RS-使用说明.txt)。
+
+---
+
+以下为上游 Ghost Downloader 3 的项目说明。使用 RS 时请以上方的安装方法和命令为准。
+
 <table>
   <thead>
     <tr>
