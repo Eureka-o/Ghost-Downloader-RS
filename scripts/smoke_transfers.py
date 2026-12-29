@@ -60,7 +60,11 @@ class Handler(BaseHTTPRequestHandler):
         content = origin.zipContent if self.path == "/archive.zip" else origin.content
         header = self.headers.get("Range")
         if self.path == "/expired.bin" and header != "bytes=1-1":
-            self.send_error(410)
+            try:
+                self.send_error(410)
+            except ConnectionError:
+                # Another segment already received 410 and canceled its peers.
+                pass
             return
         start, end = 0, len(content) - 1
         if header:
