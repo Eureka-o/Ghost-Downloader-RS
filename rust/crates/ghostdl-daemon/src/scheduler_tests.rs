@@ -37,6 +37,31 @@ fn starting_count_respects_size_site_user_and_mode() {
 }
 
 #[test]
+fn storage_pressure_only_defers_automatic_expansion_for_this_transfer() {
+    let fast = Duration::from_millis(20);
+    let slow = Duration::from_millis(90);
+    let now = Instant::now();
+    let mut plan = Adaptive::new(true, 8, 16, 100, None);
+    plan.observe_first_sync(now, 4, slow, fast);
+    assert_eq!(plan.target(), 8);
+    plan.observe_first_sync(now, 4, fast, slow);
+    assert_eq!(plan.target(), 4);
+    assert_eq!(plan.learned_start(), None);
+    sample(&mut plan, 100);
+    assert_eq!(plan.target(), 4);
+    sample(&mut plan, 100);
+    assert!(plan.target() > 4, "long transfers still probe for more capacity");
+
+    let mut fixed = Adaptive::new(false, 8, 16, 100, None);
+    fixed.observe_first_sync(now, 4, fast, slow);
+    assert_eq!(fixed.target(), 8);
+    let mut limited = Adaptive::new(true, 8, 16, 100, None);
+    limited.reject(now, 8, slow);
+    limited.observe_first_sync(now, 2, fast, slow);
+    assert_eq!(limited.target(), 4);
+}
+
+#[test]
 fn observe_never_ramps_past_remaining_min_segments() {
     let min_seg = 2 * 1024 * 1024;
     let mut tight = Adaptive::new(true, 8, 16, 2, None);

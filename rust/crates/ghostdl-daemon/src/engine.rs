@@ -32,6 +32,8 @@ const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const CHECKPOINT_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
+const FIRST_WAVE: usize = 4;
+const EXPANSION_DELAY: Duration = Duration::from_millis(50);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_GHD_SEGMENTS: usize = 512;
 const MAX_WORKER_RETRIES: u32 = 5;
@@ -1210,6 +1212,14 @@ async fn run_ranged_transfer(
     let mut rejected_worker = None;
     let mut speed_check=SlowRoute::default();
     let started=Instant::now();
+    // Keep all ranges disjoint from the start. On large fresh auto-mode
+    // downloads give four connections a brief head start. If even the first
+    // checkpoint cannot be filled in that time, release the rest immediately.
+    let mut first_wave = ctx.config.auto_speedup && !is_resume
+        && plan.target() > FIRST_WAVE && !ctx.limiter.is_limited()
+        && remaining >= 4 * CHECKPOINT_BYTES_THRESHOLD;
+    let expand = tokio::time::sleep(EXPANSION_DELAY);
+    tokio::pin!(expand);
     let mut next_probe:Option<Box<ProbeResult>>=None;
     // Constructing the future performs no I/O. Poll it only after the slow
     // window. While the server responds, current workers continue writing.
@@ -1247,6 +1257,7 @@ async fn run_ranged_transfer(
                 } else {
                     plan.target().min(active_workers)
                 };
+                let wanted = if first_wave { wanted.min(FIRST_WAVE) } else { wanted };
                 let target = allocation.sync(wanted, active_workers);
                 let rejected = rejected_worker.take();
                 if target < active_workers {
@@ -1275,6 +1286,10 @@ async fn run_ranged_transfer(
         if draining && active_workers == 0 { break; }
 
         tokio::select! {
+            _ = &mut expand, if first_wave && !draining => {
+                first_wave = false;
+                reassess = true;
+            }
             next=&mut check, if testing_alternate && !draining => {
                 testing_alternate=false;
                 if let Some(result)=next && same_object(probe,&result)
@@ -1343,6 +1358,7 @@ async fn run_ranged_transfer(
                         if !draining && bytes_since_ckpt >= CHECKPOINT_BYTES_THRESHOLD
                             && slots.iter().any(|slot| !slot.state.is_done())
                         {
+                            let before_sync = Instant::now();
                             if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
                                 pending_failure.get_or_insert(error);
                                 draining = true;
@@ -1351,6 +1367,15 @@ async fn run_ranged_transfer(
                                 bytes_since_ckpt = 0;
                                 last_ckpt_at = Instant::now();
                                 dirty = false;
+                                if first_wave {
+                                    first_wave = false;
+                                    reassess = true;
+                                    if active_workers == FIRST_WAVE && !ctx.limiter.is_limited() {
+                                        plan.observe_first_sync(last_ckpt_at, active_workers,
+                                            before_sync.duration_since(started),
+                                            last_ckpt_at.duration_since(before_sync));
+                                    }
+                                }
                             }
                         }
                     }

@@ -303,7 +303,16 @@ fn seed_partial(record: &mut TaskRecord, payload: &[u8], saved: &[(u64, u64)]) -
 
 #[tokio::test]
 async fn eight_workers_write_once_across_periodic_checkpoints() {
-    let payload = Arc::new(make_payload(20 * 1024 * 1024 + 313));
+    check_parallel_writes(20 * 1024 * 1024 + 313).await;
+}
+
+#[tokio::test]
+async fn large_auto_transfer_writes_once_across_connection_changes() {
+    check_parallel_writes(64 * 1024 * 1024 + 313).await;
+}
+
+async fn check_parallel_writes(size: usize) {
+    let payload = Arc::new(make_payload(size));
     let (addr, server) = start_mock_http_server(
         payload.clone(), true, None, Arc::new(AtomicBool::new(false)),
     ).await;
@@ -317,6 +326,7 @@ async fn eight_workers_write_once_across_periodic_checkpoints() {
     assert_eq!(done.status, TaskStatus::Completed, "{:?}", done.last_error);
     assert!(done.checkpoint_generation >= 3, "initial, periodic and final checkpoints");
     check_intervals(&writes, payload.len() as u64);
+    assert!(crate::outputs::still_owned(&done.output_path(), done.options.output_identity.as_deref()));
     assert_eq!(std::fs::read(done.output_path()).unwrap(), *payload);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
 }

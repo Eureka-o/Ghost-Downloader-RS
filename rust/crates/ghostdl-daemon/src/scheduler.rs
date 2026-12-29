@@ -303,6 +303,26 @@ impl Adaptive {
         self.proven.filter(|_| !self.rejected)
     }
 
+    /// If the first writers already feed the disk faster than it can commit
+    /// their bytes, defer the next expansion. This is local to the transfer,
+    /// not a site penalty. Long downloads can probe for more capacity later.
+    pub(crate) fn observe_first_sync(
+        &mut self,
+        now: Instant,
+        running: usize,
+        receiving: Duration,
+        syncing: Duration,
+    ) {
+        if !self.automatic || self.rejected || running == 0 || running >= self.desired
+            || syncing <= receiving
+        {
+            return;
+        }
+        self.desired = running;
+        self.reset_sample(now);
+        self.cooldown = 2;
+    }
+
     /// Multiple concurrent 429 replies from one burst count as a single
     /// backoff. Let a surviving worker retry; do not replace retirees on cooldown.
     pub(crate) fn reject(&mut self, now: Instant, running: usize, wait: Duration) -> Option<usize> {
