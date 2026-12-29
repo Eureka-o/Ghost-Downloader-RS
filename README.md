@@ -5,14 +5,14 @@
 ## Architecture
 
 ```text
-Ghost-Downloader-RS.exe (Rust, resident)
+Ghost-Downloader-RS.exe (Rust, desktop instance)
 ├── Native Win32 Fluent system tray (embedded logo.ico, hideable) & single-instance mutex
 ├── Multi-segment HTTP/HTTPS download engine (Range + single .ghostdl.part + .ghd resume)
 ├── GitHub 21-mirror & HuggingFace mirror acceleration (DPAPI-protected Bearer token)
 ├── Official Browser Extension WebSocket v2 server (ports 14370/24370/34370/44370/38370)
 ├── Aria2 JSON-RPC compatibility server & ghostdownloader:// protocol wake registration
 ├── User/Portable data storage modes (default downloads: %USERPROFILE%\Downloads)
-├── Idle auto-exit (MagicDeck idle policy when no tasks, UI, or active connections remain)
+├── Idle auto-exit (15 seconds by default for new desktop profiles)
 └── Named Pipe IPC v2 server (\\.\pipe\GhostDownloaderRS.Ipc.<user>)
         │
         │  Spawned on demand
@@ -26,8 +26,9 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 
 Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.4.md).
 
-- **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks the matching daemon to shut down and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
+- **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
+- **Agent downloads.** Recognized CLI callers share a separate headless process. Closing the last caller leaves active downloads running. The process exits after 60 idle seconds.
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
 - **Single-file HTTP recovery.** Workers write to their assigned offsets in one partial file. A progress map records confirmed ranges. When a server ignores Range, the downloader can compare existing bytes and fill gaps. The completed file is renamed in place without a full-file merge. A crash can lose progress since the last successful checkpoint.
@@ -60,7 +61,15 @@ Get-Item -LiteralPath $file -ErrorAction Stop
 
 - `waitTimeout` ends the wait and leaves the download running. Check `task ID` or repeat `wait ID` before considering a new submission.
 - For a batch, exit code 1 can include both successful submissions and errors. Match `result` entries by `inputIndex` and retain all returned task IDs. Invalid command arguments return exit code 2.
-- Use `--folder` for downloaded files. `--data-dir` selects service state. Avoid custom pipe names when sharing the desktop queue.
+- Use `--folder` for downloaded files. `--data-dir` selects service state. Explicit `--pipe` or `--data-dir` options take precedence over automatic routing.
+
+### Which process handles a command?
+
+Ordinary terminal downloads share the desktop queue. On a new profile, the desktop process exits after 15 seconds without active work, windows or clients. Saved `autoExitIdle` preferences survive upgrades. To override the preference when starting a stopped desktop instance, use `--auto-exit` or `--no-auto-exit`. The optional `--idle-exit-secs` sets the delay from 1 to 3600 seconds. Active downloads, verification, open windows, pending drafts, clipboard monitoring, browser connections and a running RPC listener prevent idle exit.
+
+For default CLI endpoints the downloader checks the Windows caller chain, including common PowerShell, Python and command shell wrappers. It recognizes `codex.exe`, `codex-app-server.exe`, `claude.exe`, `gemini.exe`, `agy.exe` and `opencode.exe`. Agent tasks share a separate process and queue under `%LOCALAPPDATA%\GhostDownloaderRS\Agent`. This process has no tray, browser extension listener or RPC listener. It stays available while any recognized caller is alive. Once the last host exits, it finishes any work and exits after 60 idle seconds. The default `rpc-status` command always queries the desktop.
+
+Use the same mode for `add`, `wait` and later queries. To override detection, set `GHOSTDL_MODE` to `agent` or `desktop` in the calling process. Without a recognized host, a forced agent process exits after 60 idle seconds. If the service has exited, omit `--no-start` when querying a saved task ID. A host application must still invoke the executable for its downloads.
 
 ## Development & Verification
 

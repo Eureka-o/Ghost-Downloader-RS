@@ -10,10 +10,11 @@ Windows x64 · 支持 Windows 10 或 11
 
 托盘、界面与空闲退出
 
-• Ghost-Downloader-RS.exe 为常驻 Rust 后台进程，提供原生 Fluent 风格系统托盘菜单。命令行 Ghost-Downloader-RS.exe --silent 可直接静默启动到托盘。
-• PySide6 Fluent 界面（Ghost-Downloader-UI.exe）按需启动。关闭主窗口选择“继续在后台运行”后界面进程退出，仅保留后台进程驻留内存。
+• 桌面下载和普通命令行下载共用一个 Rust 后台进程。运行 Ghost-Downloader-RS.exe --silent 可静默启动到托盘。
+• 关闭主窗口时选择“继续在后台运行”，界面进程退出，后台继续下载。新配置默认在空闲 15 秒后退出后台。再次从开始菜单打开程序或通过浏览器扩展唤醒时，仍可查看任务。
 • 可在“设置 → 个性化 → 显示系统托盘图标”中隐藏或恢复系统托盘图标。隐藏后再次启动主程序即可打开界面。
-• 启用空闲自动退出时，在无下载任务、无已打开界面且无活动外部连接并超过空闲阈值后，后台进程按 MagicDeck 空闲策略自动退出；后续可通过开始菜单或浏览器扩展协议唤醒。
+• 下载、排队、校验、文件收尾、已打开的窗口、待处理的草稿和已连接的客户端都会阻止空闲退出。启用剪贴板监听或运行 RPC 服务时，桌面后台也会保留。
+• 升级会保留原有的 autoExitIdle 设置。如果旧版关闭了自动退出，可在桌面后台完全退出后运行 Ghost-Downloader-RS.exe --auto-exit。本次启动也可以用 --idle-exit-secs 30 把等待时间设为 30 秒，允许范围为 1 到 3600 秒。用 --no-auto-exit 可让本次启动的桌面后台常驻。
 
 浏览器扩展与设置
 
@@ -40,9 +41,13 @@ Windows x64 · 支持 Windows 10 或 11
 命令行下载
 
 • 在安装目录中打开 PowerShell 7。运行 .\Ghost-Downloader-RS.exe help 可查看命令。脚本或 Agent 下载普通 HTTP/HTTPS 文件时，可按以下步骤操作。
+• Agent 需要主动调用本程序。默认会沿调用链识别 codex.exe、codex-app-server.exe、claude.exe、gemini.exe、agy.exe 和 opencode.exe，可经过 PowerShell、cmd 或 Python 等常用脚本进程。仅打开普通终端不会被当作 Agent。
+• Agent 共用独立的无窗口后台，任务和配置保存在 %LOCALAPPDATA%\GhostDownloaderRS\Agent。此进程不显示托盘，也不开启浏览器扩展或 RPC 监听。只要有调用过它的已识别宿主仍在运行，后台就保留。最后一个宿主关闭后，已提交的任务会继续下载，全部收尾并空闲 60 秒后自动退出。
+• 添加、等待和查询同一任务时，请使用相同模式。对于无法自动识别的宿主，可在调用脚本中设 $env:GHOSTDL_MODE = "agent"。没有已识别宿主时，Agent 后台空闲 60 秒退出。设为 "desktop" 可访问桌面队列，移除此环境变量恢复自动识别。显式指定 --pipe 或 --data-dir 时以指定目标为准。默认的 rpc-status 仍查询桌面服务。
 • 提交任务时用 add，指定 --folder 保存目录和 --conflict keep。后台未启动时程序会尝试自动启动。附加 --no-start 后只连接已有后台。--data-dir 指的是后台数据目录。
 • 保存 add 返回的 result 中的 taskId，再用 wait 任务编号 --timeout 600 等待。退出码为 0 且状态为 completed 后，使用返回的 outputFolder 和 name 组合实际路径。重名时会保留原文件，新文件名可能改变。
 • 收到 waitTimeout 时，下载仍可能进行。可用 task 任务编号查询，或对同一编号再次 wait。批量提交返回非零退出码时，按 inputIndex 逐项核对结果，避免重新提交已获得编号的任务。
+• 后台已经退出时，去掉 --no-start 再用原任务编号查询。程序会启动相应的后台并加载已有任务记录。
 
 以下示例假设已将下载链接和保存目录分别赋给 $url 和 $folder，且当前目录是程序安装目录。
 
