@@ -1688,7 +1688,11 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                     }
                     buf.extend_from_slice(&chunk);
 
-                    while buf.len() >= LEASE_CHUNK_BYTES {
+                    // The final lease can complete the task. Wait for EOF first:
+                    // a chunked 206 may still send extra data or a framing error.
+                    while buf.len() >= LEASE_CHUNK_BYTES
+                        && response_end - cur_offset > LEASE_CHUNK_BYTES as u64
+                    {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                         match flush_worker_buffer(&args, &mut buf, &mut cur_offset, elapsed_ms).await {
                             FlushOutcome::Continue => {
@@ -1769,8 +1773,8 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                     }
                 }
                 Err(req_err) => {
-                    // Flush any complete buffered bytes before retrying.
-                    while !buf.is_empty() {
+                    // A failed body must leave the final lease unacknowledged.
+                    while !buf.is_empty() && (buf.len() as u64) < response_end - cur_offset {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                         match flush_worker_buffer(&args, &mut buf, &mut cur_offset, elapsed_ms).await {
                             FlushOutcome::Continue => {}
@@ -2028,6 +2032,19 @@ async fn run_sequential_transfer(
                 false
             }
         };
+        // A complete checkpoint can be published on resume without another GET.
+        // Keep the last block pending until the stream ends cleanly.
+        if let Some(size) = total {
+            let remaining = size - progress.offset;
+            if buf.len() as u64 > remaining {
+                break Some(TransferOutcome::Failed(TaskError::permanent(
+                    "oversize_body", "下载数据超过预期文件大小", None,
+                )));
+            }
+            if !eof && buf.len() as u64 == remaining {
+                continue;
+            }
+        }
         if !buf.is_empty() && (eof || buf.len() >= LEASE_CHUNK_BYTES) {
             if let Err(err) = progress.accept(&writer, buf.split().freeze()).await {
                 return TransferOutcome::Failed(err);
@@ -2211,6 +2228,9 @@ async fn finalize_empty_file(ctx: &mut TaskRunContext) -> Result<(), TaskError> 
         });
         return Ok(());
     }
+    if let Some(expected) = &ctx.record.expected_sha256 {
+        check_sha256(&format!("{:x}", Sha256::digest(b"")), expected)?;
+    }
     let final_name = commit_final_file_with_retry(
         None,
         ctx.record.output_folder.clone(),
@@ -2386,8 +2406,13 @@ pub(crate) async fn commit_final_file_with_retry(
 /// so Resume can verify again without writing the payload.
 fn verify_sha256(path: &Path, expected_hex: &str, cancel: &CancellationToken) -> Result<bool, TaskError> {
     let Some(actual) = file_sha256(path, cancel)? else { return Ok(false) };
+    check_sha256(&actual, expected_hex)?;
+    Ok(true)
+}
+
+fn check_sha256(actual: &str, expected_hex: &str) -> Result<(), TaskError> {
     if actual.eq_ignore_ascii_case(expected_hex.trim()) {
-        Ok(true)
+        Ok(())
     } else {
         Err(TaskError::permanent(
             "sha256_mismatch",
@@ -2417,3 +2442,7 @@ pub(crate) fn file_sha256(path: &Path, cancel: &CancellationToken) -> Result<Opt
     }
     Ok(Some(format!("{:x}", hasher.finalize())))
 }
+
+#[cfg(test)]
+#[path = "engine_http_tests.rs"]
+mod engine_http_tests;
