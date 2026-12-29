@@ -287,6 +287,30 @@ def smokeToolsStatus(client, origin):
     print("PASS UI ToolsStatus reports tools without starting a download", flush=True)
 
 
+def smokePreviewGuards(client, origin):
+    """Use the UI request shapes with an empty tool directory and peer access off."""
+    tasks = call(client, "GetState")["tasks"]
+    requests = origin.snapshot()
+    cases = [
+        ("ListTorrent", {"url": f"http://127.0.0.1:{origin.server_port}/sample.torrent"},
+         "torrent_disabled"),
+        ("InspectMedia", {"url": "https://media.example.com/fixture.m3u8",
+                          "options": {"format": "mp4", "page": False}}, "tool_not_verified"),
+    ]
+    for command, data, expected in cases:
+        try:
+            call(client, command, data)
+        except RuntimeError as error:
+            reply = error.args[0]
+            if not isinstance(reply, dict) or reply.get("data", {}).get("code") != expected:
+                raise
+        else:
+            raise RuntimeError(f"{command} should have failed with {expected}")
+    if call(client, "GetState")["tasks"] != tasks or origin.snapshot() != requests:
+        raise RuntimeError("A rejected preview created a task or requested the torrent")
+    print("PASS UI peer permission and missing media tool checks before transfer", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path, help="Path to packaged daemon .exe")
@@ -332,6 +356,7 @@ def main():
             uiClient = Daemon(uiPipe)
             call(uiClient, "Hello", {"clientId": "transfer-smoke-ui", "role": "ui"})
             smokeToolsStatus(uiClient, origin)
+            smokePreviewGuards(uiClient, origin)
             smokeArchive(uiClient, origin, output)
             smokeTransfers(client, origin, output, sha256(origin.content).hexdigest())
             assessCli(exe, pipeName, origin, output)
