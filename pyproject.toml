@@ -1,6 +1,6 @@
 [project]
 name = "ghost-downloader-rs"
-version = "0.2.3"
+version = "0.2.4"
 description = "Ghost-Downloader-RS: official Fluent UI paired with an ultra-low-RAM Rust download daemon."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"

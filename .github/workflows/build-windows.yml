@@ -36,6 +36,42 @@ permissions:
   contents: read
 
 jobs:
+  legacy-layouts:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 6
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check original installer layouts on Windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $hashes = @{
+            "0.2.1" = "3699e922dcdc848dee1f8a52b268aa4edba1bc153f3ebeca973ce2ac656190fa"
+            "0.2.2" = "fed90277297434b86817a627a7e47238438ba47065ca4c155964e65531ad355f"
+            "0.2.3" = "24c85a3fe81d85c3365118c0abe72247bfda73b2bdbd476286f4653d67b7baba"
+          }
+          foreach ($v in $hashes.Keys) {
+            $name = "Ghost-Downloader-RS-v$v-Windows-x64-Setup"
+            if ($v -eq "0.2.2") {
+              gh run download 52343534387 -n $name
+            } else {
+              gh release download "v$v" -p "$name.exe"
+            }
+            if ($LASTEXITCODE -or (Get-FileHash "$name.exe").Hash -ne $hashes[$v]) { throw "Bad old setup" }
+            $target = Join-Path $env:RUNNER_TEMP "old-$v"
+            $p = Start-Process -FilePath ".\$name.exe" -ArgumentList "/S /PORTABLE /D=$target" -WindowStyle Hidden -Wait -PassThru
+            if ($p.ExitCode) { throw "Old installer failed: $($p.ExitCode)" }
+            python -c "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); entries=sorted(p.rglob('*')); print('LAYOUT', sys.argv[2], json.dumps([[str(x.relative_to(p)) for x in entries if x.is_dir()], [str(x.relative_to(p)) for x in entries if x.is_file()]]))" $target $v
+            if ($LASTEXITCODE) { throw "Cannot inspect distribution" }
+          }
+
   build-windows:
     name: Build Windows x64 Setup
     runs-on: windows-2022
@@ -167,7 +203,7 @@ jobs:
       - name: Build release Rust daemon
         shell: pwsh
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc --bin Ghost-Downloader-RS
+          cargo build --locked --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc --bin Ghost-Downloader-RS --bin setup-upgrade
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache PyInstaller tools
@@ -296,6 +332,24 @@ jobs:
             }
           }
           Write-Host "PASS portable Setup extracted $($files.Count) files, all matching SHA-256"
+
+      - name: Open New Task in the extracted packaged UI
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          GHOST_UI_SCREENSHOTS: ${{ runner.temp }}\rs-packaged-preview
+        run: |
+          .venv/Scripts/python.exe -B scripts/smoke_packaged_ui.py --stage "$env:RUNNER_TEMP\rs-portable-check"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload packaged Windows screenshots
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs-packaged-preview
+          path: ${{ runner.temp }}\rs-packaged-preview
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Upload Setup.exe artifact
         uses: actions/upload-artifact@v4
