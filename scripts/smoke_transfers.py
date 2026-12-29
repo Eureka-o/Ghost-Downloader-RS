@@ -227,6 +227,9 @@ def assessCli(exe, pipeName, origin, folder):
         return proc.stdout.rstrip()
 
     version = invoke("version")
+    expected = os.getenv("GHOST_EXPECTED_VERSION")
+    if expected and version != f"Ghost Downloader RS {expected}":
+        raise RuntimeError(f"Packaged daemon reports {version!r}, expected {expected}")
     endpoint = ["--no-start", "--pipe", pipeName]
     url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
     added = json.loads(invoke("add", url, "--folder", str(folder), "--conflict", "keep", *endpoint))

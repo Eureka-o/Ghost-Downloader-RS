@@ -42,6 +42,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
+      setup_sha256: ${{ steps.installer.outputs.sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,20 +59,22 @@ jobs:
             throw "Failed to read VERSION from app/config/constants.py"
           }
           $version = $m.Groups[1].Value.Trim()
+          if ($version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "A stable three-part version is required: $version"
+          }
+          foreach ($manifest in "rust/Cargo.toml", "pyproject.toml") {
+            $source = Get-Content -LiteralPath $manifest -Raw -Encoding utf8
+            if ([regex]::Match($source, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value -ne $version) {
+              throw "Version mismatch in $manifest (expected $version)"
+            }
+          }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith('v')) {
             $tagVer = $env:GITHUB_REF_NAME.Substring(1)
             if ($tagVer -ne $version) {
-              Write-Host "::warning::Tag version ($tagVer) differs from constants.py VERSION ($version); using tag version."
-              $version = $tagVer
+              throw "Tag version ($tagVer) differs from VERSION ($version)"
             }
           }
-          $base = ($version -split '-', 2)[0]
-          $parts = @($base.Split('.'))
-          while ($parts.Count -lt 4) { $parts += '0' }
-          $viVersion = ($parts[0..3] -join '.')
-          if ($viVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-            throw "Invalid 4-part VI_VERSION derived from '$version': '$viVersion'"
-          }
+          $viVersion = "$version.0"
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "vi_version=$viVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "VERSION=$version (VI_VERSION=$viVersion)"
@@ -114,7 +117,7 @@ jobs:
       - name: Run Rust workspace tests
         shell: pwsh
         run: |
-          cargo test --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-msvc
+          cargo test --locked --manifest-path rust/Cargo.toml --workspace --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Rust daemon dependency isolation
@@ -164,7 +167,7 @@ jobs:
       - name: Build release Rust daemon
         shell: pwsh
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc --bin Ghost-Downloader-RS
+          cargo build --locked --manifest-path rust/Cargo.toml --release --target x86_64-pc-windows-msvc --bin Ghost-Downloader-RS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache PyInstaller tools
@@ -208,6 +211,8 @@ jobs:
       - name: Check packaged HTTP, CLI, selective ZIP and tool inventory
         shell: pwsh
         timeout-minutes: 3
+        env:
+          GHOST_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $daemon = Join-Path $env:RUNNER_TEMP "ghost-ui-stage/Ghost-Downloader-RS.exe"
           .venv/Scripts/python.exe -B scripts/smoke_transfers.py --exe $daemon
@@ -222,6 +227,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build NSIS Setup.exe
+        id: installer
         shell: pwsh
         run: |
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -258,6 +264,7 @@ jobs:
           $setup = $files[0]
           $sizeMB = [math]::Round($setup.Length / 1MB, 2)
           $sha256 = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
           Write-Host "Built $($setup.Name): $($setup.Length) bytes ($sizeMB MB), SHA-256: $sha256"
           @(
             "### Windows x64 Setup",
@@ -316,38 +323,64 @@ jobs:
           retention-days: 14
 
   publish-release:
-    name: Publish GitHub Release
+    name: Verify release files and publish on request
     needs: [build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
+    env:
+      TAG: v${{ needs.build-windows.outputs.version }}
+      SETUP: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-Windows-x64-Setup.exe
+      GUIDE: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-README-zh.txt
+      SUMS: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-SHA256SUMS.txt
     steps:
+      - name: Check out the guide and release notes
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs
+          persist-credentials: false
+
       - name: Download Setup.exe artifact
         uses: actions/download-artifact@v4
         with:
           name: Ghost-Downloader-RS-v${{ needs.build-windows.outputs.version }}-Windows-x64-Setup
           path: release-assets
 
-      - name: Create or update GitHub Release
+      - name: Match the Windows build and verify the release files
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.build-windows.outputs.setup_sha256 }}
+        run: |
+          set -euo pipefail
+          cp "docs/Ghost-Downloader-RS-使用说明.txt" "release-assets/$GUIDE"
+          if [[ -s "docs/releases/$TAG.md" ]]; then
+            cp "docs/releases/$TAG.md" release-notes.md
+          else
+            printf 'Ghost-Downloader-RS %s for Windows x64 (GPL-3.0).\n' "$TAG" > release-notes.md
+          fi
+          cd release-assets
+          test -s "$SETUP"
+          test -s "$GUIDE"
+          printf '%s  %s\n' "$EXPECTED" "$SETUP" | sha256sum --check -
+          sha256sum "$SETUP" "$GUIDE" > "$SUMS"
+          sha256sum --check "$SUMS"
+          cat "$SUMS"
+
+      - name: Publish the verified release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build-windows.outputs.version }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v${VERSION}"
+          set -euo pipefail
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<<"$refs"; then
+            existing=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+            [[ "$existing" == "$GITHUB_SHA" ]] || { echo "$TAG already points elsewhere"; exit 1; }
           fi
-          SETUP="release-assets/Ghost-Downloader-RS-v${VERSION}-Windows-x64-Setup.exe"
-          test -s "$SETUP"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$SETUP" --clobber
-          else
-            gh release create "$TAG" "$SETUP" \
-              --title "Ghost-Downloader-RS $TAG" \
-              --notes "Ghost-Downloader-RS $TAG — Windows x64 Setup (GPL-3.0)." \
-              --latest
-          fi
+          gh release create "$TAG" "release-assets/$SETUP" "release-assets/$GUIDE" "release-assets/$SUMS" \
+            --target "$GITHUB_SHA" --title "Ghost-Downloader-RS $TAG" \
+            --notes-file release-notes.md --latest

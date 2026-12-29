@@ -22,16 +22,41 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 └── MSFluentWindow, TaskPage, TaskCard, TaskDraftDialog, TaskDrawer, SettingPage
 ```
 
-## Features (v0.2.1)
+## Features (v0.2.3)
+
+Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.3.md).
+
+- **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
+- **Single-file HTTP recovery.** Workers write to their assigned offsets in one partial file. A progress map records confirmed ranges. When a server ignores Range, the downloader can compare existing bytes and fill gaps. The completed file is renamed in place without a full-file merge. A crash can lose progress since the last successful checkpoint.
+- **File selection.** Browse and filter GitHub directories and releases, Hugging Face repositories, FTP/FTPS directories and remote ZIP entries. Queue selected files or retry individual failures. Torrent selection requires the relevant peer settings.
+- **Media and download tools.** Inspect supported HTTPS playlists or public video pages, choose the output format and manage optional tools. Importing a local tool requires an independently obtained SHA-256 digest.
 
 - **HTTP/HTTPS multi-segment downloads**: Range probing, adaptive worker scheduling, single-file offset writes (`.ghostdl.part` + `.ghostdl.ghd`), pause/resume/redownload/move-to-front/remove, speed limiting, conflict policy (`RENAME`/`OVERWRITE`/`ASK`/`SKIP`), and checksum verification.
 - **GitHub & HuggingFace acceleration**: 21 built-in GitHub mirrors, Auto/Custom `{url}` template, latency probing, HuggingFace mirror routing, and DPAPI-protected Bearer token storage.
 - **Official Browser Extension compatibility (WS v2, v3.0.2)**: pairing confirmation, token copy/regeneration, draft vs immediate takeover, non-activating standalone dialogs, and default-enabled `ghostdownloader://` wake association.
-- **Official UI parity in `SettingPage`**: system tray icon visibility (`hideTrayIcon`), browser wake association (`Associations`), notifications (`noticeMode`/`notifyComplete`/`noticeSound`), clipboard listener & inspect (`clipboardSuggestions`/`clipboardInspect`), User/Portable data storage migration (`StorageStatus`/`SwitchStorage`), and Aria2 RPC configuration (`RpcStatus`/`ConfigureRpc`).
+- **Settings** include tray icon visibility, browser wake association, notifications, clipboard suggestions, User/Portable storage migration and Aria2 RPC configuration.
 - **Low-memory background residency**: closing the main window in background mode terminates the Python UI process, leaving `Ghost-Downloader-RS.exe` in the tray; idle auto-exit stops the daemon when no tasks, UI, or connections remain.
 - **Windows x64 NSIS installer**: `scripts/Ghost-Downloader-RS.nsi` installs to `%LOCALAPPDATA%\Programs\Ghost Downloader RS` with default-enabled protocol wake registration, optional `/PORTABLE` extraction, and safe association rollback on uninstall.
 
+## Command line
+
+The Windows executable supports `version`, `add` and `wait`. Given a running daemon, an HTTP(S) URL in `$url` and a destination in `$folder`, a client can submit a download and wait for its task ID.
+
+```powershell
+$exe = ".\Ghost-Downloader-RS.exe"
+$added = & $exe add $url --folder $folder --conflict keep --no-start | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$added.result[0].taskId) { throw "Could not add download" }
+$done = & $exe wait $added.result[0].taskId --timeout 600 --no-start | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "Download incomplete" }
+$file = Join-Path $done.result[0].outputFolder $done.result[0].name
+Get-Item -LiteralPath $file -ErrorAction Stop
+```
+
+Read the resulting file name from the completed task because conflict handling can change it. Verify a publisher-provided digest when available.
+
 ## Development & Verification
+
+Select `speed_check` in the Windows Actions workflow to compare the packaged daemon with RS 0.2.2 and the upstream 4.7.3 HTTP engine on one loopback server. The report separates engine completion from completion with an extra OS flush. Upstream starts with the size and range capability known. RS uses IPC, probes the origin and saves checkpoints. The benchmark verifies the SHA-256 of each output after timing. Public network speeds will vary.
 
 ### Rust Daemon
 
