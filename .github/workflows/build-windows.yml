@@ -134,9 +134,19 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          GHOST_UI_PREVIEW_DIR: ${{ runner.temp }}/rs-ui-preview
         run: |
           .venv/Scripts/python.exe -m pytest tests_rs -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload offline Qt previews
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs-ui-preview
+          path: ${{ runner.temp }}/rs-ui-preview/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Build release Rust daemon
         shell: pwsh
@@ -181,6 +191,14 @@ jobs:
               Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             }
           }
+
+      - name: Check packaged HTTP resume, integrity and fallback
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $daemon = Join-Path $env:RUNNER_TEMP "ghost-ui-stage/Ghost-Downloader-RS.exe"
+          .venv/Scripts/python.exe -B scripts/smoke_transfers.py --exe $daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build NSIS Setup.exe
         shell: pwsh
