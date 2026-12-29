@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import PureWindowsPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from app.config.cfg import cfg
 from app.models.task import TaskError, TaskFile, TaskOptions
 from app.rs_bridge.collection import parseOrigin, parsePath
 from app.rs_bridge.task import RsTask
@@ -27,7 +27,7 @@ def sourceKind(url: str) -> str:
     return "direct"
 
 
-def checkSource(url: str, kind: str) -> None:
+def checkSource(url: str, kind: str, isPeerAllowed: Callable[[str], bool] | None) -> None:
     if kind == "ftp":
         try:
             parseOrigin(url)
@@ -36,11 +36,9 @@ def checkSource(url: str, kind: str) -> None:
         path = urlsplit(url).path
         if not path or path.endswith("/"):
             raise TaskError("{detail}", detail="请在“选择下载”中打开 FTP 目录，或输入单个文件的链接")
-    if kind == "torrent" and not cfg.torrentEnabled.value:
-        raise TaskError("{detail}", detail="请先在“设置 › 点对点下载”中允许 BitTorrent 连接和上传")
-    if kind == "ed2k" and not (cfg.ed2kEnabled.value and cfg.ed2kAllowUpload.value
-                               and cfg.ed2kAllowIncoming.value):
-        raise TaskError("{detail}", detail="请在“设置 › 点对点下载”中分别启用 eD2k、上传和入站连接")
+    if kind in {"torrent", "ed2k"} and (isPeerAllowed is None or not isPeerAllowed(kind)):
+        permissions = "BitTorrent 连接和上传" if kind == "torrent" else "eD2k、上传和入站连接"
+        raise TaskError("{detail}", detail=f"请在“设置 › 点对点下载”中允许{permissions}，等待设置保存后重试")
 
 
 def torrentDraft(options: TaskOptions, response: dict, preferences: dict) -> RsTask:

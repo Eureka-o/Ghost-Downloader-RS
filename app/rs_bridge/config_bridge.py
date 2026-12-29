@@ -6,6 +6,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Slot
 from loguru import logger
+from shiboken6 import isValid
 
 from app.config.cfg import CloseMode, NoticeStyle, canShowPopup
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
@@ -45,6 +46,12 @@ UI_ONLY_CONFIG_KEYS: frozenset[tuple[str, str]] = frozenset({
 
 _DEBOUNCE_MS = 150
 _WORKER_FIELDS = ("initialWorkers", "maxWorkers", "maxGlobalWorkers")
+_PEER_FIELDS = {
+    "torrentEnabled": ("torrentEnabled",),
+    "ed2kEnabled": ("ed2k", "enabled"),
+    "ed2kAllowUpload": ("ed2k", "allowUpload"),
+    "ed2kAllowIncoming": ("ed2k", "allowIncoming"),
+}
 _CLOSE_ACTION_TO_MODE: dict[str, CloseMode] = {
     "background": CloseMode.BACKGROUND,
     "quit": CloseMode.QUIT,
@@ -190,9 +197,12 @@ class ConfigBridge(QObject):
         self._lastRemoteConfig: dict[str, Any] = {}
         self._pendingPatch: dict[str, Any] = {}
         self._sentPatch: dict[str, Any] = {}
-        self._saveInFlight = False
+        self._saveFuture: concurrent.futures.Future[Any] | None = None
         self._hfHasToken = False
-        self._needsResync = False
+        self._isClosed = False
+        self._hasPeerSnapshot = False
+        self._allowedPeers: frozenset[str] = frozenset()
+        self._resyncFuture: concurrent.futures.Future[Any] | None = None
 
         self._debounceTimer = QTimer(self)
         self._debounceTimer.setSingleShot(True)
@@ -214,6 +224,54 @@ class ConfigBridge(QObject):
         result = copy.deepcopy(options) if isinstance(options, dict) else {}
         result.pop("files", None)
         return result
+
+    def isPeerAllowed(self, kind: str) -> bool:
+        # The coroutine runner must not read Qt controls or mutable patches.
+        return kind in self._allowedPeers
+
+    def _applyPeerSwitches(self) -> None:
+        allowed = {"torrent", "ed2k"} if self._hasPeerSnapshot else set()
+        for field, path in _PEER_FIELDS.items():
+            value = self._pendingPatch.get(field, self._sentPatch.get(field, _getNested(self._lastRemoteConfig, path)))
+            if value is not True or field in self._pendingPatch or field in self._sentPatch:
+                allowed.discard("torrent" if field == "torrentEnabled" else "ed2k")
+            self._cfg.set(getattr(self._cfg, field), value is True, save=False)
+        self._allowedPeers = frozenset(allowed)
+
+    def _restorePeerSwitches(self) -> None:
+        self._applyingRemote = True
+        try:
+            self._applyPeerSwitches()
+        finally:
+            self._applyingRemote = False
+
+    @Slot(str)
+    def onDisconnected(self, reason: str) -> None:
+        if self._isClosed:
+            return
+        lostPeerEdit = any(field in self._pendingPatch or field in self._sentPatch for field in _PEER_FIELDS)
+        self._debounceTimer.stop()
+        self._lastRemoteConfig = {}
+        self._configRevision = 0
+        self._hasPeerSnapshot = False
+        self._sentPatch = {}
+        self._saveFuture = None
+        self._resyncFuture = None
+        for field in _PEER_FIELDS:
+            self._pendingPatch.pop(field, None)
+        self._restorePeerSwitches()
+        if lostPeerEdit:
+            self.saveFailed.emit(ConnectionError(reason))
+
+    @Slot()
+    def close(self) -> None:
+        self._isClosed = True
+        self._allowedPeers = frozenset()
+        self._debounceTimer.stop()
+        self._pendingPatch.clear()
+        self._sentPatch = {}
+        self._saveFuture = None
+        self._resyncFuture = None
 
     def _bindLocalSignals(self) -> None:
         c = self._cfg
@@ -275,21 +333,22 @@ class ConfigBridge(QObject):
             self.onLocalChanged(field, value)
 
     def applyRemote(self, config: dict[str, Any], revision: int) -> None:
-        if not isinstance(config, dict):
+        if self._isClosed or not isinstance(config, dict):
             return
+        revision = int(revision)
+        if revision < self._configRevision:
+            return
+        if self._resyncFuture is not None:
+            if revision == self._configRevision:
+                return
+            self._requeueAfterSnapshot()
         self._lastRemoteConfig = copy.deepcopy(config)
-        self._configRevision = int(revision)
+        self._configRevision = revision
+        self._hasPeerSnapshot = True
         self._applyingRemote = True
         try:
             c = self._cfg
-            for field, path in (
-                ("torrentEnabled", ("torrentEnabled",)),
-                ("ed2kEnabled", ("ed2k", "enabled")),
-                ("ed2kAllowUpload", ("ed2k", "allowUpload")),
-                ("ed2kAllowIncoming", ("ed2k", "allowIncoming")),
-            ):
-                value = self._pendingPatch.get(field, self._sentPatch.get(field, _getNested(config, path, False)))
-                c.set(getattr(c, field), value if isinstance(value, bool) else False, save=False)
+            self._applyPeerSwitches()
             if "downloadFolder" in config and config["downloadFolder"]:
                 c.set(c.downloadFolder, str(config["downloadFolder"]), save=False)
             if "maxActiveTasks" in config:
@@ -414,19 +473,18 @@ class ConfigBridge(QObject):
         finally:
             self._applyingRemote = False
 
-        if self._pendingPatch and not self._saveInFlight:
-            # Reapply local pending edits left over after conflict recovery.
-            self._needsResync = False
+        if self._pendingPatch and self._saveFuture is None:
             self._debounceTimer.start()
 
     def onConfigChanged(self, config: dict[str, Any], revision: int) -> None:
-        if int(revision) < self._configRevision:
-            return
-        self.applyRemote(config, revision)
+        if self._lastRemoteConfig:
+            self.applyRemote(config, revision)
 
     def onLocalChanged(self, field: str, value: Any) -> None:
-        if self._applyingRemote:
+        if self._applyingRemote or self._isClosed:
             return
+        if field in _PEER_FIELDS:
+            self._allowedPeers = self._allowedPeers.difference({"torrent" if field == "torrentEnabled" else "ed2k"})
         self._pendingPatch[field] = value
         self._debounceTimer.start()
 
@@ -510,12 +568,8 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("huggingface", "customMirror"), text or None)
             elif field == "hfAllowTokenOnMirror":
                 _setNested(merged, ("huggingface", "allowTokenOnMirror"), bool(value))
-            elif field == "torrentEnabled":
-                merged["torrentEnabled"] = bool(value)
-            elif field in ("ed2kEnabled", "ed2kAllowUpload", "ed2kAllowIncoming"):
-                key = {"ed2kEnabled": "enabled", "ed2kAllowUpload": "allowUpload",
-                       "ed2kAllowIncoming": "allowIncoming"}[field]
-                _setNested(merged, ("ed2k", key), bool(value))
+            elif field in _PEER_FIELDS:
+                _setNested(merged, _PEER_FIELDS[field], value is True)
             elif field == "isCategoryEnabled":
                 _setNested(merged, ("categories", "enabled"), bool(value))
             elif field == "categoryRules":
@@ -546,7 +600,13 @@ class ConfigBridge(QObject):
         return merged
 
     def _flushPending(self) -> concurrent.futures.Future[Any] | None:
-        if self._saveInFlight or not self._pendingPatch or not self._lastRemoteConfig:
+        if (
+            self._isClosed
+            or self._saveFuture is not None
+            or self._resyncFuture is not None
+            or not self._pendingPatch
+            or not self._lastRemoteConfig
+        ):
             return None
         self._debounceTimer.stop()
         sentPatch = dict(self._pendingPatch)
@@ -554,13 +614,13 @@ class ConfigBridge(QObject):
         self._sentPatch = sentPatch
         merged = self._buildMergedConfig(sentPatch)
         expectedRev = self._configRevision
-        self._saveInFlight = True
-
         cmd, data = cmdSaveConfig(expectedRev, merged)
         future = self._ipc.request(cmd, data)
+        self._saveFuture = future
 
         def onDone(f: concurrent.futures.Future[Any]) -> None:
-            QTimer.singleShot(0, self, lambda: self._onSaveFinished(sentPatch, merged, expectedRev, f))
+            if isValid(self):
+                QTimer.singleShot(0, self, lambda: self._onSaveFinished(sentPatch, merged, expectedRev, f))
 
         future.add_done_callback(onDone)
         return future
@@ -572,33 +632,90 @@ class ConfigBridge(QObject):
         expectedRev: int,
         future: concurrent.futures.Future[Any],
     ) -> None:
-        self._saveInFlight = False
+        if self._isClosed or sentPatch is not self._sentPatch:
+            return
+        self._saveFuture = None
         self._sentPatch = {}
-        exc = future.exception()
+        hasPeerEdit = any(field in sentPatch for field in _PEER_FIELDS)
+        exc = concurrent.futures.CancelledError() if future.cancelled() else future.exception()
+        if exc is None and hasPeerEdit:
+            result = future.result()
+            if not isinstance(result, dict) or result.get("type") != "Ack":
+                exc = RuntimeError("Unexpected SaveConfig response")
         if exc is None:
             if self._configRevision == expectedRev:
                 self._lastRemoteConfig = merged
+                if hasPeerEdit:
+                    self._configRevision = expectedRev + 1
+            if hasPeerEdit:
+                self._restorePeerSwitches()
             if self._pendingPatch:
                 self._debounceTimer.start()
             return
 
         if isinstance(exc, IpcCommandError) and exc.code == "config_conflict":
-            # Restore unsent edits (newer local edits win over sentPatch) and refresh state.
-            restored = dict(sentPatch)
-            restored.update(self._pendingPatch)
-            self._pendingPatch = restored
-            if not self._needsResync:
-                self._needsResync = True
-                cmd, data = cmdGetState()
-                self._ipc.request(cmd, data)
+            if self._configRevision > expectedRev:
+                self._pendingPatch = {**sentPatch, **self._pendingPatch}
+                self._debounceTimer.start()
+            else:
+                # Keep rejected edits separate until the fresh snapshot arrives.
+                self._sentPatch = sentPatch
+                self._requestSnapshot()
             return
 
+        if hasPeerEdit:
+            if not isinstance(exc, IpcCommandError) and self._configRevision == expectedRev:
+                # A transport failure can leave the commit outcome unknown.
+                self._hasPeerSnapshot = False
+                if not isinstance(exc, ConnectionError):
+                    self._requestSnapshot()
+            self._restorePeerSwitches()
+        if self._pendingPatch:
+            self._debounceTimer.start()
         logger.warning("Failed to save config to daemon: {}", exc)
         self.saveFailed.emit(exc)
 
+    def _requestSnapshot(self) -> None:
+        self._hasPeerSnapshot = False
+        self._allowedPeers = frozenset()
+        cmd, data = cmdGetState()
+        self._resyncFuture = self._ipc.request(cmd, data)
+        self._resyncFuture.add_done_callback(self._queueResyncFinished)
+
+    def _queueResyncFinished(self, future: concurrent.futures.Future[Any]) -> None:
+        if isValid(self):
+            QTimer.singleShot(0, self, lambda: self._onResyncFinished(future))
+
+    def _onResyncFinished(self, future: concurrent.futures.Future[Any]) -> None:
+        if self._isClosed or future is not self._resyncFuture:
+            return
+        try:
+            result = future.result()
+            state = result.get("data") if isinstance(result, dict) and result.get("type") == "State" else None
+            if not isinstance(state, dict):
+                raise RuntimeError("Unexpected GetState response")
+            config, revision = state.get("config"), state.get("configRevision")
+            if not isinstance(config, dict) or type(revision) is not int or revision < self._configRevision:
+                raise RuntimeError("Invalid config snapshot")
+        except Exception as exc:
+            self._resyncFuture = None
+            self._sentPatch = {}
+            self._restorePeerSwitches()
+            if self._pendingPatch:
+                self._debounceTimer.start()
+            self.saveFailed.emit(exc)
+            return
+        self._requeueAfterSnapshot()
+        self.applyRemote(config, revision)
+
+    def _requeueAfterSnapshot(self) -> None:
+        self._pendingPatch = {**self._sentPatch, **self._pendingPatch}
+        self._sentPatch = {}
+        self._resyncFuture = None
+
     def flush(self) -> concurrent.futures.Future[Any] | None:
         self._debounceTimer.stop()
-        return self._flushPending()
+        return self._saveFuture or self._resyncFuture or self._flushPending()
 
     def setHfToken(self, token: str | None) -> concurrent.futures.Future[Any]:
         normalized = (token.strip() or None) if isinstance(token, str) else None

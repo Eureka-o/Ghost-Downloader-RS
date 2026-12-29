@@ -93,6 +93,32 @@ def closeWindowAndWaitForQuit(qapp, window):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_exit_stops_batch_before_draining_queued_settings(lifecycle, qapp):
+    session, ipc, runner, config = lifecycle
+    pending = Future()
+    events = []
+    session._featureService.uiClosing.connect(lambda: events.append("stop"))
+
+    def flush():
+        events.append("flush")
+        return None if pending.done() else pending
+
+    config.flush.side_effect = flush
+    QTimer.singleShot(0, session, session.closeUiToBackground)
+    QTimer.singleShot(5, session, lambda: pending.set_result({"type": "Ack"}))
+    watchdog = QTimer(singleShot=True)
+    watchdog.timeout.connect(lambda: qapp.exit(1))
+    watchdog.start(3000)
+    try:
+        assert qapp.exec() == 0
+    finally:
+        watchdog.stop()
+    assert events[:2] == ["stop", "flush"] and events.count("flush") >= 2
+    config.close.assert_called_once_with()
+    ipc.stop.assert_called_once_with()
+    runner.stop.assert_called_once_with()
+
+
 def test_close_main_window_to_tray(qapp, lifecycle, isolate_cfg_file):
     session, ipc, runner, config = lifecycle
     ipc.eventReceived.emit("ShowOrFocusUi", {"routeId": 1, "route": {"kind": "main"}}, None)

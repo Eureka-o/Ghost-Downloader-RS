@@ -6,7 +6,9 @@ from threading import Event
 
 from PySide6.QtCore import QSortFilterProxyModel, Qt, Slot
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QApplication, QFileDialog, QGridLayout, QHeaderView, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QGridLayout, QHeaderView, QStyledItemDelegate, QVBoxLayout, QWidget,
+)
 from qfluentwidgets import (
     BodyLabel, ComboBox, FluentIcon, LineEdit, PrimaryPushButton, PushButton,
     SearchLineEdit, TableView, TitleLabel,
@@ -83,6 +85,9 @@ class RsCollectionPage(QWidget):
         self.proxy.setSourceModel(self.model)
         self.proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.table.setModel(self.proxy)
+        # Use the same Qt style for drawing and hit-testing the checkbox. The
+        # Fluent delegate also paints a second checkbox over the path text.
+        self.table.setItemDelegateForColumn(0, QStyledItemDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
@@ -245,7 +250,7 @@ class RsCollectionPage(QWidget):
         elif result:
             status = self.tr("创建失败")
         else:
-            status = self.tr("待选择")
+            status = self.tr("已勾选") if row.item.checkState() == Qt.CheckState.Checked else self.tr("未勾选")
         if detail:
             status = self.tr("{}：{}").format(status, detail)
         row.status.setText(status)
@@ -277,6 +282,8 @@ class RsCollectionPage(QWidget):
             self._selected.add(index)
         else:
             self._selected.discard(index)
+        with self._updating():
+            self._setRow(self._rows[index])
         self._render()
 
     def _selectShown(self):
@@ -298,6 +305,7 @@ class RsCollectionPage(QWidget):
             for index in self._selected ^ indexes:
                 state = Qt.CheckState.Checked if index in indexes else Qt.CheckState.Unchecked
                 self._rows[index].item.setCheckState(state)
+                self._setRow(self._rows[index])
         self._selected = indexes
         self._render()
 

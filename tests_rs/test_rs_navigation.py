@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtTest import QTest
 from qfluentwidgets import Theme, qconfig, setTheme
 
@@ -81,6 +82,9 @@ def capture(widget, name):
 
 @pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK], ids=["light", "dark"])
 def test_navigation_and_preview(qapp, qtTrap, theme):
+    font = os.environ.get("GHOST_UI_PREVIEW_FONT")
+    if font:
+        assert QFontDatabase.addApplicationFont(font) >= 0
     previousTheme = qconfig.theme
     previousThemeMode = cfg.themeMode.value
     loadResources(qapp)
@@ -133,6 +137,9 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         waitFor(qapp, lambda: collection.model.rowCount() == 3)
         assert ("ListArchive", {"url": "https://example.com/sample-archive.zip", "headers": {}}) in ipc.calls
         collection.selectButton.click()
+        assert collection.model.item(0, 2).text() == "已勾选"
+        collection.model.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+        assert collection.model.item(1, 2).text() == "未勾选"
         qapp.processEvents()
         capture(win, f"collection-{theme.value.lower()}.png")
         assert collection.rect().contains(collection.downloadButton.geometry())
@@ -160,6 +167,8 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         capture(win, f"task-detail-{theme.value.lower()}.png")
         drawer.close()
         assert not drawer.refreshTimer.isActive()
+        features.uiClosing.emit()
+        assert not collection.downloadButton.isEnabled()
     finally:
         if drawer is not None:
             drawer.close()

@@ -86,11 +86,13 @@ class RsTaskService:
         coroutineRunner,
         *,
         categoryService=None,
+        isPeerAllowed=None,
     ) -> None:
         self._ipc = ipc
         self._speedMeter = speedMeter
         self._coroutineRunner = coroutineRunner
         self._categoryService = categoryService
+        self._isPeerAllowed = isPeerAllowed
         self._tasks: dict[str, RsTask] = {}
         self._waitingOrder: list[str] = []
         self._hydrated = False
@@ -240,7 +242,7 @@ class RsTaskService:
             wireCategoryId = None
 
         kind = sourceKind(task.url)
-        checkSource(task.url, kind)
+        checkSource(task.url, kind, self._isPeerAllowed)
         useHeaders = kind == "direct" and task.provider in HTTP_PROVIDERS
         headers = dict(task.headers or {}) if useHeaders else {}
         draftId = getattr(task, "draftId", None)

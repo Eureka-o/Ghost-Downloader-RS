@@ -68,8 +68,9 @@ def desktop(qapp):
         return future
 
     ipc.request.side_effect = request
-    tasks = RsTaskService(ipc, RsSpeedMeter(), runner)
     config = Mock()
+    config.isPeerAllowed.side_effect = lambda kind: kind == "torrent" and cfg.torrentEnabled.value
+    tasks = RsTaskService(ipc, RsSpeedMeter(), runner, isPeerAllowed=config.isPeerAllowed)
     config.torrentOptions.return_value = {"dht": False}
     features = RsFeatureService(ipc, tasks, RsCategoryService(), runner, config)
     draft = RsTaskDraft(runner, features, tasks.add, ipc=ipc)

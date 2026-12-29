@@ -33,8 +33,11 @@ def desktop(qapp):
         cfg.set(item, False, save=False)
     try:
         ipc = FakeIpc()
-        tasks = RsTaskService(ipc, RsSpeedMeter(), Mock())
         bridge = Mock()
+        bridge.isPeerAllowed.side_effect = lambda kind: (
+            cfg.torrentEnabled.value if kind == "torrent" else all(i.value for i in items[1:])
+        )
+        tasks = RsTaskService(ipc, RsSpeedMeter(), Mock(), isPeerAllowed=bridge.isPeerAllowed)
         bridge.torrentOptions.return_value = {"dht": False, "connections": 9}
         features = RsFeatureService(ipc, tasks, RsCategoryService(), Mock(), bridge)
         yield ipc, features, tasks

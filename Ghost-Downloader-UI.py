@@ -146,7 +146,6 @@ def startUi(application, pipeName: str, initialRoute: str | None = None):
     speedMeter = RsSpeedMeter()
     categoryService = RsCategoryService()
     planService = RsPlanService(ipc, runner)
-    taskService = RsTaskService(ipc, speedMeter, runner, categoryService=categoryService)
     browserService = RsBrowserService(ipc, coroutineRunner=runner)
     configBridge = ConfigBridge(
         ipc,
@@ -154,6 +153,10 @@ def startUi(application, pipeName: str, initialRoute: str | None = None):
         onPairToken=browserService.applyPairToken,
         onCategoriesRemote=categoryService.applyRemoteRules,
         parent=application,
+    )
+    ipc.disconnected.connect(configBridge.onDisconnected)
+    taskService = RsTaskService(
+        ipc, speedMeter, runner, categoryService=categoryService, isPeerAllowed=configBridge.isPeerAllowed,
     )
     featureService = RsFeatureService(ipc, taskService, categoryService, runner, configBridge)
 

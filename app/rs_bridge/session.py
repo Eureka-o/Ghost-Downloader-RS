@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import gc
+import time
 from typing import Any
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Qt
@@ -71,6 +72,7 @@ class RsAppSession(QObject):
         self._ipc.stateReceived.connect(self._onStateReceived)
         self._ipc.eventReceived.connect(self._onEventReceived)
         self._ipc.shuttingDown.connect(self._onDaemonShuttingDown)
+        self._configBridge.saveFailed.connect(self._onSaveFailed, owner=self)
 
     @property
     def window(self):
@@ -195,6 +197,10 @@ class RsAppSession(QObject):
             "error": InfoBar.error,
         }.get(level, InfoBar.info)
         factory(APP_NAME, message, duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self._window)
+
+    def _onSaveFailed(self, _error) -> None:
+        if not self._exiting:
+            self._showToast("error", self.tr("设置未能保存，请检查下载服务的连接并确认当前设置。"))
 
     # ── Route Handling ───────────────────────────────────────────────────
 
@@ -383,26 +389,28 @@ class RsAppSession(QObject):
         self._shutdownLocalAndQuit()
 
     def closeUiToBackground(self) -> None:
-        if self._exiting:
-            return
-        self._exiting = True
-        self._ipc.suppressReconnect()
-        cfg.save()
-        future = self._configBridge.flush()
-        self._waitBrieflyAndQuit(future)
+        self._beginExit(shutdownDaemon=False)
 
     def quitApplication(self) -> None:
+        self._beginExit(shutdownDaemon=True)
+
+    def _beginExit(self, *, shutdownDaemon: bool) -> None:
         if self._exiting:
             return
         self._exiting = True
+        self._featureService.uiClosing.emit()
         self._ipc.suppressReconnect()
         cfg.save()
-        cfgFuture = self._configBridge.flush()
-        if cfgFuture is not None:
-            try:
-                cfgFuture.result(timeout=0.8)
-            except Exception:
-                pass
+        self._flushBeforeExit(shutdownDaemon, time.monotonic() + (0.8 if shutdownDaemon else 1.5))
+
+    def _flushBeforeExit(self, shutdownDaemon: bool, deadline: float) -> None:
+        # Save callbacks run on Qt. Let them finish and flush any newer changes.
+        if self._configBridge.flush() is not None and time.monotonic() < deadline:
+            QTimer.singleShot(15, self, lambda: self._flushBeforeExit(shutdownDaemon, deadline))
+            return
+        if not shutdownDaemon:
+            self._shutdownLocalAndQuit()
+            return
         cmd, data = cmdShutdownDaemon()
         shutdownFuture = self._ipc.request(cmd, data, timeoutMs=2000)
         self._waitBrieflyAndQuit(shutdownFuture)
@@ -416,6 +424,7 @@ class RsAppSession(QObject):
         self._shutdownLocalAndQuit()
 
     def _shutdownLocalAndQuit(self) -> None:
+        self._configBridge.close()
         if self._standaloneDraft is not None:
             self._standaloneDraft.clear(dismissRemote=False)
         if self._standaloneDraftDialog is not None:

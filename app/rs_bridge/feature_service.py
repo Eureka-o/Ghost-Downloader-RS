@@ -10,6 +10,7 @@ from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
 from app.rs_bridge.protocol import cmdProbeUrl
 from app.rs_bridge.sources import checkSource, sourceKind, torrentDraft
 from app.rs_bridge.task import HTTP_PROVIDERS, PROVIDER_PACKS, RsTask
+from app.signal import Signal
 from app.view.cards.draft_cards import DraftCard, MultiFileDraftCard
 from app.view.cards.task_cards import TaskCard
 from app.view.components.option_cards import HeadersEditCard, OutputFolderCard, SubworkerCountCard, UrlEditCard
@@ -23,6 +24,8 @@ class TorrentDraftCard(MultiFileDraftCard):
 
 
 class RsFeatureService:
+    uiClosing = Signal()
+
     def __init__(
         self,
         ipc: DaemonIpcClient,
@@ -57,7 +60,7 @@ class RsFeatureService:
         kind = sourceKind(url)
         if kind != "direct":
             try:
-                checkSource(url.strip(), kind)
+                checkSource(url.strip(), kind, self._configBridge.isPeerAllowed)
             except TaskError:
                 return False
             return True
@@ -78,7 +81,7 @@ class RsFeatureService:
 
     async def parse(self, options: TaskOptions) -> RsTask:
         kind = sourceKind(options.url)
-        checkSource(options.url, kind)
+        checkSource(options.url, kind, self._configBridge.isPeerAllowed)
         if kind == "torrent":
             cmd, data = "ListTorrent", {"url": options.url}
         else:
@@ -151,7 +154,9 @@ class RsFeatureService:
         from app.rs_bridge.collection_page import RsCollectionPage
         from app.rs_bridge.tools_page import RsToolsPage
         if cls is RsCollectionPage:
-            return cls(self._ipc, self._coroutineRunner, self._categoryService, parent)
+            page = cls(self._ipc, self._coroutineRunner, self._categoryService, parent)
+            self.uiClosing.connect(page._onShuttingDown, owner=page)
+            return page
         if cls is RsToolsPage:
             return cls(self._ipc, self._coroutineRunner, parent)
         raise ValueError(f"Unsupported RS page: {cls!r}")
