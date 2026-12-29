@@ -29,6 +29,8 @@ pub async fn list(
                 relative_path: entry.name,
                 size: Some(entry.size),
                 sha256: None,
+                padding: false,
+                torrent_root: None,
             })
             .collect())
     })

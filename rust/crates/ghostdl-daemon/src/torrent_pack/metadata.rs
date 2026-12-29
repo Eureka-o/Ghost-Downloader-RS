@@ -219,7 +219,7 @@ impl<'a> Metainfo<'a> {
             Some(1) => true,
             _ => return Err(invalid()),
         };
-        reject_link(info)?;
+        let attrs = reject_link(info)?;
         let multi = info.get(b"files").is_some();
         let files = if let Some(list) = info.get(b"files") {
             if info.get(b"length").is_some() {
@@ -230,7 +230,7 @@ impl<'a> Metainfo<'a> {
             vec![FileSpec {
                 path: vec![name.clone()],
                 length: required_int(info, b"length")?,
-                padding: false,
+                padding: attrs.contains(&b'p'),
             }]
         };
         let sum = files
@@ -320,10 +320,9 @@ impl<'a> Metainfo<'a> {
         };
         let selected: BTreeSet<usize> = selected;
         if selected.is_empty()
-            || selected.contains(&0)
-            || selected
-                .last()
-                .is_some_and(|&index| index > self.files.len())
+            || selected.iter().any(|&index| {
+                index == 0 || index > self.files.len() || self.files[index - 1].padding
+            })
         {
             return Err(error("torrent_selection", "种子文件选择无效", false));
         }
@@ -629,4 +628,38 @@ fn invalid() -> TaskError {
 
 fn unsafe_path() -> TaskError {
     error("torrent_path", "种子包含不安全或冲突的文件路径", false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_checks_the_runtime_for_both_magnets_and_bare_hashes() {
+        use crate::torrent_pack::needs_runtime_for_preview;
+        let hex = "f".repeat(40);
+        assert!(needs_runtime_for_preview(&hex));
+        assert!(needs_runtime_for_preview(&"A".repeat(32)));
+        assert!(needs_runtime_for_preview(&format!("magnet:?xt=urn:btih:{hex}")));
+        assert!(!needs_runtime_for_preview("file:///C:/Downloads/test.torrent"));
+        assert!(!needs_runtime_for_preview("https://example.org/test.torrent"));
+    }
+
+    #[test]
+    fn selection_preserves_indices_around_padding() {
+        let bytes = b"d4:infod5:filesl\
+            d6:lengthi1e4:pathl5:a.binee\
+            d4:attr1:p6:lengthi2e4:pathl4:.padee\
+            d6:lengthi3e4:pathl5:b.bineee\
+            4:name4:root12:piece lengthi8e6:pieces20:00000000000000000000ee";
+        let mut info = Metainfo::parse(bytes).unwrap();
+
+        assert_eq!(info.selection(&[]).unwrap(), BTreeSet::from([1, 3]));
+        assert_eq!(info.selection(&[1, 3]).unwrap(), BTreeSet::from([1, 3]));
+        assert_eq!(info.selection(&[3]).unwrap(), BTreeSet::from([3]));
+        assert!(info.selection(&[1, 2]).is_err());
+
+        info.files.retain(|file| file.padding);
+        assert!(info.selection(&[]).is_err());
+    }
 }

@@ -138,6 +138,8 @@ fn catalog_item(source: &FtpSource, relative_path: String, size: Option<u64>) ->
         relative_path,
         size,
         sha256: None,
+        padding: false,
+        torrent_root: None,
     }
 }
 

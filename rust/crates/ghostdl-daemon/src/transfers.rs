@@ -81,7 +81,11 @@ impl DaemonCoordinator{
         }};
         let cfg=self.config.clone();
         let token=self.hf_token.clone();
-        let tools=if torrent&&url.trim().get(..8).is_some_and(|s|s.eq_ignore_ascii_case("magnet:?")){Some(self.tools().clone())}else{None};
+        let tools = if torrent && crate::torrent_pack::needs_runtime_for_preview(&url) {
+            Some(self.tools().clone())
+        } else {
+            None
+        };
         let directory=self.storage.config_path().parent().map(Path::to_path_buf).unwrap_or_default();
         let rev=self.state_revision.clone();
         let cancel=self.shutdown_token.child_token();

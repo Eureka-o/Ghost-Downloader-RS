@@ -103,6 +103,22 @@ def test_torrent_requires_consent_and_uses_one_based_selection(desktop, tmp_path
     assert len(ipc.calls) == 2
 
 
+@pytest.mark.parametrize("infoHash", ["bA" * 20, "XY23" * 8])
+def test_bare_torrent_hash_needs_manual_input_and_permission(desktop, tmp_path, infoHash):
+    ipc, features, tasks = desktop
+    options = TaskOptions(url=infoHash, outputFolder=tmp_path, headers={"X-Private": "1"})
+    with pytest.raises(TaskError):
+        asyncio.run(features.parse(options))
+    assert not ipc.calls
+    cfg.set(cfg.torrentEnabled, True, save=False)
+    assert features.match(infoHash) and not features.matchPassive(infoHash)
+    ipc.response = {"type": "FileCatalog", "data": [{"relativePath": "test.bin", "size": 10}]}
+    task = asyncio.run(features.parse(options))
+    assert ipc.calls == [("ListTorrent", {"url": infoHash})]
+    tasks.add(task, autoStart=False)
+    assert ipc.calls[-1][1]["spec"]["headers"] == {}
+
+
 def test_ed2k_requires_each_permission_and_remote_torrents_remain_http(desktop, tmp_path):
     ipc, features, tasks = desktop
     url = "ed2k://|file|sample.bin|3|" + "a" * 32 + "|/"
@@ -128,3 +144,73 @@ def test_ed2k_requires_each_permission_and_remote_torrents_remain_http(desktop, 
 def test_non_http_projection(provider, pack):
     task = RsTask.fromSummary({"taskId": "123", "provider": provider, "status": "paused"})
     assert task.packId == pack and not task.canEdit
+
+
+def test_torrent_padding_keeps_gui_selection_indices(desktop, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QWidget
+
+    ipc, features, tasks = desktop
+    cfg.set(cfg.torrentEnabled, True, save=False)
+    options = TaskOptions(url="file:///C:/fixtures/preview.torrent", outputFolder=tmp_path)
+    ipc.response = {"type": "FileCatalog", "data": [
+        {"relativePath": "a.bin", "size": 61, "torrentRoot": "Actual root"},
+        {"relativePath": ".pad/7", "size": 7, "padding": True},
+        {"relativePath": "b.bin", "size": 18},
+    ]}
+    task = asyncio.run(features.parse(options))
+    assert task.name == "Actual root" and task.isOutputFolder
+    assert [(file.index, file.relativePath) for file in task.files] == [(1, "a.bin"), (3, "b.bin")]
+    assert task.fileSize == 79
+
+    tasks.add(task, autoStart=False)
+    assert ipc.calls[-1][1]["options"]["torrent"]["files"] == []
+    with pytest.raises(TaskError):
+        task.setSelection({2})
+
+    parent = QWidget()
+    dialog = TorrentDraftCard.fileSelectDialog(task, RsCategoryService(), parent)
+    try:
+        assert dialog.treeModel.rowCount() == 2
+        dialog.clearButton.click()
+        dialog.treeModel.item(1).setCheckState(Qt.CheckState.Checked)
+        task.setSelection(dialog.selectedIndexes())
+    finally:
+        dialog.deleteLater()
+        parent.deleteLater()
+
+    assert task.fileSize == 18
+    tasks.add(task, autoStart=False)
+    command, data = ipc.calls[-1]
+    assert command == "CreateTransfer"
+    assert data["options"]["torrent"]["files"] == [3]
+
+
+def test_torrent_rejects_catalog_with_only_padding(desktop):
+    ipc, features, _ = desktop
+    cfg.set(cfg.torrentEnabled, True, save=False)
+    ipc.response = {"type": "FileCatalog", "data": [
+        {"relativePath": ".pad/7", "size": 7, "padding": True, "torrentRoot": "Actual root"},
+    ]}
+    options = TaskOptions(url="file:///C:/fixtures/preview.torrent")
+    with pytest.raises(TaskError, match="种子没有可下载的文件"):
+        asyncio.run(features.parse(options))
+    assert [command for command, _ in ipc.calls] == ["ListTorrent"]
+
+
+@pytest.mark.parametrize(("items", "name", "isFolder"), [
+    ([{"relativePath": "a.bin", "size": 61}], "a.bin", False),
+    ([{"relativePath": "sub/a.bin", "size": 61}], "preview", True),
+    ([{"relativePath": "a.bin", "size": 61, "torrentRoot": "Actual root"}], "Actual root", True),
+    ([
+        {"relativePath": ".pad/7", "size": 7, "padding": True, "torrentRoot": "Actual root"},
+        {"relativePath": "sub/a.bin", "size": 61},
+    ], "Actual root", True),
+])
+def test_torrent_draft_uses_catalog_output_shape(desktop, items, name, isFolder):
+    ipc, features, _ = desktop
+    cfg.set(cfg.torrentEnabled, True, save=False)
+    ipc.response = {"type": "FileCatalog", "data": items}
+    options = TaskOptions(url="file:///C:/fixtures/preview.torrent")
+    task = asyncio.run(features.parse(options))
+    assert task.name == name and task.isOutputFolder is isFolder

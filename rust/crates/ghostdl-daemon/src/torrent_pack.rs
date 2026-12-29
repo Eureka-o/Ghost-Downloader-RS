@@ -30,6 +30,10 @@ pub fn accepts(raw: &str) -> bool {
     Source::parse(raw).is_ok()
 }
 
+pub fn needs_runtime_for_preview(raw: &str) -> bool {
+    matches!(Source::parse(raw), Ok(Source::Magnet { .. }))
+}
+
 pub async fn list_in(
     clients: &HttpClients,
     raw: &str,
@@ -56,12 +60,15 @@ pub async fn list_in(
     Ok(info
         .files
         .iter()
-        .map(|file| CatalogItem {
+        .enumerate()
+        .map(|(index, file)| CatalogItem {
             // The coordinator turns the selection indices into one torrent task.
             url: raw.trim().to_owned(),
             relative_path: file.path.join("/"),
             size: Some(file.length),
             sha256: None,
+            padding: file.padding,
+            torrent_root: (index == 0 && info.multi).then(|| info.name.clone()),
         })
         .collect())
 }

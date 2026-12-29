@@ -422,6 +422,8 @@ impl Items {
                 relative_path,
                 size,
                 sha256,
+                padding: false,
+                torrent_root: None,
             },
         );
         Ok(())
@@ -709,6 +711,8 @@ fn paper_items(paper: ResolvedLink) -> Result<Vec<CatalogItem>, TaskError> {
         relative_path,
         size: None,
         sha256: None,
+        padding: false,
+        torrent_root: None,
     })
     .collect())
 }

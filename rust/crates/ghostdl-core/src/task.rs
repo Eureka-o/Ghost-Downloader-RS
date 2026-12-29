@@ -427,6 +427,11 @@ pub struct CatalogItem {
     pub relative_path:String,
     pub size:Option<u64>,
     pub sha256:Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub padding: bool,
+    /// Present on the first row of a multi-file torrent catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent_root: Option<String>,
 }
 
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
