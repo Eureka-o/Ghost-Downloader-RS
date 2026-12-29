@@ -72,6 +72,8 @@ def waitFor(qapp, predicate):
 def capture(widget, name):
     directory = os.environ.get("GHOST_UI_PREVIEW_DIR")
     if directory:
+        # Wait for the Fluent page transition before checking the actual layout.
+        QTest.qWait(450)
         folder = Path(directory)
         folder.mkdir(parents=True, exist_ok=True)
         assert widget.grab().save(str(folder / name), "PNG")
@@ -111,9 +113,9 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         assert RsCollectionPage in features.pages()
         assert RsToolsPage in features.pages()
         win = MainWindow(tasks, features, browser, RsAria2Stub(), categories, meter, runner, None, None)
-        win.resize(1200, 800)
         win.setupPacks()
         win.show()
+        win.resize(960, 540)
         qapp.processEvents()
 
         def navigate(cls):
@@ -133,6 +135,7 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         collection.selectButton.click()
         qapp.processEvents()
         capture(win, f"collection-{theme.value.lower()}.png")
+        assert collection.rect().contains(collection.downloadButton.geometry())
 
         tools = navigate(RsToolsPage)
         waitFor(qapp, lambda: tools.cards["ffmpeg"].actionButton.isEnabled())
@@ -144,6 +147,7 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         assert navigate(RsToolsPage) is tools
 
         win.showTasks()
+        win.resize(1200, 800)
         task = tasks.taskById("preview-task")
         drawer = features.createTaskDrawer(task, win)
         drawer.show()

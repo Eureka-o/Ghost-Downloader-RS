@@ -134,6 +134,7 @@ jobs:
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_QPA_FONTDIR: C:\Windows\Fonts
           GHOST_UI_PREVIEW_DIR: ${{ runner.temp }}/rs-ui-preview
         run: |
           .venv/Scripts/python.exe -m pytest tests_rs -q

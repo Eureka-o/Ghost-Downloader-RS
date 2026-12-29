@@ -27,6 +27,7 @@ MIB = 1024 * 1024
 CASES = {
     "short": (8, 2, True),
     "capped": (32, 3, True),
+    "broadband": (128, 12, True),
     "fast": (128, 0, True),
     "stream": (64, 0, False),
 }
@@ -257,6 +258,21 @@ def measure(case, engine, runner, executables, settings):
                     sha256=actual)
 
 
+def diskReference():
+    # This is a storage reference only, separate from all HTTP measurements.
+    data = memoryview(payload(128 * MIB))
+    with tempfile.TemporaryDirectory() as temp:
+        with (Path(temp) / "storage.bin").open("wb", buffering=0) as stream:
+            start = time.perf_counter()
+            for offset in range(0, len(data), MIB):
+                if stream.write(data[offset:offset + MIB]) != MIB:
+                    raise IOError("Short reference write")
+            cached = time.perf_counter()
+            os.fsync(stream.fileno())
+            synced = time.perf_counter()
+    return 128 / (cached - start), 128 / (synced - start)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, required=True)
@@ -297,6 +313,10 @@ def main():
                 mb, peak, secs = (statistics.median(r[k] for r in rows)
                                   for k in ("mibPerSecond", "peak", "seconds"))
                 summary.append(f"| {case} | {name} | {mb:.2f} | {peak} | {secs:.3f} |")
+    disk = [diskReference() for _ in range(args.rounds)]
+    cached, synced = (statistics.median(values) for values in zip(*disk))
+    summary += ["", f"128 MiB local sequential write: {cached:.1f} MiB/s buffered, "
+                f"{synced:.1f} MiB/s including fsync."]
     print("\n".join(summary), flush=True)
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as stream:

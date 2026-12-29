@@ -43,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin"):
+        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin"):
             self.send_error(404)
             return
         origin = self.server
@@ -199,6 +199,28 @@ def smokeTransfers(client, origin, folder, digest):
     print("PASS ignored worker Range fell back to an intact stream", flush=True)
 
 
+def assessCli(exe, pipeName, origin, folder):
+    """Evaluate the existing command interface without starting another daemon."""
+    def invoke(*args):
+        proc = subprocess.run([exe, *args], capture_output=True, stdin=subprocess.DEVNULL,
+                              encoding="utf-8", timeout=25, check=True)
+        return proc.stdout.rstrip()
+
+    version = invoke("version")
+    endpoint = ["--no-start", "--pipe", pipeName]
+    url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
+    added = json.loads(invoke("add", url, "--folder", str(folder), "--conflict", "keep", *endpoint))
+    taskId = added["result"][0]["taskId"]
+    completed = json.loads(invoke("wait", taskId, "--timeout", "15", *endpoint))["result"][0]
+    if completed["taskId"] != taskId or completed["status"] != "completed":
+        raise RuntimeError(f"Unexpected CLI result: {completed}")
+    target = Path(completed["outputFolder"]) / completed["name"]
+    if target != folder / "agent.bin":
+        raise RuntimeError("Unexpected CLI target")
+    verifyOutput(target, origin)
+    print(f"PASS {version} CLI subprocess add/wait, JSON, exit 0 and exact output", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path, help="Path to packaged daemon .exe")
@@ -240,6 +262,7 @@ def main():
             client = Daemon(pipe)
             call(client, "Hello", {"clientId": "transfer-smoke", "role": "launcher"})
             smokeTransfers(client, origin, output, sha256(origin.content).hexdigest())
+            assessCli(exe, pipeName, origin, output)
             call(client, "ShutdownDaemon")
             code = process.wait(timeout=10)
             if code:
