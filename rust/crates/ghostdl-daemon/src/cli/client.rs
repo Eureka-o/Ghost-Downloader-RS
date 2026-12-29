@@ -1,8 +1,9 @@
-use super::parse::{Endpoint, Verb};
+use super::parse::{Endpoint, Verb, keep_alive};
 use super::{CliError, Result};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
-    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, agent_ipc_pipe_name, default_ipc_pipe_name,
+    AgentKeepAlive, AgentStatus, ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame,
+    agent_ipc_pipe_name, default_ipc_pipe_name,
     encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -26,6 +27,35 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(100);
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Endpoint {
+    fn agent_hello(&self, verb: Verb) -> Result<Option<IpcClientMsg>> {
+        if verb == Verb::RpcStatus || self.pipe.is_some() || self.data_dir.is_some() {
+            return Ok(None);
+        }
+        if !verb.is_agent_control() && !crate::agent::use_agent() {
+            if self.keep_alive.is_some() {
+                return Err(CliError::usage("Set GHOSTDL_MODE=agent for all commands in this script."));
+            }
+            return Ok(None);
+        }
+        let policy = match verb {
+            Verb::AgentStatus => None,
+            Verb::AgentRelease => Some(AgentKeepAlive::Exit),
+            Verb::Add | Verb::Start if self.keep_alive.is_none() => {
+                std::env::var("GHOSTDL_AGENT_KEEPALIVE").ok().as_deref().map(keep_alive).transpose()?
+            }
+            _ => self.keep_alive,
+        };
+        let session = match std::env::var("GHOSTDL_AGENT_SESSION") {
+            Ok(value) if !value.is_empty() && crate::agent::valid_session(&value) => value,
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return Err(CliError::usage(
+                "GHOSTDL_AGENT_SESSION expects 1 to 64 letters, digits, dots, underscores or hyphens.",
+            )),
+            Err(std::env::VarError::NotPresent) => std::env::var("CODEX_THREAD_ID").ok()
+                .filter(|value| crate::agent::valid_session(value)).unwrap_or_default(),
+        };
+        Ok(Some(IpcClientMsg::AgentHello { session, keep_alive: policy }))
+    }
+
     fn name(&self, agent: bool) -> String {
         if let Some(pipe) = &self.pipe {
             pipe.clone()
@@ -87,11 +117,15 @@ pub(super) struct Client {
     next_id: u64,
 }
 
+pub(super) enum Connection {
+    Service(Client),
+    Status(AgentStatus),
+}
+
 impl Client {
-    pub(super) async fn connect(endpoint: &Endpoint, verb: Verb) -> Result<Self> {
-        // The aria2 listener belongs to the desktop, even for an agent caller.
-        let agent = verb != Verb::RpcStatus && endpoint.pipe.is_none()
-            && endpoint.data_dir.is_none() && crate::agent::use_agent();
+    pub(super) async fn connect(endpoint: &Endpoint, verb: Verb) -> Result<Connection> {
+        let greeting = endpoint.agent_hello(verb)?;
+        let agent = greeting.is_some();
         let name = endpoint.name(agent);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut startup = None;
@@ -103,6 +137,17 @@ impl Client {
             {
                 Ok(pipe) => break pipe,
                 Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                    if verb.is_agent_control() {
+                        return Ok(Connection::Status(AgentStatus {
+                            running: false,
+                            host_detected: crate::agent::caller(std::process::id()).is_some(),
+                            policy: "exit".into(),
+                            idle_seconds: Some(0),
+                            remaining_seconds: Some(0),
+                            busy: false,
+                            other_holds: 0,
+                        }));
+                    }
                     if startup.is_none() && previous_missing {
                         if endpoint.no_start {
                             return Err(CliError::new(
@@ -142,14 +187,16 @@ impl Client {
             sleep(RETRY_INTERVAL).await;
         };
         let mut client = Self { pipe, next_id: 1 };
-        let hello = IpcClientMsg::Hello {
+        let hello = greeting.unwrap_or_else(|| IpcClientMsg::Hello {
             client_id: "cli".into(),
             role: ClientRole::Launcher,
-        };
-        if !matches!(client.request(hello).await?, IpcServerMsg::HelloAck { .. }) {
-            return Err(protocol_error());
+        });
+        match client.request(hello).await? {
+            IpcServerMsg::AgentStatus(status) if verb.is_agent_control() => Ok(Connection::Status(status)),
+            IpcServerMsg::AgentStatus(_) if agent => Ok(Connection::Service(client)),
+            IpcServerMsg::HelloAck { .. } if !agent => Ok(Connection::Service(client)),
+            _ => Err(protocol_error()),
         }
-        Ok(client)
     }
 
     pub(super) async fn request(&mut self, command: IpcClientMsg) -> Result<IpcServerMsg> {

@@ -292,7 +292,7 @@ pub struct DaemonCoordinator {
     keep_awake: bool,
     auto_exit_override: Option<bool>,
     launchers: BTreeSet<u64>,
-    agent_hosts: BTreeMap<u32, crate::agent::Host>,
+    agent_lifetimes: Option<crate::agent::Lifetimes>,
     idle_exit_delay: Duration,
     idle_exit_since: Option<Instant>,
     daemon_idle_since: Option<Instant>,
@@ -432,7 +432,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         keep_awake: false,
         auto_exit_override: opts.auto_exit_override,
         launchers: BTreeSet::new(),
-        agent_hosts: BTreeMap::new(),
+        agent_lifetimes: None,
         idle_exit_delay: opts.idle_exit_delay,
         idle_exit_since: None,
         daemon_idle_since: None,
@@ -488,8 +488,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
             .map(|since| since + IDLE_OPTIMIZE_DELAY);
         let rpc_running = rpc.is_running();
         coord.sync_idle_clock(rpc_running);
-        coord.sync_auto_exit(rpc_running);
-        let exit_deadline = coord.idle_exit_since.map(|since| since + coord.idle_exit_delay);
+        let exit_deadline = coord.auto_exit_deadline(rpc_running);
         tokio::select! {
             biased;
             _ = opts.shutdown_token.cancelled() => break,
@@ -554,8 +553,10 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
             }
             // Poll retained handles only while a known host is alive. No new
             // process snapshots are needed between CLI calls.
-            _ = host_check.tick(), if !coord.agent_hosts.is_empty() => {
-                coord.agent_hosts.retain(|_, host| host.running());
+            _ = host_check.tick(), if coord.agent_lifetimes.as_ref().is_some_and(|a| a.watches_hosts()) => {
+                if let Some(agent) = &mut coord.agent_lifetimes {
+                    agent.check_hosts();
+                }
             }
             // A quiet tray process waits for one deadline and then only for
             // real events. Poll solely for pending snapshots and child exits.
@@ -573,11 +574,9 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
                     tokio::time::sleep_until(at.into()).await;
                 }
             }, if exit_deadline.is_some() => {
-                if coord.can_auto_exit(rpc.is_running()) {
+                if coord.auto_exit_deadline(rpc.is_running()).is_some_and(|at| at <= Instant::now()) {
                     coord.send_shutting_down();
                     coord.shutdown_token.cancel();
-                } else {
-                    coord.idle_exit_since = None;
                 }
             }
         }
@@ -1034,19 +1033,19 @@ impl DaemonCoordinator {
         }
     }
 
-    fn can_auto_exit(&self, rpc_running: bool) -> bool {
-        self.auto_exit_override.unwrap_or(self.config.auto_exit_idle)
-            && self.launchers.is_empty()
-            && self.agent_hosts.is_empty()
-            && self.daemon_idle(rpc_running)
-            && self.ws_sessions.connected_count() == 0
-    }
-
-    fn sync_auto_exit(&mut self, rpc_running: bool) {
-        if self.can_auto_exit(rpc_running) {
-            self.idle_exit_since.get_or_insert_with(Instant::now);
+    fn auto_exit_deadline(&mut self, rpc_running: bool) -> Option<Instant> {
+        let idle = self.auto_exit_override.unwrap_or(self.config.auto_exit_idle)
+            && self.daemon_idle(rpc_running) && self.ws_sessions.connected_count() == 0;
+        if let Some(agent) = &mut self.agent_lifetimes {
+            let now = Instant::now();
+            agent.sync(idle, now);
+            return if idle && self.launchers.is_empty() { agent.deadline(now) } else { None };
+        }
+        if idle && self.launchers.is_empty() {
+            Some(*self.idle_exit_since.get_or_insert_with(Instant::now) + self.idle_exit_delay)
         } else {
             self.idle_exit_since = None;
+            None
         }
     }
 
@@ -1707,10 +1706,22 @@ impl DaemonCoordinator {
 
     fn handle_ipc_command(&mut self, cmd: IpcCommand) {
         match cmd {
-            IpcCommand::LauncherConnected { conn_id, host } => {
+            IpcCommand::LauncherConnected { conn_id } => {
                 self.launchers.insert(conn_id);
-                if let Some(host) = host {
-                    self.agent_hosts.insert(host.pid, host);
+            }
+            IpcCommand::AgentConnected { owner, host, keep_alive, reply } => {
+                let now = Instant::now();
+                let idle = self.daemon_idle(false);
+                let agent = self.agent_lifetimes.get_or_insert_with(Default::default);
+                if let Some(policy) = keep_alive {
+                    agent.configure(&owner, policy, host);
+                }
+                agent.sync(idle, now);
+                let _ = reply.send(agent.status(&owner, idle, now));
+            }
+            IpcCommand::AgentAccepted { owner, count } => {
+                if let Some(agent) = &mut self.agent_lifetimes {
+                    agent.accepted(owner, count, Instant::now());
                 }
             }
             IpcCommand::LauncherDisconnected { conn_id } => {
@@ -1763,6 +1774,11 @@ impl DaemonCoordinator {
             }
             IpcCommand::Request { command, reply } => {
                 match command {
+                    IpcClientMsg::AgentHello { .. } => {
+                        let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(
+                            TaskError::permanent("agent_only", "Use the Agent pipe handshake.", None),
+                        )));
+                    }
                     IpcClientMsg::Hello { .. } => {
                         let _ = reply.send((
                             self.cur_state_rev(),

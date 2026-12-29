@@ -13,8 +13,12 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
 
+mod lifetime;
+pub use lifetime::{Lifetimes, Owner};
+
 pub struct Host {
-    pub pid: u32,
+    pid: u32,
+    created: u64,
     handle: OwnedHandle,
 }
 
@@ -25,23 +29,23 @@ impl Host {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
-    fn open(pid: u32) -> Option<(Self, u64)> {
+    fn open(pid: u32) -> Option<Self> {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
         if raw.is_null() {
             return None;
         }
-        let host = Self { pid, handle: unsafe { OwnedHandle::from_raw_handle(raw) } };
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut start = FILETIME::default();
         let mut end = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
         if unsafe { GetProcessTimes(raw, &mut start, &mut end, &mut kernel, &mut user) } == 0
-            || !host.running()
         {
             return None;
         }
         let created = u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime);
-        Some((host, created))
+        let host = Self { pid, created, handle };
+        host.running().then_some(host)
     }
 }
 
@@ -58,7 +62,7 @@ fn is_wrapper(image: &str) -> bool {
         | "codex-command-runner.exe" | "codex-windows-sandbox.exe")
 }
 
-pub fn caller(client_pid: u32) -> Option<Host> {
+fn find_host(client_pid: u32, parent_id: &mut Option<(u32, u64)>) -> Option<Host> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return None;
@@ -83,17 +87,28 @@ pub fn caller(client_pid: u32) -> Option<Host> {
     let mut last_start = u64::MAX;
     for _ in 0..12 {
         let (parent, agent) = parents.remove(&pid)?;
-        let (host, created) = Host::open(pid)?;
-        if created > last_start {
+        let host = Host::open(pid)?;
+        if host.created > last_start {
             return None; // The recorded parent PID has been reused.
+        }
+        if pid != client_pid && parent_id.is_none() {
+            *parent_id = Some((pid, host.created));
         }
         if pid != client_pid && agent {
             return Some(host);
         }
-        last_start = created;
+        last_start = host.created;
         pid = parent;
     }
     None
+}
+
+pub fn caller(client_pid: u32) -> Option<Host> {
+    find_host(client_pid, &mut None)
+}
+
+pub fn valid_session(value: &str) -> bool {
+    value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 pub fn use_agent() -> bool {
@@ -127,7 +142,7 @@ mod tests {
             .args(["/d", "/q", "/c", "set /p x="])
             .stdin(std::process::Stdio::piped())
             .spawn().unwrap();
-        let (host, _) = Host::open(child.id()).unwrap();
+        let host = Host::open(child.id()).unwrap();
         assert!(host.running());
         drop(child.stdin.take());
         child.wait().unwrap();

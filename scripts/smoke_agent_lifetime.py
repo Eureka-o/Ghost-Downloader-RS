@@ -208,9 +208,9 @@ class Client:
         require(self.process.wait(timeout=remaining(deadline)) == 0, "codex.exe failed to exit")
 
 
-def download(client, deadline, url, folder, name, content, *, cold=False):
+def download(client, deadline, url, folder, name, content, *options, cold=False):
     endpoint = () if cold else ("--no-start",)
-    added, = client.invoke(deadline, "add", url, "-o", folder, "--name", name, *endpoint)
+    added, = client.invoke(deadline, "add", url, "-o", folder, "--name", name, *options, *endpoint)
     taskId = added["taskId"]
     done, = client.invoke(deadline, "wait", taskId, "--timeout", "12", "--no-start")
     target = Path(done["outputFolder"]) / done["name"]
@@ -225,6 +225,97 @@ def checkTasks(client, deadline, expected, *endpoint):
     require(actual == expected, f"Unexpected task IDs: {actual}, expected {expected}")
 
 
+def checkAgentStatus(client, deadline, policy, idleSeconds):
+    status = client.invoke(deadline, "agent-status")
+    require(status["running"] is True and status["policy"] == policy
+            and status["idleSeconds"] == idleSeconds and status["busy"] is False
+            and status["hostDetected"] is True, f"Unexpected Agent status: {status}")
+    if idleSeconds is not None:
+        seconds = status["remainingSeconds"]
+        require(type(seconds) is int and 0 <= seconds <= idleSeconds,
+                f"Unexpected Agent countdown: {status}")
+    return status
+
+
+def checkAgentStopped(client, deadline, windows, pipe):
+    for command in ("agent-status", "agent-release", "agent-status"):
+        result = client.invoke(deadline, command)
+        require(result["running"] is False and windows.pipePid(pipe) is None,
+                f"{command} found or started an Agent: {result}")
+
+
+def checkPolicies(exe, root, env, host, windows, streams, processes, pipe, url, folder, content,
+                  deadline):
+    first = Client(windows, streams, exe, env, root, host)
+    second = Client(windows, streams, exe, dict(env, GHOSTDL_AGENT_KEEPALIVE="session"),
+                    root, host)
+    checkAgentStopped(first, deadline, windows, pipe)
+
+    download(first, deadline, url, folder, "auto-one.bin", content, cold=True)
+    pid, agent = windows.openServer(pipe, deadline, processes)
+    checkAgentStatus(first, deadline, "auto", 15)
+    taskId = download(first, deadline, url, folder, "auto-two.bin", content)
+    before = checkAgentStatus(first, deadline, "auto", 120)
+    sampledAt = time.monotonic()
+    require(not windows.hasExited(agent, 2.5), "Agent exited during its second auto hold")
+    first.invoke(deadline, "tasks", "--no-start")
+    first.invoke(deadline, "task", taskId, "--no-start")
+    first.invoke(deadline, "wait", taskId, "--timeout", "5", "--no-start")
+    after = checkAgentStatus(first, deadline, "auto", 120)
+    elapsed = time.monotonic() - sampledAt
+    decrease = before["remainingSeconds"] - after["remainingSeconds"]
+    require(decrease >= max(1, int(elapsed) - 1),
+            f"Read commands refreshed the auto countdown: {before} -> {after}")
+    print(f"PASS auto PID {pid}: 15s then 120s, reads left the countdown decreasing", flush=True)
+
+    download(first, deadline, url, folder, "session-one.bin", content,
+             "--agent-keepalive", "session")
+    taskId = download(second, deadline, url, folder, "session-two.bin", content)
+    checkAgentStatus(first, deadline, "session", None)
+    checkAgentStatus(second, deadline, "session", None)
+    first.invoke(deadline, "agent-release")
+    first.invoke(deadline, "tasks", "--no-start")
+    first.invoke(deadline, "task", taskId, "--no-start")
+    first.invoke(deadline, "wait", taskId, "--timeout", "5", "--no-start")
+    released = first.invoke(deadline, "agent-status")
+    require(released["running"] is True and released["policy"] == "exit",
+            f"First host still holds an Agent policy: {released}")
+    checkAgentStatus(second, deadline, "session", None)
+    require(not windows.hasExited(agent) and windows.pipePid(pipe) == pid,
+            "Releasing the first host interrupted the second host's Agent")
+    second.invoke(deadline, "agent-release")
+    exitDeadline = min(deadline, time.monotonic() + EXIT_LIMIT)
+    require(windows.hasExited(agent, remaining(exitDeadline))
+            and windows.api.GetExitCodeProcess(agent) == 0,
+            f"Agent PID {pid} did not exit cleanly after both hosts released")
+    checkAgentStopped(second, deadline, windows, pipe)
+    print(f"PASS releasing one session preserved the other; PID {pid} exited after both releases",
+          flush=True)
+
+    shortSeconds = 8
+    download(second, deadline, url, folder, "timed.bin", content,
+             "--agent-keepalive", str(shortSeconds), cold=True)
+    checkedAt = time.monotonic()
+    pid, agent = windows.openServer(pipe, deadline, processes)
+    checkAgentStatus(second, deadline, str(shortSeconds), shortSeconds)
+    # Sample late enough that renewal would outlast the original deadline,
+    # then wait on the process to avoid an IPC call racing with shutdown.
+    exitDeadline = min(deadline, checkedAt + shortSeconds + 3)
+    for offset in (2.5, 5):
+        wait = max(0, checkedAt + offset - time.monotonic())
+        require(not windows.hasExited(agent, min(wait, remaining(exitDeadline))),
+                f"Agent PID {pid} exited before its short hold elapsed")
+        checkAgentStatus(second, exitDeadline, str(shortSeconds), shortSeconds)
+    require(windows.hasExited(agent, remaining(exitDeadline))
+            and windows.api.GetExitCodeProcess(agent) == 0,
+            f"Agent PID {pid} did not exit cleanly after repeated status queries")
+    checkAgentStopped(second, deadline, windows, pipe)
+    print(f"PASS explicit {shortSeconds}s overrode session env; PID {pid} exited on schedule after status polls",
+          flush=True)
+    first.close(deadline)
+    second.close(deadline)
+
+
 def checkLifetime(exe, root, origin, started):
     url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
     content = origin.content
@@ -234,6 +325,7 @@ def checkLifetime(exe, root, origin, started):
     env = dict(os.environ, USERNAME=tag, LOCALAPPDATA=str(root / "local"),
                APPDATA=str(root / "roaming"), TEMP=str(root), TMP=str(root), TMPDIR=str(root))
     env.pop("GHOSTDL_MODE", None)
+    env.pop("GHOSTDL_AGENT_KEEPALIVE", None)
     desktopData = Path(env["LOCALAPPDATA"]) / "GhostDownloaderRS"
     agentData = desktopData / "Agent"
     folder = root / "downloads"
@@ -274,8 +366,9 @@ def checkLifetime(exe, root, origin, started):
         checkTasks(ordinary, setupDeadline, {desktopId})
         require(windows.pipePid(agentPipe) is None, "Ordinary CLI unexpectedly started Agent")
 
-        first = Client(windows, streams, exe, env, root, host)
-        second = Client(windows, streams, exe, env, root, host)
+        sessionEnv = dict(env, GHOSTDL_AGENT_KEEPALIVE="session")
+        first = Client(windows, streams, exe, sessionEnv, root, host)
+        second = Client(windows, streams, exe, sessionEnv, root, host)
         desktopRpc = ordinary.invoke(setupDeadline, "rpc-status", "--no-start")
         require(first.invoke(setupDeadline, "rpc-status", "--no-start") == desktopRpc
                 and windows.pipePid(agentPipe) is None, "RPC status used the wrong service")
@@ -351,6 +444,9 @@ def checkLifetime(exe, root, origin, started):
         checkTasks(ordinary, time.monotonic() + 8, {desktopId})
         print(f"PASS Agent exited normally after {elapsed:.1f}s; desktop still serves tasks",
               flush=True)
+
+        checkPolicies(exe, root, env, host, windows, streams, processes, agentPipe, url,
+                      folder, content, started + 235)
 
 
 def main():

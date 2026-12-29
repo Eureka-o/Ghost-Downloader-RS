@@ -167,6 +167,7 @@ async fn state(client: &mut Client) -> Result<AppState> {
 
 pub(super) async fn execute(client: &mut Client, request: Request) -> Result<Output> {
     match request.verb {
+        Verb::AgentStatus | Verb::AgentRelease => unreachable!("handled during the Agent handshake"),
         Verb::Add => add(client, &request).await,
         Verb::Probe => {
             let source = Source::parse(&request.operands[0])?;
