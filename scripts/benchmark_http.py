@@ -290,8 +290,11 @@ def main():
     print("Official HTTP engine", HttpTaskStep.__module__, cfg.preBlockNum.value,
           cfg.maxReassignSize.value, "KiB", flush=True)
     common = {"initialWorkers": 8, "minSegmentBytes": 2 * MIB}
-    settings = {"previous": common, "candidate": common, "defaults": {"autoSpeedup": True}}
-    executables = {name: args.baseline.resolve() if name == "previous" else args.candidate.resolve()
+    settings = {"previous": common, "candidate": common, "defaults": {"autoSpeedup": True},
+                "previous8": {**common, "autoSpeedup": False},
+                "candidate4": {**common, "initialWorkers": 4},
+                "dense": {**common, "sparseFiles": False}}
+    executables = {name: args.baseline.resolve() if name.startswith("previous") else args.candidate.resolve()
                    for name in settings}
     results = []
     summary = ["### HTTP loopback (median, SHA-256 verified)",
@@ -302,6 +305,8 @@ def main():
             engines = ["upstream", "previous", "candidate"]
             if case in ("short", "capped"):
                 engines.append("defaults")
+            if case == "fast":
+                engines += ["previous8", "candidate4", "dense"]
             for i in range(args.rounds):
                 for name in engines[i:] + engines[:i]:
                     entry = measure(case, name, runner, executables, settings)

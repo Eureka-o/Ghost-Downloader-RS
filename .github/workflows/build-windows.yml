@@ -130,6 +130,18 @@ jobs:
           }
           Write-Host "Rust daemon dependency isolation passed."
 
+      - name: Load a CJK font for offscreen previews
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $font = Join-Path $env:RUNNER_TEMP "NotoSansCJKsc-Regular.otf"
+          $source = 'https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf'
+          Invoke-WebRequest -Uri $source -OutFile $font -MaximumRetryCount 2
+          if ((git hash-object --no-filters "$font") -ne 'dc15562470b4f842321894787a0d066879ccff8b') {
+            throw 'Unexpected preview font'
+          }
+          "GHOST_UI_PREVIEW_FONT=$font" >> $env:GITHUB_ENV
+
       - name: Run Python bridge & Qt tests
         shell: pwsh
         env:
@@ -193,12 +205,20 @@ jobs:
             }
           }
 
-      - name: Check packaged HTTP resume, integrity and fallback
+      - name: Check packaged HTTP, CLI, selective ZIP and tool inventory
         shell: pwsh
         timeout-minutes: 3
         run: |
           $daemon = Join-Path $env:RUNNER_TEMP "ghost-ui-stage/Ghost-Downloader-RS.exe"
           .venv/Scripts/python.exe -B scripts/smoke_transfers.py --exe $daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify checkpoint recovery after a forced test daemon exit
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $daemon = Join-Path $env:RUNNER_TEMP "ghost-ui-stage/Ghost-Downloader-RS.exe"
+          .venv/Scripts/python.exe -B scripts/smoke_recovery.py --exe $daemon
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build NSIS Setup.exe
