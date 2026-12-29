@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -236,15 +236,20 @@ def measure(case, engine, runner, executables, settings):
     with tempfile.TemporaryDirectory() as temp, origin(case) as (url, digest, control):
         folder = Path(temp)
         target = folder / "fixture.bin"
-        if engine == "upstream":
+        service = (nullcontext() if engine == "upstream"
+                   else daemon(executables[engine], folder, settings[engine]))
+        with service as client:
             started = time.perf_counter()
-            runner.run(upstreamDownload(url, target, size * MIB, ranges))
-            end = time.perf_counter()
-        else:
-            with daemon(executables[engine], folder, settings[engine]) as client:
-                started = time.perf_counter()
+            if client is None:
+                runner.run(upstreamDownload(url, target, size * MIB, ranges))
+            else:
                 client.download(url, target)
-                end = time.perf_counter()
+            end = time.perf_counter()
+            # Keep the engine's own finish time. A second timing includes a common
+            # OS flush. Windows requires write access to flush, no data is rewritten.
+            with target.open("r+b", buffering=0) as stream:
+                os.fsync(stream.fileno())
+            synced = time.perf_counter()
         control.send("stats")
         stats = control.recv()
         with target.open("rb") as stream:
@@ -254,6 +259,7 @@ def measure(case, engine, runner, executables, settings):
         duration = end - stats["first"]
         return dict(case=case, engine=engine, seconds=end - started, transferSeconds=duration,
                     setupSeconds=stats["first"] - started, tailSeconds=end - stats["last"],
+                    syncSeconds=synced - end, syncedMibPerSecond=size / (synced - stats["first"]),
                     mibPerSecond=size / duration, peak=stats["peak"], requests=stats["requests"],
                     sha256=actual)
 
@@ -298,8 +304,10 @@ def main():
                    for name in settings}
     results = []
     summary = ["### HTTP loopback (median, SHA-256 verified)",
-               "| Case | Engine | MiB/s | Peak requests | Wall seconds |",
-               "| --- | --- | ---: | ---: | ---: |"]
+               "Both rates start at the first request. The second includes a final OS flush.",
+               "Wall time includes setup and stops at engine completion, before the extra flush.",
+               "", "| Case | Engine | MiB/s | With fsync (MiB/s) | Peak requests | Wall seconds |",
+               "| --- | --- | ---: | ---: | ---: | ---: |"]
     with asyncio.Runner(loop_factory=new_event_loop) as runner:
         for case in CASES:
             engines = ["upstream", "previous", "candidate"]
@@ -315,9 +323,9 @@ def main():
                     Path("http-benchmark.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
             for name in engines:
                 rows = [r for r in results if r["engine"] == name and r["case"] == case]
-                mb, peak, secs = (statistics.median(r[k] for r in rows)
-                                  for k in ("mibPerSecond", "peak", "seconds"))
-                summary.append(f"| {case} | {name} | {mb:.2f} | {peak} | {secs:.3f} |")
+                mb, flushed, peak, secs = (statistics.median(r[k] for r in rows)
+                                          for k in ("mibPerSecond", "syncedMibPerSecond", "peak", "seconds"))
+                summary.append(f"| {case} | {name} | {mb:.2f} | {flushed:.2f} | {peak} | {secs:.3f} |")
     disk = [diskReference() for _ in range(args.rounds)]
     cached, synced = (statistics.median(values) for values in zip(*disk))
     summary += ["", f"128 MiB local sequential write: {cached:.1f} MiB/s buffered, "
