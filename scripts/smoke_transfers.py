@@ -52,7 +52,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin", "/archive.zip"):
+        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin",
+                             "/agent.bin?case=cli&part=1", "/archive.zip"):
             self.send_error(404)
             return
         origin = self.server

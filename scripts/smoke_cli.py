@@ -1,0 +1,177 @@
+"""Check the public CLI of the extracted Windows installer, using a disposable profile."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+
+from smoke_transfers import Origin, fileIdentity
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def checkCli(exe, root, origin):
+    # Use the default CLI path, including its auto-start logic, with a unique
+    # per-test pipe name and no access to any existing download history.
+    env = dict(os.environ, USERNAME="CliTest" + uuid.uuid4().hex[:20],
+               LOCALAPPDATA=str(root / "local"), APPDATA=str(root / "roaming"))
+    profile = Path(env["LOCALAPPDATA"]) / "GhostDownloaderRS"
+    folder = root / "Agent 下载 01"
+    for path in (profile, Path(env["APPDATA"]), folder):
+        path.mkdir(parents=True)
+    config = {
+        "schemaVersion": 2, "browser": {"enabled": False}, "notifyComplete": False,
+        "notifyFailure": False, "updateChecks": False, "proxy": {"mode": "direct"},
+        "downloadFolder": str(folder),
+    }
+    (profile / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    base = f"http://127.0.0.1:{origin.server_port}"
+    url = base + "/agent.bin?case=cli&part=1"
+    expected = sha256(origin.content).digest()
+
+    def invoke(*args, code=0, error=None):
+        proc = subprocess.run([exe, *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8", timeout=30)
+        require(proc.returncode == code and len(proc.stdout.splitlines()) == 1,
+                f"{args[0]}: expected exit {code}, received {proc.returncode}: {proc.stdout!r} {proc.stderr!r}")
+        reply = json.loads(proc.stdout)
+        if error:
+            require(reply["error"]["code"] == error, f"{args[0]}: {reply}")
+            return None
+        return reply["result"]
+
+    def completed(taskId):
+        task, = invoke("wait", taskId, "--timeout", "15", "--no-start")
+        require(task["taskId"] == taskId and task["status"] == "completed" and not task["error"],
+                f"Unexpected completion: {task}")
+        target = Path(task["outputFolder"]) / task["name"]
+        require(target.parent == folder and sha256(target.read_bytes()).digest() == expected,
+                f"Wrong path or bytes: {target}")
+        return target
+
+    invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
+    invoke("wait", "missing", "--timeout", "0", code=2, error="usage")
+    invoke("add", url, "--name", "../unsafe.bin", code=2, error="usage")
+    invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
+    print("PASS CLI missing daemon, invalid input and no-start exit codes", flush=True)
+    try:
+        # Two clients race to launch the default daemon. Both must see the same queue.
+        def submit(index):
+            item, = invoke("add", url, "--folder", folder, "--name", f"文件 {index}.bin",
+                           "--conflict", "keep")
+            return item["taskId"]
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            ids = list(workers.map(submit, [1, 2]))
+        results = invoke("wait", *ids, "--timeout", "15", "--no-start")
+        require(len(set(ids)) == 2 and [t["taskId"] for t in results] == ids,
+                f"Missing or reordered tasks: {results}")
+        for index, taskId in enumerate(ids, start=1):
+            require(completed(taskId) == folder / f"文件 {index}.bin", "Unexpected target name")
+        require({t["taskId"] for t in invoke("tasks", "-s", "completed", "--no-start")} == set(ids),
+                "Clients do not share one queue")
+        print("PASS CLI concurrent cold start, multi-task wait, Unicode, query string and SHA-256", flush=True)
+
+        # Check the same PowerShell piping pattern that a Windows agent uses.
+        script = r"""
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $added = & $env:TEST_EXE add $env:TEST_URL --folder $env:TEST_DIR --name '保留 原件.bin' --conflict keep | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or !$added.result[0].taskId) { throw 'Could not add download' }
+        $done = & $env:TEST_EXE wait $added.result[0].taskId --timeout 15 --no-start | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne 'completed') { throw 'Download incomplete' }
+        $file = Join-Path $done.result[0].outputFolder $done.result[0].name
+        (Get-Item -LiteralPath $file -ErrorAction Stop).FullName
+        """
+        previous = folder / "保留 原件.bin"
+        previous.write_bytes(b"existing data")
+        ps = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                            env=dict(env, TEST_EXE=str(exe), TEST_DIR=str(folder), TEST_URL=url),
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, encoding="utf-8")
+        require(ps.returncode == 0, f"PowerShell CLI failed: {ps.stdout} {ps.stderr}")
+        renamed = Path(ps.stdout.strip())
+        require(renamed.parent == folder and renamed != previous and previous.read_bytes() == b"existing data"
+                and sha256(renamed.read_bytes()).digest() == expected, "Name conflict damaged a file")
+        print("PASS CLI PowerShell JSON, keep both files and resolve the final path", flush=True)
+
+        item, = invoke("add", base + "/resume.bin", "-o", folder, "--no-start")
+        taskId = item["taskId"]
+        invoke("wait", taskId, "--timeout", "1", "--no-start", code=1, error="waitTimeout")
+        status = invoke("task", taskId, "--no-start")
+        require(status["status"] == "running" and status["progress"] > 0,
+                f"Wait timeout did not leave a live transfer: {status}")
+        invoke("pause", taskId, "--no-start")
+        paused, = invoke("wait", taskId, "--timeout", "10", "--no-start", code=1)
+        require(paused["status"] == "paused", f"Expected paused: {paused}")
+        partial = folder / f"resume.bin.{taskId}.ghostdl.part"
+        identity = fileIdentity(partial)
+        origin.resume.set()
+        invoke("start", taskId, "--no-start")
+        target = completed(taskId)
+        require(fileIdentity(target) == identity and not partial.exists(), "Expected in-place rename")
+        invoke("remove", taskId, "--no-start")
+        invoke("task", taskId, "--no-start", code=1, error="taskNotFound")
+        require(target.is_file(), "Removing the task record removed the download")
+        print("PASS CLI timeout, pause, resume, same NTFS file and record-only removal", flush=True)
+
+        good, bad = invoke("add", base + "/fallback.bin", base + "/missing.bin",
+                           "-o", folder, "--no-start", code=1)
+        require(good["inputIndex"] == 0 and bad["inputIndex"] == 1
+                and bad["error"]["code"] == "parseFailed", f"Wrong partial result: {good}, {bad}")
+        completed(good["taskId"])
+        require(not (folder / "missing.bin").exists(), "404 published a file")
+        print("PASS CLI mixed batch returns exit 1 with usable task ID and separate HTTP 404 error", flush=True)
+
+        archive = base + "/archive.zip"
+        info = invoke("probe", archive, "--archive", "--no-start")
+        name = "nested/selected.txt"
+        index = next(entry["index"] for entry in info["files"] if entry["path"] == name)
+        item, = invoke("add", archive, "--archive", "--select", str(index), "-o", folder, "--no-start")
+        done, = invoke("wait", item["taskId"], "--timeout", "15", "--no-start")
+        require(Path(done["outputFolder"]) / done["name"] == folder / name
+                and (folder / name).read_bytes() == origin.zipFiles[name]
+                and not (folder / "nested/unselected.txt").exists(), "Incorrect ZIP output")
+        print("PASS CLI probe and selective ZIP download", flush=True)
+    finally:
+        origin.resume.set()
+        subprocess.run([exe, "--shutdown"], env=env, stdin=subprocess.DEVNULL, timeout=10, check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            proc = subprocess.run([exe, "tasks", "--no-start"], env=env, capture_output=True, timeout=12)
+            if proc.returncode == 1 and json.loads(proc.stdout)["error"]["code"] == "daemon_unavailable":
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("CLI daemon did not shut down")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, required=True)
+    exe = parser.parse_args().exe.resolve()
+    require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and exe.is_file() and exe.parent == Path(os.environ["RUNNER_TEMP"]).resolve() / "rs-portable-check",
+            "Run only against the extracted installer on a hosted Windows Actions runner")
+    with tempfile.TemporaryDirectory(prefix="ghost-cli-") as temp, Origin() as origin:
+        server = threading.Thread(target=origin.serve_forever, daemon=True)
+        server.start()
+        try:
+            checkCli(exe, Path(temp), origin)
+        finally:
+            origin.shutdown()
+            server.join(timeout=3)
+
+
+if __name__ == "__main__":
+    main()
