@@ -565,8 +565,9 @@ class TaskDraftDialog(MessageBoxBase):
 
     def _clipboardUrls(self) -> list[str]:
         text = QApplication.clipboard().text()
+        matches = self._featureService.matchPassive if self._isRemote else self._featureService.match
         return [url for line in text.splitlines()
-                if (url := line.strip()) and self._featureService.match(url)]
+                if (url := line.strip()) and matches(url)]
 
     def _onBatchClicked(self) -> None:
         from app.view.dialogs.batch_url import BatchUrlDialog

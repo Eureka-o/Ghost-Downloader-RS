@@ -8,12 +8,18 @@ from app.rs_bridge.acceleration import RsGithubConfig, RsHuggingFaceConfig, RsVi
 from app.rs_bridge.cards import RsTaskCard
 from app.rs_bridge.ipc import DaemonIpcClient, IpcCommandError
 from app.rs_bridge.protocol import cmdProbeUrl
-from app.rs_bridge.task import RsTask
-from app.view.cards.draft_cards import DraftCard
+from app.rs_bridge.sources import checkSource, sourceKind, torrentDraft
+from app.rs_bridge.task import HTTP_PROVIDERS, PROVIDER_PACKS, RsTask
+from app.view.cards.draft_cards import DraftCard, MultiFileDraftCard
 from app.view.cards.task_cards import TaskCard
 from app.view.components.option_cards import HeadersEditCard, OutputFolderCard, SubworkerCountCard, UrlEditCard
 from app.view.dialogs.edit_task import LiveEditDialog
+from app.view.dialogs.file_select import FileSelectDialog
 from app.view.dialogs.task_drawer import TaskDrawer
+
+
+class TorrentDraftCard(MultiFileDraftCard):
+    fileSelectDialog = FileSelectDialog
 
 
 class RsFeatureService:
@@ -29,12 +35,15 @@ class RsFeatureService:
         self._taskService = taskService
         self._categoryService = categoryService
         self._coroutineRunner = coroutineRunner
+        self._configBridge = configBridge
         self.githubConfig = RsGithubConfig(ipc, coroutineRunner)
         self.huggingFaceConfig = RsHuggingFaceConfig(ipc, coroutineRunner, configBridge)
         self._packs = [
             RsVirtualPack("http_pack", None),
             RsVirtualPack("github_pack", self.githubConfig),
             RsVirtualPack("huggingface_pack", self.huggingFaceConfig),
+            *(RsVirtualPack(pack, None) for provider, pack in PROVIDER_PACKS.items()
+              if provider not in HTTP_PROVIDERS),
         ]
 
     @property
@@ -45,6 +54,13 @@ class RsFeatureService:
         return next((p for p in self._packs if p.packId == packId), None)
 
     def match(self, url: str) -> bool:
+        kind = sourceKind(url)
+        if kind != "direct":
+            try:
+                checkSource(url.strip(), kind)
+            except TaskError:
+                return False
+            return True
         try:
             parsed = urlsplit(url.strip())
         except ValueError:
@@ -57,27 +73,36 @@ class RsFeatureService:
         return False
 
     def matchPassive(self, url: str) -> bool:
-        return self.match(url)
+        # Clipboard suggestions must not read local files or contact peers.
+        return sourceKind(url) == "direct" and self.match(url)
 
     async def parse(self, options: TaskOptions) -> RsTask:
-        cmd, data = cmdProbeUrl(options.url, dict(options.headers or {}))
-        future = self._ipc.request(cmd, data, timeoutMs=30000)
+        kind = sourceKind(options.url)
+        checkSource(options.url, kind)
+        if kind == "torrent":
+            cmd, data = "ListTorrent", {"url": options.url}
+        else:
+            cmd, data = cmdProbeUrl(options.url, options.headers if kind == "direct" else {})
+        future = self._ipc.request(cmd, data, timeoutMs=120000 if kind == "torrent" else 30000)
         try:
             response = await asyncio.wrap_future(future)
         except IpcCommandError as exc:
             raise exc.toTaskError() from exc
+        if kind == "torrent":
+            return torrentDraft(options, response, self._configBridge.torrentOptions())
         probe = (response or {}).get("data")
         if not isinstance(probe, dict):
             raise TaskError("{detail}", detail="后端未返回有效的探测结果")
         return RsTask.fromProbe(options.url, probe, options)
 
     def taskCard(self, task: RsTask, parent=None) -> TaskCard:
-        if task.supportsRange and task.fileSize > 0:
+        if task.provider in HTTP_PROVIDERS and task.supportsRange and task.fileSize > 0:
             return RsTaskCard(task, self._taskService, self, self._categoryService, parent)
         return TaskCard(task, self._taskService, self, self._categoryService, parent)
 
     def draftCard(self, task: RsTask, parent=None) -> DraftCard:
-        return DraftCard(
+        card = TorrentDraftCard if task.provider == "torrent" and task.files else DraftCard
+        return card(
             task,
             self._categoryService,
             self._coroutineRunner,
@@ -87,6 +112,8 @@ class RsFeatureService:
         )
 
     def optionCards(self, task: RsTask, parent=None) -> list:
+        if task.provider not in HTTP_PROVIDERS:
+            return [OutputFolderCard(parent, initial=task.outputFolder)]
         return [
             OutputFolderCard(parent, initial=task.outputFolder),
             SubworkerCountCard(parent, initial=task.subworkerCount, isRemote=True),
@@ -130,7 +157,8 @@ class RsFeatureService:
         raise ValueError(f"Unsupported RS page: {cls!r}")
 
     def fileTypes(self) -> list:
-        return []
+        from app.models.pack import FileType
+        return [FileType((".torrent",), "BitTorrent 种子文件", "application/x-bittorrent", "torrent")]
 
     def uriSchemes(self) -> list:
         return []

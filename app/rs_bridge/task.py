@@ -5,9 +5,16 @@ from typing import Any
 from uuid import uuid4
 
 from app.config.cfg import currentOutputFolder
-from app.models.task import SpecialFileSize, TaskError, TaskOptions, TaskStatus
+from app.models.task import SpecialFileSize, TaskError, TaskFile, TaskOptions, TaskStatus
 from app.platform.filesystem import toSafeFilename
 from app.rs_bridge.protocol import mapTaskStatus, toUiError
+
+PROVIDER_PACKS = {
+    "direct": "http_pack", "github": "github_pack", "hugging_face": "huggingface_pack",
+    "ftp": "ftp_pack", "ed2k": "ed2k_pack", "torrent": "bittorrent_pack",
+    "zip": "zip_pack", "media": "ffmpeg_pack",
+}
+HTTP_PROVIDERS = {"direct", "github", "hugging_face"}
 
 
 class RsTask:
@@ -50,7 +57,8 @@ class RsTask:
 
         self.category: str | None = None
         self.checksums: dict[str, str] = {}
-        self.files: list | None = None
+        self.files: list[TaskFile] | None = None
+        self.torrentOptions: dict[str, Any] | None = None
         self.lastError: TaskError | None = None
 
         self.canPause: bool = True
@@ -113,10 +121,7 @@ class RsTask:
             self._outputPath = str(self.outputFolder / self.name)
 
         self.provider = str(summary.get("provider") or "direct")
-        self.packId = {
-            "github": "github_pack",
-            "hugging_face": "huggingface_pack",
-        }.get(self.provider, "http_pack")
+        self.packId = PROVIDER_PACKS.get(self.provider, "http_pack")
         self.activeRoute = str(summary.get("activeRoute") or "direct")
 
         rawStatus = str(summary.get("status") or "waiting")
@@ -146,7 +151,7 @@ class RsTask:
         self.canEdit = (
             not self.isTransitioning
             and self.status != TaskStatus.COMPLETED
-            and self.provider in ("direct", "github", "hugging_face")
+            and self.provider in HTTP_PROVIDERS
         )
         self.canOpenFile = bool(summary.get("canOpenFile", self.status == TaskStatus.COMPLETED))
         self.canOpenFolder = bool(summary.get("canOpenFolder", True))
@@ -188,11 +193,11 @@ class RsTask:
             self.outputFolder = Path(newFolder)
             if self.isDraft:
                 self._outputPath = str(self.outputFolder / self.name)
-        if "subworkerCount" in options and options["subworkerCount"]:
+        if self.provider in HTTP_PROVIDERS and options.get("subworkerCount"):
             workers = int(options["subworkerCount"])
             self.subworkerCount = workers
             self.requestedWorkers = workers
-        if "headers" in options and isinstance(options["headers"], dict):
+        if self.provider in HTTP_PROVIDERS and isinstance(options.get("headers"), dict):
             self.headers = {str(k): str(v) for k, v in options["headers"].items()}
         if "category" in options:
             self.category = options["category"]
@@ -201,6 +206,15 @@ class RsTask:
 
     def toDisplayPath(self, file: Any) -> str:
         return getattr(file, "relativePath", self.name)
+
+    def setSelection(self, selectedIndexes: set[int]) -> None:
+        if not self.isDraft or self.provider != "torrent" or not self.files:
+            raise TaskError("{detail}", detail="只能在新建种子任务时选择文件")
+        if not selectedIndexes or not selectedIndexes.issubset({file.index for file in self.files}):
+            raise TaskError("{detail}", detail="请选择有效的种子文件")
+        for file in self.files:
+            file.selected = file.index in selectedIndexes
+        self.fileSize = sum(file.size for file in self.files if file.selected)
 
     def __hash__(self) -> int:
         return hash(self.taskId)
@@ -223,14 +237,11 @@ class RsTask:
             taskId=f"probe_{uuid4().hex}",
             name=str(probe.get("filename") or "download"),
             url=url,
-            packId={
-                "github": "github_pack",
-                "hugging_face": "huggingface_pack",
-            }.get(provider, "http_pack"),
+            packId=PROVIDER_PACKS.get(provider, "http_pack"),
             outputFolder=folder,
             fileSize=size,
-            headers=headers,
-            subworkerCount=workers,
+            headers=headers if provider in HTTP_PROVIDERS else {},
+            subworkerCount=workers if provider in HTTP_PROVIDERS else 1,
             isDraft=True,
         )
         task.provider = provider
@@ -247,10 +258,7 @@ class RsTask:
             taskId=str(draft.get("taskId") or draft["draftId"]),
             name=str(draft.get("suggestedName") or "download"),
             url=str(draft.get("url") or ""),
-            packId={
-                "github": "github_pack",
-                "hugging_face": "huggingface_pack",
-            }.get(provider, "http_pack"),
+            packId=PROVIDER_PACKS.get(provider, "http_pack"),
             outputFolder=Path(draft["outputFolder"]) if draft.get("outputFolder") else currentOutputFolder(),
             fileSize=size,
             headers={str(k): str(v) for k, v in (draft.get("headers") or {}).items()},
@@ -259,6 +267,8 @@ class RsTask:
             isDraft=True,
         )
         task.provider = provider
+        if provider not in HTTP_PROVIDERS:
+            task.headers.clear()
         task.supportsRange = bool(draft.get("supportsRange", True))
         task.createdAt = int(draft.get("createdAt") or 0)
         task.source = str(draft.get("source") or "")

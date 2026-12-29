@@ -455,6 +455,8 @@ def test_feature_service_match_cards_and_live_edit_dialog(qapp):
         featSvc = RsFeatureService(ipc, taskSvc, cat, runner, cfgBridge)
 
         for ok in (
+            "ftp://example.com/a",
+            "ftps://example.com/a",
             "http://example.com/a",
             "https://example.com/a",
             "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vYVpaw==",
@@ -463,7 +465,7 @@ def test_feature_service_match_cards_and_live_edit_dialog(qapp):
             "arxiv:2301.00001",
         ):
             assert featSvc.match(ok), ok
-        for bad in ("ftp://example.com/a", "mailto:a@b.com", "arxiv:", "not-a-url"):
+        for bad in ("ftp://example.com/", "mailto:a@b.com", "arxiv:", "not-a-url"):
             assert not featSvc.match(bad), bad
 
         taskSvc.applySnapshot([

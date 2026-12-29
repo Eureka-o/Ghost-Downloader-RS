@@ -24,7 +24,8 @@ from app.rs_bridge.protocol import (
     conflictToRust,
 )
 from app.rs_bridge.speed_meter import RsSpeedMeter
-from app.rs_bridge.task import RsTask
+from app.rs_bridge.sources import checkSource, sourceKind
+from app.rs_bridge.task import HTTP_PROVIDERS, RsTask
 from app.signal import Signal
 
 _MANAGED_EDIT_HEADERS = frozenset({
@@ -238,6 +239,10 @@ class RsTaskService:
         else:
             wireCategoryId = None
 
+        kind = sourceKind(task.url)
+        checkSource(task.url, kind)
+        useHeaders = kind == "direct" and task.provider in HTTP_PROVIDERS
+        headers = dict(task.headers or {}) if useHeaders else {}
         draftId = getattr(task, "draftId", None)
         if draftId:
             cmd, data = cmdConfirmDraft(
@@ -247,7 +252,7 @@ class RsTaskService:
                 workers=task.subworkerCount,
                 autoStart=autoStart,
                 conflictPolicy=policy,
-                headers=dict(task.headers) if task.headers else {},
+                headers=headers,
                 categoryId=wireCategoryId,
             )
         else:
@@ -255,7 +260,7 @@ class RsTaskService:
                 "url": task.url,
                 "filename": task.name,
                 "folder": str(targetFolder),
-                "headers": dict(task.headers) if task.headers else {},
+                "headers": headers,
                 "workers": task.subworkerCount,
                 "conflictPolicy": policy,
                 "draftId": None,
@@ -264,6 +269,13 @@ class RsTaskService:
             options: dict[str, Any] = {}
             if wireCategoryId is not None:
                 options["categoryId"] = wireCategoryId
+            if task.torrentOptions is not None:
+                selected = [file.index for file in task.files or [] if file.selected]
+                if not selected:
+                    raise TaskError("{detail}", detail="请至少选择一个文件")
+                # An empty selection on the wire means all non-padding files.
+                files = [] if len(selected) == len(task.files) else selected
+                options["torrent"] = {**task.torrentOptions, "files": files}
             cmd, data = cmdCreateTransfer(spec, options)
         return self._ipc.request(cmd, data, timeoutMs=15000)
 

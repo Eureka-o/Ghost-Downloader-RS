@@ -14,7 +14,7 @@ pub(super) fn implicit_torrent(raw:&str)->bool{
     !raw.get(..4).is_some_and(|s|s.eq_ignore_ascii_case("http")) && crate::torrent_pack::accepts(raw)
 }
 pub(super) fn bt_consent()->TaskError{
-    TaskError::permanent("torrent_disabled","请先在「设置 › 工具 › BitTorrent」中允许点对点连接与上传。",None)
+    TaskError::permanent("torrent_disabled","请先在「设置 › 点对点下载」中允许 BitTorrent 连接和上传。",None)
 }
 pub(super) fn validate_source(raw:&str)->Result<(),TaskError>{
     if implicit_torrent(raw){return Ok(());}
