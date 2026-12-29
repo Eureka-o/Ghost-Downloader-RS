@@ -455,7 +455,7 @@ async fn handle_pipe_client(
             frame.command,
             IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeMirrors { .. }
                 | IpcClientMsg::ListArchive{..} | IpcClientMsg::InspectMedia{..} | IpcClientMsg::Site(_)
-                | IpcClientMsg::ListFiles{..} | IpcClientMsg::ProbeFtp{..}
+                | IpcClientMsg::ListFiles{..} | IpcClientMsg::ProbeFtp{..} | IpcClientMsg::ListTorrent{..}
                 | IpcClientMsg::HashFile { .. } | IpcClientMsg::Checksums {..} | IpcClientMsg::CheckUpdate { .. } | IpcClientMsg::ToolsStatus
         );
         let is_shutdown = matches!(frame.command, IpcClientMsg::ShutdownDaemon);
