@@ -6,7 +6,7 @@ use ghostdl_core::ipc::{
     encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -14,9 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{Instant, sleep, timeout};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, SetHandleInformation,
 };
-use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, SECURITY_IDENTIFICATION};
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -50,7 +51,24 @@ impl Endpoint {
                 .arg("--data-dir")
                 .arg(dir);
         }
-        // Nothing from the transfer is passed to the child process invocation.
+        // Stdio::null redirects the daemon's standard streams, but Windows can
+        // still inherit the CLI's pipe handles and keep its caller waiting for EOF.
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            // SAFETY: the CLI retains ownership of its standard handles. Only
+            // inheritance changes, so the CLI can still write its JSON reply.
+            if unsafe { GetFileType(handle) } == FILE_TYPE_PIPE
+                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+            {
+                return Err(error());
+            }
+        }
         child
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())

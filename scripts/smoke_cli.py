@@ -100,14 +100,24 @@ def checkCli(exe, root, origin):
             return None
         return reply["result"]
 
-    def completed(taskId):
-        task, = invoke("wait", taskId, "--timeout", "15", "--no-start")
+    def completed(taskId, *endpoint):
+        task, = invoke("wait", taskId, "--timeout", "15", "--no-start", *endpoint)
         require(task["taskId"] == taskId and task["status"] == "completed" and not task["error"],
                 f"Unexpected completion: {task}")
         target = Path(task["outputFolder"]) / task["name"]
         require(target.parent == folder and sha256(target.read_bytes()).digest() == expected,
                 f"Wrong path or bytes: {target}")
         return target
+
+    def shutdown(*endpoint):
+        subprocess.run([exe, "--shutdown", *endpoint], env=env, stdin=subprocess.DEVNULL, timeout=10, check=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            proc = subprocess.run([exe, "tasks", "--no-start", *endpoint], env=env, capture_output=True, timeout=12)
+            if proc.returncode == 1 and json.loads(proc.stdout)["error"]["code"] == "daemon_unavailable":
+                return
+            time.sleep(0.1)
+        raise RuntimeError("CLI daemon did not shut down")
 
     invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
     invoke("wait", "missing", "--timeout", "0", code=2, error="usage")
@@ -221,17 +231,24 @@ def checkCli(exe, root, origin):
                 and not (folder / "nested/unselected.txt").exists(), "Incorrect ZIP output")
         print("PASS CLI probe and selective ZIP download", flush=True)
         require(not openPipes, f"Cold CLI process exited but its pipes are still open: {openPipes}")
+
+        # Repeat with ordinary subprocess.run(capture_output=True), this time
+        # letting the CLI start a separate service with no tray or existing queue.
+        isolated = root / "isolated"
+        isolated.mkdir()
+        (isolated / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        endpoint = ["--pipe", rf"\\.\pipe\GhostCli.{uuid.uuid4().hex}", "--data-dir", isolated]
+        try:
+            item, = invoke("add", url, "-o", folder, "--name", "isolated.bin", *endpoint)
+            require(completed(item["taskId"], *endpoint) == folder / "isolated.bin",
+                    "Cold service returned the wrong target")
+            invoke("task", item["taskId"], "--no-start", code=1, error="taskNotFound")
+            print("PASS CLI cold subprocess.run capture returns with the isolated service running", flush=True)
+        finally:
+            shutdown(*endpoint)
     finally:
         origin.resume.set()
-        subprocess.run([exe, "--shutdown"], env=env, stdin=subprocess.DEVNULL, timeout=10, check=True)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            proc = subprocess.run([exe, "tasks", "--no-start"], env=env, capture_output=True, timeout=12)
-            if proc.returncode == 1 and json.loads(proc.stdout)["error"]["code"] == "daemon_unavailable":
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("CLI daemon did not shut down")
+        shutdown()
 
 
 def main():
