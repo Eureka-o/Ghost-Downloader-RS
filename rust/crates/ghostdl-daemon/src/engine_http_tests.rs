@@ -25,6 +25,12 @@ async fn only_skip_sync_when_no_new_data_has_been_written() {
     writer.check_existing(2, Bytes::from_static(b"abc")).await.unwrap();
     assert!(!writer.file.lock().await.needs_sync);
     writer.close().await.unwrap();
+    let resumed = DiskWriter::open(tmp.path().join("out.part"), Some(5), true, false).await.unwrap();
+    assert!(!resumed.file.lock().await.needs_sync);
+    resumed.close().await.unwrap();
+    let resized = DiskWriter::open(tmp.path().join("out.part"), Some(8), true, false).await.unwrap();
+    assert!(resized.file.lock().await.needs_sync);
+    resized.close().await.unwrap();
 }
 
 #[test]

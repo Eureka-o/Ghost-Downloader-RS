@@ -1347,10 +1347,11 @@ async fn run_ranged_transfer(
                                 pending_failure.get_or_insert(error);
                                 draining = true;
                                 transfer_cancel.cancel();
+                            } else {
+                                bytes_since_ckpt = 0;
+                                last_ckpt_at = Instant::now();
+                                dirty = false;
                             }
-                            bytes_since_ckpt = 0;
-                            last_ckpt_at = Instant::now();
-                            dirty = false;
                         }
                     }
                     WorkerMsg::RateLimited { worker_id, wait } => {
@@ -1405,10 +1406,11 @@ async fn run_ranged_transfer(
                         pending_failure.get_or_insert(error);
                         draining = true;
                         transfer_cancel.cancel();
+                    } else {
+                        bytes_since_ckpt = 0;
+                        last_ckpt_at = Instant::now();
+                        dirty = false;
                     }
-                    bytes_since_ckpt = 0;
-                    last_ckpt_at = Instant::now();
-                    dirty = false;
                 }
             }
             _ = sec_tick.tick(), if !draining => {
