@@ -74,7 +74,7 @@ def runInstaller(executable, *arguments, expected=0):
     require(result.returncode == expected, f"{executable.name} returned {result.returncode}, expected {expected}")
 
 
-def upgradeWithOpenWindow(setup, install):
+def upgradeWithOpenWindow(setup, install, agent=None):
     # Keep a handle to the exact old UI process throughout the upgrade.
     import win32api
     import win32con
@@ -101,6 +101,8 @@ def upgradeWithOpenWindow(setup, install):
 
     handle = waitFor(findWindow, "installed UI window", timeout=40)
     try:
+        if agent is not None:
+            require(agent.poll() is None, "old Agent exited before upgrade")
         runInstaller(setup, "/S")
         require(win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0,
                 "old UI process is still running")
@@ -153,6 +155,8 @@ def main():
     install = root / "Install With Spaces"
     oldData = root / "old data"
     otherData = root / "other data"
+    agentLocal = root / "agent-local"
+    agentData = agentLocal / "GhostDownloaderRS" / "Agent"
     oldData.mkdir()
     otherData.mkdir()
     old = other = agent = None
@@ -192,10 +196,27 @@ def main():
             from smoke_recovery import runRecovery
             runRecovery(install / EXE, defaultPipe, upgrade=lambda: runInstaller(setup, "/S"))
         else:
+            if args.old_version == "0.2.4":
+                agentData.mkdir(parents=True)
+                (agentData / "config.json").write_text('{"autoExitIdle":false}', encoding="utf-8")
+                for folder in (oldData, agentData):
+                    for name, content in markers.items():
+                        (folder / name).write_bytes(content)
+                agent = subprocess.Popen([str(install / EXE), "--agent-daemon"],
+                                         env=dict(os.environ, LOCALAPPDATA=str(agentLocal)))
+                waitPipe(defaultPipe + ".Agent", agent)
             old = subprocess.Popen([str(install / EXE), "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
-            upgradeWithOpenWindow(setup, install)
+            upgradeWithOpenWindow(setup, install, agent)
             require(old.wait(timeout=60) == 0, "old daemon did not exit normally")
+            if agent is not None:
+                require(agent.wait(timeout=60) == 0, "old Agent did not exit normally")
+                for folder in (oldData, agentData):
+                    for name, content in markers.items():
+                        require((folder / name).read_bytes() == content,
+                                f"upgrade changed user file: {folder / name}")
+                agent = None
+                print("PASS upgrade gracefully closed old desktop and Agent; data retained", flush=True)
         require(other.poll() is None, "upgrade stopped the unrelated daemon")
         waitPipe(otherPipe, other)
         checkPayload(stage, install)
@@ -212,7 +233,7 @@ def main():
                                     "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
             agent = subprocess.Popen([str(install / EXE), "--agent-daemon"],
-                                     env=dict(os.environ, LOCALAPPDATA=str(root / "agent-local")))
+                                     env=dict(os.environ, LOCALAPPDATA=str(agentLocal)))
             waitPipe(defaultPipe + ".Agent", agent)
         runInstaller(setup, "/S")
         if agent is not None:
@@ -234,7 +255,7 @@ def main():
               "repair and uninstall retained user files", flush=True)
     finally:
         for process, executable, pipe, data in ((old, install / EXE, defaultPipe, oldData),
-                                                 (agent, install / EXE, defaultPipe + ".Agent", root / "agent-local"),
+                                                 (agent, install / EXE, defaultPipe + ".Agent", agentData),
                                                  (other, stage / EXE, otherPipe, otherData)):
             if process is not None and process.poll() is None:
                 try:

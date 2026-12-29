@@ -306,6 +306,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $hashes = [ordered]@{
+            "0.2.4" = "68720b2b369479790a7d0e93dd46cd8ad4eb2c41f990d3fb353d503238197b93"
             "0.2.3" = "24c85a3fe81d85c3365118c0abe72247bfda73b2bdbd476286f4653d67b7baba"
             "0.2.1" = "3699e922dcdc848dee1f8a52b268aa4edba1bc153f3ebeca973ce2ac656190fa"
           }

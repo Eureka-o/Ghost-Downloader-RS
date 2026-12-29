@@ -22,9 +22,9 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 └── MSFluentWindow, TaskPage, TaskCard, TaskDraftDialog, TaskDrawer, SettingPage
 ```
 
-## Features (v0.2.4)
+## Features (v0.2.5)
 
-Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.4.md).
+Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.5.md).
 
 - **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
@@ -67,9 +67,24 @@ Get-Item -LiteralPath $file -ErrorAction Stop
 
 Ordinary terminal downloads share the desktop queue. On a new profile, the desktop process exits after 15 seconds without active work, windows or clients. Saved `autoExitIdle` preferences survive upgrades. To override the preference when starting a stopped desktop instance, use `--auto-exit` or `--no-auto-exit`. The optional `--idle-exit-secs` sets the delay from 1 to 3600 seconds. Active downloads, verification, open windows, pending drafts, clipboard monitoring, browser connections and a running RPC listener prevent idle exit.
 
-For default CLI endpoints the downloader checks the Windows caller chain, including common PowerShell, Python and command shell wrappers. It recognizes `codex.exe`, `codex-app-server.exe`, `claude.exe`, `gemini.exe`, `agy.exe` and `opencode.exe`. Agent tasks share a separate process and queue under `%LOCALAPPDATA%\GhostDownloaderRS\Agent`. This process has no tray, browser extension listener or RPC listener. It stays available while any recognized caller is alive. Once the last host exits, it finishes any work and exits after 60 idle seconds. The default `rpc-status` command always queries the desktop.
+For default CLI endpoints the downloader checks the Windows caller chain, including common PowerShell, Python and command shell wrappers. It recognizes `codex.exe`, `codex-app-server.exe`, `claude.exe`, `gemini.exe`, `agy.exe` and `opencode.exe`. Agent tasks share a separate process and queue under `%LOCALAPPDATA%\GhostDownloaderRS\Agent`. This process has no tray, browser extension listener or RPC listener. The default `rpc-status` command always queries the desktop.
 
-Use the same mode for `add`, `wait` and later queries. To override detection, set `GHOSTDL_MODE` to `agent` or `desktop` in the calling process. Without a recognized host, a forced agent process exits after 60 idle seconds. If the service has exited, omit `--no-start` when querying a saved task ID. A host application must still invoke the executable for its downloads.
+Use the same mode for `add`, `wait` and later queries. To override detection, set `GHOSTDL_MODE` to `agent` or `desktop` in the calling process. If the service has exited, omit `--no-start` when querying a saved task ID. A host application must still invoke the executable for its downloads.
+
+### Agent lifetime
+
+Use `agent-status` before deciding how to manage an existing Agent process. It returns JSON even when stopped. `running` and `busy` describe the service. `hostDetected`, `policy` and `idleSeconds` describe this caller. `otherHolds` counts other reservations. `remainingSeconds` is the shared idle countdown, or `null` while busy or held by a live host.
+
+| Expected work | Agent option |
+| --- | --- |
+| Unknown, single or burst downloads | Default `auto` counts accepted or resumed tasks per caller over the last 60 seconds at each submission. It keeps the idle process for 15 seconds for one, 120 seconds for two to four, or 300 seconds for five or more. |
+| Last task | Use `wait ID --agent-keepalive exit` or call `agent-release` when finished. |
+| Another step soon | Use e.g. `--agent-keepalive 90` for a 90-second idle window. The range is 1 to 3600 seconds. |
+| Long, unpredictable session | Use `--agent-keepalive session` to follow a recognized host. After host exit, or without a recognized host, the fallback is 60 idle seconds. |
+
+An explicit option overrides `GHOSTDL_AGENT_KEEPALIVE`, the default for `add` and `start`. A hold lasts until it expires, is changed or is released. Use `--agent-keepalive auto` to switch back. Keepalive options require the Agent queue. Use `GHOSTDL_AGENT_SESSION` to separate conversations within one host or to group script calls across shells (1–64 ASCII letters, digits, dots, underscores or hyphens). A valid `CODEX_THREAD_ID` is used automatically when available. This scopes lifetime decisions only. Agent tasks still share a queue.
+
+Plain queries and waits do not extend the countdown. Neither `agent-status` nor `agent-release` starts the service. Release drops only this caller's hold. All downloads, verification and connected clients must finish, and every other hold must expire, before the Agent process can exit.
 
 ## Development & Verification
 

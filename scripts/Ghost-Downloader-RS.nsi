@@ -15,10 +15,10 @@ SetCompressorDictSize 64
 
 !define PRODUCT "Ghost Downloader RS"
 !ifndef VERSION
-    !define VERSION "0.2.4"
+    !define VERSION "0.2.5"
 !endif
 !ifndef VI_VERSION
-    !define VI_VERSION "0.2.4.0"
+    !define VI_VERSION "0.2.5.0"
 !endif
 !define EXE "Ghost-Downloader-RS.exe"
 !ifndef PYTHON_EXE
