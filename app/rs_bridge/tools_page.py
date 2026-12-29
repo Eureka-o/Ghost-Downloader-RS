@@ -9,6 +9,8 @@ from qfluentwidgets import (
     ProgressBar, PushButton, ScrollArea, SubtitleLabel, TitleLabel,
 )
 
+from app.rs_bridge.tool_import import ToolImportDialog
+
 
 FINISHED = {"succeeded", "failed", "cancelled"}
 PHASE_ORDER = {
@@ -25,6 +27,7 @@ class ToolCard(CardWidget):
         self.descriptionLabel = BodyLabel(description, self)
         self.statusLabel = CaptionLabel(self.tr("尚未查询"), self)
         self.actionButton = PushButton(self.tr("安装"), self)
+        self.importButton = PushButton(self.tr("导入"), self)
         self._initWidget()
         self._initLayout()
 
@@ -33,6 +36,7 @@ class ToolCard(CardWidget):
         self.statusLabel.setWordWrap(True)
         self.statusLabel.setTextFormat(Qt.TextFormat.PlainText)
         self.actionButton.setEnabled(False)
+        self.importButton.setEnabled(False)
 
     def _initLayout(self):
         layout = QHBoxLayout(self)
@@ -43,6 +47,7 @@ class ToolCard(CardWidget):
         labels.addWidget(self.statusLabel)
         layout.addLayout(labels, 1)
         layout.addWidget(self.actionButton, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.importButton, 0, Qt.AlignmentFlag.AlignVCenter)
 
 
 class RsToolsPage(QWidget):
@@ -67,14 +72,14 @@ class RsToolsPage(QWidget):
         self.scrollArea = ScrollArea(self)
         self.container = QWidget(self.scrollArea)
         self.titleLabel = TitleLabel(self.tr("下载工具"), self.container)
-        self.introLabel = BodyLabel(self.tr("按需安装下载工具。首次安装使用内置的可信版本，更新时会检查官方发布的校验信息。"), self.container)
+        self.introLabel = BodyLabel(self.tr("按需安装工具。首次安装使用内置的版本和校验值，更新时会检查发布方的校验信息。"), self.container)
         self.directoryLabel = CaptionLabel("", self.container)
-        self.messageLabel = BodyLabel("", self.container)
+        self.messageLabel = BodyLabel("", self)
         self.refreshButton = PushButton(self.tr("刷新状态"), self.container)
-        self.operationLabel = BodyLabel("", self.container)
-        self.progressBar = ProgressBar(self.container)
-        self.waitBar = IndeterminateProgressBar(self.container, start=False)
-        self.cancelButton = PushButton(self.tr("取消操作"), self.container)
+        self.operationLabel = BodyLabel("", self)
+        self.progressBar = ProgressBar(self)
+        self.waitBar = IndeterminateProgressBar(self, start=False)
+        self.cancelButton = PushButton(self.tr("取消操作"), self)
         self.cards = {
             "ffmpeg": ToolCard("FFmpeg + ffprobe", self.tr("用于媒体信息读取及音视频合并。"), self.container),
             "yt-dlp": ToolCard("yt-dlp", self.tr("用于支持的视频站点解析和下载。"), self.container),
@@ -98,32 +103,41 @@ class RsToolsPage(QWidget):
         self.progressBar.hide()
         self.waitBar.hide()
         self.cancelButton.hide()
+        self.operationLabel.hide()
+        self.messageLabel.hide()
 
     def _initLayout(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.scrollArea)
+        layout.addWidget(self.scrollArea, 1)
         content = QVBoxLayout(self.container)
         content.setContentsMargins(32, 24, 32, 24)
         content.setSpacing(12)
-        content.addWidget(self.titleLabel)
+        header = QHBoxLayout()
+        header.addWidget(self.titleLabel)
+        header.addStretch()
+        header.addWidget(self.refreshButton)
+        content.addLayout(header)
         content.addWidget(self.introLabel)
         content.addWidget(self.directoryLabel)
-        content.addWidget(self.messageLabel)
-        content.addWidget(self.refreshButton, 0, Qt.AlignmentFlag.AlignLeft)
         for card in self.cards.values():
             content.addWidget(card)
-        content.addWidget(self.operationLabel)
-        content.addWidget(self.progressBar)
-        content.addWidget(self.waitBar)
-        content.addWidget(self.cancelButton, 0, Qt.AlignmentFlag.AlignLeft)
         content.addStretch(1)
+        status = QHBoxLayout()
+        status.setContentsMargins(24, 0, 24, 0)
+        status.addWidget(self.operationLabel, 1)
+        status.addWidget(self.messageLabel, 1)
+        status.addWidget(self.cancelButton)
+        layout.addLayout(status)
+        layout.addWidget(self.progressBar)
+        layout.addWidget(self.waitBar)
 
     def _bind(self):
         self.refreshButton.clicked.connect(self.refresh)
         self.cancelButton.clicked.connect(self.cancel)
         for tool, card in self.cards.items():
             card.actionButton.clicked.connect(lambda checked=False, tool=tool: self.start(tool))
+            card.importButton.clicked.connect(lambda checked=False, tool=tool: self.openImport(tool))
         self._ipc.eventReceived.connect(self._onEventReceived)
         self._ipc.connected.connect(self._onConnected)
         self._ipc.disconnected.connect(self._onDisconnected)
@@ -216,6 +230,25 @@ class RsToolsPage(QWidget):
         self.messageLabel.clear()
         self._render()
         self._request("StartTool", {"tool": tool, "action": {"type": action}}, self._onCommand, self._onCommandFailed)
+
+    def openImport(self, tool):
+        if not self._canImport(tool):
+            return
+        dialog = ToolImportDialog(tool, self.window())
+        dialog.finished.connect(lambda result: self._onImportFinished(tool, dialog, result))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def _canImport(self, tool):
+        return self._canStart() and self._tools.get(tool, {}).get("state") == "missing"
+
+    def _onImportFinished(self, tool, dialog, result):
+        if not result or not self._canImport(tool) or not dialog.yesButton.isEnabled():
+            return
+        self._commandPending = True
+        self.messageLabel.clear()
+        self._render()
+        self._request("StartTool", {"tool": tool, "action": dialog.action()}, self._onCommand, self._onCommandFailed)
 
     def cancel(self):
         op = self._operation or {}
@@ -312,7 +345,7 @@ class RsToolsPage(QWidget):
             "missing": self.tr("未安装"), "ready": self.tr("已就绪"),
             "unmanaged": self.tr("未受管理，现有文件将保留"),
             "changed": self.tr("文件已变更，现有文件将保留"),
-            "recoveryRequired": self.tr("需要恢复，请检查工具目录，现有文件将保留"),
+            "recoveryRequired": self.tr("上次操作中断，需要恢复；当前没有单独的恢复入口，请保留工具目录及其内容"),
             "busy": self.tr("正在使用或处理中"),
         }
         for tool, card in self.cards.items():
@@ -326,6 +359,7 @@ class RsToolsPage(QWidget):
             action = self._action(tool)
             card.actionButton.setText(self.tr("更新") if action == "update" else self.tr("安装"))
             card.actionButton.setEnabled(bool(action) and self._canStart())
+            card.importButton.setEnabled(self._canImport(tool))
         self.refreshButton.setEnabled(self._connected and not self._statusPending)
         op = self._operation or {}
         phase = op.get("phase")
@@ -345,6 +379,8 @@ class RsToolsPage(QWidget):
             if phase == "failed" and isinstance(error, dict):
                 text += "：" + str(error.get("message") or error.get("code") or self.tr("未知错误"))
         self.operationLabel.setText(text)
+        self.messageLabel.setVisible(bool(self.messageLabel.text()))
+        self.operationLabel.setVisible(bool(text) and not self.messageLabel.text())
         active = phase in PHASE_ORDER and phase not in FINISHED
         self.cancelButton.setVisible(active)
         self.cancelButton.setEnabled(self._connected and active and phase != "committing" and not self._cancelPending)

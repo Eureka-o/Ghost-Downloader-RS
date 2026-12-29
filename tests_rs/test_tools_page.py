@@ -4,9 +4,11 @@ import asyncio
 from concurrent.futures import Future
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
+from PySide6.QtWidgets import QWidget
 from shiboken6 import isValid
 
 from app.rs_bridge.tools_page import RsToolsPage
+from app.rs_bridge.tool_import import ToolImportDialog
 
 
 class FakeIpc(QObject):
@@ -177,4 +179,54 @@ def test_status_failure_and_terminal_during_status(qapp):
     page.show()
     assert len(ipc.calls) == count + 1
     reply(ipc, runner, status(info("ffmpeg", "ready", "officialRelease", "1"), latest=operation("failed", operationId=8)))
+    page.close()
+
+
+def test_import_requires_independent_hashes_and_confirmation(qapp):
+    host = QWidget()
+    dialog = ToolImportDialog("ffmpeg", host)
+    assert set(dialog.hashEdits) == {"ffmpeg.exe", "ffprobe.exe"}
+    assert all(not edit.text() for edit in dialog.hashEdits.values())
+    dialog.folderEdit.setText("C:/local-tools")
+    dialog.hashEdits["ffmpeg.exe"].setText("a" * 64)
+    dialog.confirmBox.setChecked(True)
+    assert not dialog.yesButton.isEnabled()
+    dialog.hashEdits["ffprobe.exe"].setText("z" * 64)
+    assert not dialog.yesButton.isEnabled()
+    dialog.hashEdits["ffprobe.exe"].setText("B" * 64)
+    assert not dialog.confirmBox.isChecked()
+    dialog.confirmBox.setChecked(True)
+    assert dialog.yesButton.isEnabled()
+    assert dialog.action() == {"type": "import", "directory": "C:/local-tools",
+                               "sha256": {"ffmpeg.exe": "a" * 64, "ffprobe.exe": "B" * 64}}
+    dialog.confirmBox.setChecked(False)
+    assert not dialog.yesButton.isEnabled()
+    dialog.close()
+    host.close()
+
+
+def test_import_state_and_request(qapp):
+    ipc, runner = FakeIpc(), FakeRunner()
+    page = RsToolsPage(ipc, runner)
+    page.show()
+    reply(ipc, runner, status(info("ffmpeg", "missing"), info("yt-dlp", "unmanaged"),
+                              info("aria2c", "changed"), info("kelpie", "recoveryRequired")))
+    assert page.cards["ffmpeg"].importButton.isEnabled()
+    for tool in ("yt-dlp", "aria2c", "kelpie"):
+        assert not page.cards[tool].importButton.isEnabled()
+        page.openImport(tool)
+    dialog = ToolImportDialog("ffmpeg", page)
+    dialog.folderEdit.setText("C:/local-tools")
+    for edit in dialog.hashEdits.values():
+        edit.setText("a" * 64)
+    dialog.confirmBox.setChecked(True)
+    page._onImportFinished("ffmpeg", dialog, 0)
+    assert len(ipc.calls) == 1
+    page._onImportFinished("ffmpeg", dialog, 1)
+    assert ipc.calls[-1][:2] == ("StartTool", {"tool": "ffmpeg", "action": dialog.action()})
+    assert not page.cards["ffmpeg"].importButton.isEnabled()
+    reply(ipc, runner, {"type": "ToolOperation", "data": operation("queued")})
+    page._onImportFinished("ffmpeg", dialog, 1)
+    assert len(ipc.calls) == 2
+    dialog.close()
     page.close()
