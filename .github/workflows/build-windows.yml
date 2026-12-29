@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       speed_check:
-        description: "Compare HTTP performance with v0.2.2 and upstream on this runner"
+        description: "Compare HTTP performance with v0.2.5 and upstream on this runner"
         required: false
         type: boolean
         default: false
@@ -383,11 +383,11 @@ jobs:
           path: .bench/upstream
           persist-credentials: false
 
-      - name: Check out the previous RS engine (0.2.2)
+      - name: Check out the previous RS engine (0.2.5)
         if: inputs.speed_check
         uses: actions/checkout@v4
         with:
-          ref: b942b7236881f92519ac2a67bae52500028fef0d
+          ref: 5ad5b986021032b11d8319dc2a0cadc922b677ec
           path: .bench/baseline
           persist-credentials: false
 

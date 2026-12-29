@@ -58,8 +58,9 @@ def serve(control, case):
             if not 0 <= start <= end < len(content):
                 self.send_error(416)
                 return
-            # Exclude the one-byte range probe from the payload concurrency count.
-            counted = end > start and (ranges or not match)
+            # Count complete 200 bodies even if the server ignored a one-byte
+            # Range. Only an actual single-byte 206 is an excluded probe.
+            counted = end > start
             if counted:
                 with lock:
                     stats["first"] = stats["first"] or time.perf_counter()
@@ -203,7 +204,7 @@ def daemon(exe, folder, settings):
             raise TimeoutError("Pipe startup")
         with pipe:
             client = Daemon(pipe)
-            client.call("Hello", {"clientId": "benchmark", "role": "launcher"})
+            client.version = client.call("Hello", {"clientId": "benchmark", "role": "launcher"})["appVersion"]
             cfg = client.call("GetState")["config"]
             # The defaults run uses no tuning overrides. Check the values the
             # packaged daemon actually loaded before comparing its results.
@@ -250,6 +251,9 @@ def measure(case, engine, runner, executables, settings):
         service = (nullcontext() if engine == "upstream"
                    else daemon(executables[engine], folder, settings[engine]))
         with service as client:
+            version = "4.7.3" if client is None else client.version
+            if engine.startswith("previous") and version != "0.2.5":
+                raise RuntimeError(f"Wrong RS baseline version {version}")
             started = time.perf_counter()
             if client is None:
                 runner.run(upstreamDownload(url, target, size * MIB, ranges))
@@ -267,9 +271,11 @@ def measure(case, engine, runner, executables, settings):
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if target.stat().st_size != size * MIB or actual != digest:
             raise RuntimeError(f"Payload mismatch {case}/{engine}")
+        if case == "stream" and engine in ("candidate", "defaults") and stats["requests"] != 1:
+            raise RuntimeError(f"Expected to reuse the ignored Range response, got {stats['requests']} requests")
         duration = end - stats["first"]
         # Signed difference. The final handler may finish after the client returns.
-        return dict(case=case, engine=engine, seconds=end - started, transferSeconds=duration,
+        return dict(case=case, engine=engine, version=version, seconds=end - started, transferSeconds=duration,
                     setupSeconds=stats["first"] - started, tailSeconds=end - stats["last"],
                     syncSeconds=synced - end, syncedMibPerSecond=size / (synced - stats["first"]),
                     mibPerSecond=size / duration, peak=stats["peak"], requests=stats["requests"],
@@ -309,7 +315,7 @@ def main():
     print("Official HTTP engine", HttpTaskStep.__module__, cfg.preBlockNum.value,
           cfg.maxReassignSize.value, "KiB, auto speedup", cfg.autoSpeedUp.value, flush=True)
     common = {"initialWorkers": 8, "minSegmentBytes": 2 * MIB}
-    settings = {"previous": common, "candidate": common, "defaults": {},
+    settings = {"previous": {}, "candidate": common, "defaults": {},
                 "previous8": {**common, "autoSpeedup": False},
                 **{f"candidate{n}": {**common, "initialWorkers": n, "autoSpeedup": False}
                    for n in (1, 2, 4, 8)},
@@ -318,10 +324,11 @@ def main():
                    for name in settings}
     results = []
     summary = ["### HTTP loopback (median, SHA-256 verified)",
-               "Defaults uses the shipped RS settings. Candidate and previous use eight initial workers and 2 MiB segments.",
+               "Previous (RS 0.2.5) and defaults (current RS) use shipped settings. Candidate uses 2 MiB segments.",
                "Both rates start at the first payload request. The second includes a final OS flush.",
                "Wall time includes setup and stops at engine completion, before the extra flush.",
                "Both use direct connections. Upstream receives known size and range support with its raw client.",
+               "Ignored Range requests count as payload requests from the first 200, even for a discarded body.",
                "The JSON tailSeconds is client completion minus the last server handler finish and can be negative.",
                "", "| Case | Engine | MiB/s | With fsync (MiB/s) | Peak requests | Wall seconds |",
                "| --- | --- | ---: | ---: | ---: | ---: |"]

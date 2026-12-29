@@ -114,6 +114,71 @@ async fn empty_range_probe_checks_digest_before_publication() {
     assert_eq!(std::fs::metadata(completed.output_path()).unwrap().len(), 0);
 }
 
+#[tokio::test]
+async fn server_capped_ranges_continue_without_a_retry_delay_per_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let limit = LEASE_CHUNK_BYTES;
+    let size = 12 * limit;
+    let mut responses = vec![format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/{size}\r\n\
+         Content-Length: 1\r\nConnection: close\r\n\r\nx",
+    )];
+    for start in (0..size).step_by(limit) {
+        let last = start + limit - 1;
+        responses.push(format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{last}/{size}\r\n\
+             Content-Length: {limit}\r\nConnection: close\r\n\r\n{}", "x".repeat(limit),
+        ));
+    }
+    // download() has a ten-second timeout. Eleven one-second backoffs cannot pass.
+    let task = download(tmp.path(), responses, None).await;
+    assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.last_error);
+    assert_eq!(task.checkpoint_generation, 1);
+    assert_eq!(std::fs::read(task.output_path()).unwrap(), vec![b'x'; size]);
+}
+
+#[tokio::test]
+async fn ignored_range_uses_the_only_response_and_verifies_the_complete_body() {
+    for headers in [
+        "Content-Length: 5\r\nConnection: close\r\n\r\nhello",
+        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"hello"));
+        let task = download(tmp.path(), vec![format!("HTTP/1.1 200 OK\r\n{headers}")], Some(digest)).await;
+        assert_eq!(task.status, TaskStatus::Completed, "{:?}", task.last_error);
+        assert!(!task.supports_range);
+        assert_eq!(std::fs::read(task.output_path()).unwrap(), b"hello");
+    }
+}
+
+#[tokio::test]
+async fn ignored_range_retries_an_early_disconnect_only_with_a_matching_plain_body() {
+    let short = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"a\"\r\nConnection: close\r\n\r\nhe";
+    for (tag, success) in [("a", true), ("b", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let full = format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"{tag}\"\r\nConnection: close\r\n\r\nhello");
+        let task = download(tmp.path(), vec![short.into(), full], None).await;
+        assert_eq!(task.status == TaskStatus::Completed, success, "{:?}", task.last_error);
+        if success {
+            assert_eq!(std::fs::read(task.output_path()).unwrap(), b"hello");
+        } else {
+            assert!(!task.output_path().exists());
+            assert_eq!(task.last_error.unwrap().code, "stream_changed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ignored_range_rejects_repeated_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello";
+    let task = download(tmp.path(), vec![response.into(), response.into()], None).await;
+    assert_eq!(task.status, TaskStatus::Failed);
+    assert!(!task.output_path().exists());
+    assert_eq!(task.received_bytes, 0);
+}
+
 async fn chunked_download(root: &Path, ranged: bool, extra: bool) -> TaskRecord {
     let size = LEASE_CHUNK_BYTES;
     let (probe, status) = if ranged {
@@ -125,8 +190,10 @@ async fn chunked_download(root: &Path, ranged: bool, extra: bool) -> TaskRecord 
             format!("206 Partial Content\r\nContent-Range: bytes 0-{}/{size}", size - 1),
         )
     } else {
+        // A contradictory Content-Range on 200 is not a reusable full body.
+        // Exercise the separate sequential GET with a known expected size.
         (
-            format!("200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{}", "x".repeat(size)),
+            format!("200 OK\r\nContent-Range: bytes 0-{}/{size}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{}", size - 1, "x".repeat(size)),
             "200 OK".to_owned(),
         )
     };
@@ -145,9 +212,9 @@ async fn chunked_range_rejects_extra_bytes_after_a_full_lease() {
     let record = chunked_download(tmp.path(), true, true).await;
     assert_eq!(record.last_error.unwrap().code, "oversize_range");
     assert!(!tmp.path().join("out/payload.bin").exists());
-    let raw = std::fs::read(record.progress_path).unwrap();
-    let states = decode_and_validate_ghd(&raw, LEASE_CHUNK_BYTES as u64, MAX_GHD_SEGMENTS).unwrap();
-    assert_eq!(total_completed_bytes(&states), 0);
+    assert_eq!(record.received_bytes, 0);
+    assert_eq!(record.checkpoint_generation, 0);
+    assert!(!record.progress_path.exists());
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::http::{
-    CredentialPolicy, HttpClients, header_str, parse_http_url, probe_http_resource,
+    CredentialPolicy, HttpClients, HttpProbe, header_str, parse_http_url, probe_http_resource,
     send_with_redirects,
 };
 use crate::network_rules::{HeaderOverrides, resolve_header_overrides};
@@ -8,7 +8,7 @@ use ghostdl_core::config::{
     AppConfig, DEFAULT_HF_MIRROR, GITHUB_AUTO, GITHUB_CUSTOM, GITHUB_SITES, GithubConfig,
     HuggingFaceConfig,
 };
-use ghostdl_core::task::{MirrorProbeResult, ProbeResult, ProviderKind, TaskError};
+use ghostdl_core::task::{MirrorProbeResult, ProviderKind, TaskError};
 use regex_lite::Regex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -551,13 +551,13 @@ async fn plan_huggingface(
 
 pub async fn probe_route(
     candidate:&DownloadCandidate,
-    probe:impl std::future::Future<Output=Result<ProbeResult,TaskError>>
-) -> Result<ProbeResult,TaskError> {
+    probe:impl std::future::Future<Output=Result<HttpProbe,TaskError>>
+) -> Result<HttpProbe,TaskError> {
     if !candidate.is_mirror {return probe.await;}
     let result=tokio::time::timeout(Duration::from_secs(4),probe).await
         .map_err(|_|TaskError::retryable("mirror_timeout","首选镜像响应过慢",None))??;
     let url=candidate.url.split(['?','#']).next().unwrap_or("").to_ascii_lowercase();
-    if result.content_type.as_deref().is_some_and(|v|v.to_ascii_lowercase().starts_with("text/html"))
+    if result.info.content_type.as_deref().is_some_and(|v|v.to_ascii_lowercase().starts_with("text/html"))
         && !url.ends_with(".html") && !url.ends_with(".htm") {
         return Err(TaskError::retryable("mirror_html","镜像响应为网页，已改用原站",None));
     }
@@ -572,7 +572,7 @@ pub async fn probe_planned_url(
     hf_token: Option<&str>,
     explicit_filename: Option<&str>,
     fallback_id: &str,
-) -> Result<(PlannedDownload, usize, ProbeResult), TaskError> {
+) -> Result<(PlannedDownload, usize, HttpProbe), TaskError> {
     let plan = plan_download(clients, raw_url, user_headers, config, hf_token, None).await?;
     let effective_headers = plan.configured_headers().unwrap_or(user_headers);
     let mut last_err = None;
@@ -597,10 +597,10 @@ pub async fn probe_planned_url(
         .await
         {
             Ok(mut probe) => {
-                probe.pinned_revision = plan.pinned_revision.clone();
-                probe.expected_sha256 = plan.expected_sha256.clone();
-                if probe.file_size.is_none() {
-                    probe.file_size = plan.hint_size;
+                probe.info.pinned_revision = plan.pinned_revision.clone();
+                probe.info.expected_sha256 = plan.expected_sha256.clone();
+                if probe.info.file_size.is_none() {
+                    probe.info.file_size = plan.hint_size;
                 }
                 return Ok((plan, idx, probe));
             }

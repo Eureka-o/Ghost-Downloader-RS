@@ -1342,6 +1342,24 @@ fn storage_completion_timestamp_migration_and_waiting_order_persistence() {
 }
 
 #[test]
+fn http_preallocation_without_a_checkpoint_does_not_restore_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(tmp.path().join("data")).unwrap();
+    let mut record = make_test_record(tmp.path(), "https://example.com/a".into(), "a.bin", 1);
+    record.status = TaskStatus::Running;
+    record.file_size = Some(4096);
+    record.received_bytes = 2048;
+    std::fs::File::create(&record.partial_path).unwrap().set_len(4096).unwrap();
+    storage.save_task(&record).unwrap();
+    for _ in 0..2 {
+        let cached = storage.load_and_recover_tasks().pop().unwrap();
+        assert_eq!(cached.status, TaskStatus::Paused);
+        assert_eq!(cached.received_bytes, 0);
+        assert!(!cached.progress_path.exists() && !cached.output_path().exists());
+    }
+}
+
+#[test]
 fn finalizing_recovers_verified_http_output_across_late_collisions() {
     // Both sides of the rename, including a stream without a range map and
     // the zero-byte case. Restart must reuse the exact file without a GET.
@@ -1364,12 +1382,15 @@ fn finalizing_recovers_verified_http_output_across_late_collisions() {
                 std::fs::write(&record.progress_path, b"old map").unwrap();
             }
             storage.save_task(&record).unwrap();
+            let files = crate::engine::TransferFiles::default();
+            files.save_category(&storage, &record.task_id, Some("documents".into())).unwrap();
             if moved {
                 win32::move_file_no_replace(&record.partial_path, &record.output_path()).unwrap();
             }
             for _ in 0..2 {
                 let recovered = storage.load_and_recover_tasks().pop().unwrap();
                 assert_eq!(recovered.status, TaskStatus::Completed);
+                assert_eq!(recovered.options.category_id.as_deref(), Some("documents"));
                 assert_eq!(recovered.name, "a (1).bin");
                 assert!(recovered.output_owned);
                 assert_eq!(recovered.options.output_identity.as_ref(), Some(&stamp));
@@ -1481,6 +1502,7 @@ async fn pause_resume_and_move_to_front_queue_reorder() {
     .await;
     let _ = ipc_recv_reply(&mut ipc, 1).await;
 
+    let storage = Storage::open(tmp.path().join("data")).unwrap();
     let mut ids = Vec::new();
     for i in 1..=3 {
         ipc_send(
@@ -1502,6 +1524,10 @@ async fn pause_resume_and_move_to_front_queue_reorder() {
             IpcServerMsg::Created { task_id, .. } => ids.push(task_id),
             other => panic!("unexpected {other:?}"),
         }
+        if i == 1 {
+            assert!(!storage.waiting_order_path().exists(), "no transient queue for an immediate start");
+        }
+        assert_eq!(storage.load_waiting_order(), ids[1..]);
     }
 
     ipc_send(&mut ipc, 20, IpcClientMsg::GetState).await;
@@ -1527,6 +1553,7 @@ async fn pause_resume_and_move_to_front_queue_reorder() {
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(st2.waiting_order, vec![ids[2].clone(), ids[1].clone()]);
+    assert_eq!(storage.load_waiting_order(), st2.waiting_order);
 
     // Explicit Pause and idempotent double-Pause.
     ipc_send(

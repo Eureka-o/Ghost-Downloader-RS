@@ -63,6 +63,7 @@ def measureCli(invoke, origin, folder):
                     "CLI timing sample did not produce the expected file")
             requests = origin.snapshot()[before:]
             probes = sum(startByte == endByte for _, _, startByte, endByte, _ in requests)
+            require(probes == 1, f"Expected a single range probe for a plain CLI add: {requests}")
             samples.append(((submitted - start) * 1000, (visible - start) * 1000,
                             (finished - start) * 1000, (finished - visible) * 1000, probes))
     values = [median(column) for column in zip(*samples)]
@@ -164,6 +165,19 @@ def checkCli(exe, root, origin):
                 "Clients do not share one queue")
         print("PASS CLI concurrent cold start, multi-task wait, Unicode, query string and SHA-256", flush=True)
         measureCli(invoke, origin, folder)
+        before = len(origin.snapshot())
+        item, = invoke("add", base + "/stream.bin", "-o", folder, "--no-start")
+        require(completed(item["taskId"]).name == "stream.bin", "Wrong sequential filename")
+        plain = origin.snapshot()[before:]
+        require(len(plain) == 1 and not plain[0][-1], f"Repeated a full 200 response: {plain}")
+        before = len(origin.snapshot())
+        item, = invoke("add", base + "/agent.bin", "-o", folder, "--name", "custom-headers.bin",
+                       "-H", "X-Fixture: explicit", "--no-start")
+        completed(item["taskId"])
+        custom = origin.snapshot()[before:]
+        require(sum(start == end for _, _, start, end, _ in custom) == 2,
+                f"Unexpected probe reuse with custom headers: {custom}")
+        print("PASS CLI direct probe reuse, a single full 200 and separate custom-header inspection", flush=True)
         longName = "资料🎉" * 100 + ".tar.gz"
         item, = invoke("add", url, "--folder", folder, "--name", longName, "--conflict", "keep")
         shortened = completed(item["taskId"])

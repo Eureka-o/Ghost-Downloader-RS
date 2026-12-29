@@ -302,6 +302,71 @@ fn seed_partial(record: &mut TaskRecord, payload: &[u8], saved: &[(u64, u64)]) -
 }
 
 #[tokio::test]
+async fn failed_checkpoint_publishes_no_new_ranges_and_preserves_the_old_map() {
+    for ranged in [true, false] {
+        check_failed_checkpoint(ranged).await;
+    }
+}
+
+async fn check_failed_checkpoint(ranged: bool) {
+    let payload = Arc::new(make_payload(768 * 1024 + 11));
+    let (addr, server) = start_mock_http_server(
+        payload.clone(), ranged, None, Arc::new(AtomicBool::new(false)),
+    ).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let out = tmp.path().join("files");
+    let mut original = make_test_record(&out, format!("http://{addr}/resume"), "resume.bin", 4);
+    original.validator.strong_etag = Some("\"ghostdl-test-etag\"".into());
+    let prefix = 131_073u64;
+    let known = seed_partial(&mut original, &payload, &[(0, prefix)]);
+    original.checkpoint_generation = 7;
+    let map = std::fs::read(&original.progress_path).unwrap();
+    // The payload can be flushed, but writing the next .ghd.tmp must fail.
+    let blocked = original.progress_path.with_extension("ghd.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let attempt = Arc::new(Mutex::new(Vec::new()));
+    let failed = audited_transfer(original, &data, &attempt).await;
+    assert_eq!(failed.status, TaskStatus::Failed);
+    assert_eq!(failed.last_error.as_ref().unwrap().code, "ckpt_io");
+    assert_eq!(failed.received_bytes, prefix);
+    assert_eq!(failed.checkpoint_generation, 7);
+    assert!(!failed.output_path().exists());
+    assert_eq!(std::fs::read(failed.progress_path).unwrap(), map);
+    assert!(!attempt.lock().unwrap().is_empty());
+    assert!(attempt.lock().unwrap().iter().all(|&(start, _)| start >= prefix));
+    std::fs::remove_dir(blocked).unwrap();
+    let storage = Storage::open(data.clone()).unwrap();
+    let mut recovered = storage.load_and_recover_tasks().pop().unwrap();
+    assert_eq!(recovered.received_bytes, prefix);
+    assert_eq!(recovered.checkpoint_generation, 7);
+    recovered.status = TaskStatus::Probing;
+    let done = audited_transfer(recovered, &data, &known).await;
+    server.cancel();
+    assert_eq!(done.status, TaskStatus::Completed, "{:?}", done.last_error);
+    check_intervals(&known, payload.len() as u64);
+    assert_eq!(std::fs::read(done.output_path()).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn saving_an_older_engine_snapshot_preserves_the_new_category() {
+    let tmp = tempfile::tempdir().unwrap();
+    let task = make_test_record(tmp.path(), "https://example.com/a".into(), "a.bin", 1);
+    let (tx, _) = mpsc::unbounded_channel();
+    let ctx = context(&tmp.path().join("state"), task, Arc::new(ConnectionPool::new(1)), tx);
+    ctx.save_record(&ctx.record).unwrap();
+    ctx.files.save_category(&ctx.storage, &ctx.record.task_id, Some("archive".into())).unwrap();
+    assert_eq!(ctx.record.options.category_id, None);
+    ctx.save_record(&ctx.record).unwrap();
+    let persisted = ctx.storage.load_and_recover_tasks().pop().unwrap();
+    assert_eq!(persisted.options.category_id.as_deref(), Some("archive"));
+    ctx.files.save_category(&ctx.storage, &ctx.record.task_id, None).unwrap();
+    ctx.save_record(&persisted).unwrap();
+    let cleared = ctx.storage.load_and_recover_tasks().pop().unwrap();
+    assert_eq!(cleared.options.category_id, None);
+}
+
+#[tokio::test]
 async fn eight_workers_write_once_across_periodic_checkpoints() {
     check_parallel_writes(20 * 1024 * 1024 + 313).await;
 }
@@ -324,7 +389,7 @@ async fn check_parallel_writes(size: usize) {
     let done = audited_transfer(record, &tmp.path().join("data"), &writes).await;
     server.cancel();
     assert_eq!(done.status, TaskStatus::Completed, "{:?}", done.last_error);
-    assert!(done.checkpoint_generation >= 3, "initial, periodic and final checkpoints");
+    assert!(done.checkpoint_generation >= 2, "periodic and final checkpoints");
     check_intervals(&writes, payload.len() as u64);
     assert!(crate::outputs::still_owned(&done.output_path(), done.options.output_identity.as_deref()));
     assert_eq!(std::fs::read(done.output_path()).unwrap(), *payload);

@@ -19,9 +19,9 @@ use crate::browser_ws::{
     BrowserWsHandle, WsCommand, WsSessionRegistry, WsTaskAction, constant_time_eq, start_browser_ws,
     start_browser_ws_on_port,
 };
-use crate::engine::{EngineEvent, GlobalLimiter, TaskRunContext, TransferFiles, run_download_task};
+use crate::engine::{EngineEvent, GlobalLimiter, TaskRunContext, TransferFiles, run_download_with_probe};
 use crate::scheduler::ConnectionPool;
-use crate::http::{HttpClients, parse_http_url};
+use crate::http::{HttpClients, HttpProbe, parse_http_url};
 use crate::ipc_server::{IpcCommand, IpcUiRegistry, run_ipc_server};
 use crate::providers::{detect_provider, probe_github_mirrors, probe_hf_mirrors, probe_planned_url};
 use crate::storage::{Storage, now_unix_secs};
@@ -44,7 +44,7 @@ use ghostdl_core::task::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -104,6 +104,34 @@ impl UiLaunchState {
         } else {
             Self::Absent
         }
+    }
+}
+
+// CLI add first inspects the URL, then submits on the same connection.
+// The client cannot supply the result. Keep only the last daemon probe,
+// briefly, and consume it once for an immediately scheduled direct transfer.
+struct ProbeHandoff {
+    until: Arc<OnceLock<Instant>>,
+    result: oneshot::Receiver<(AppConfig, HttpProbe)>,
+}
+
+impl ProbeHandoff {
+    fn expired(&self, now: Instant) -> bool {
+        self.until.get().is_some_and(|deadline| *deadline <= now)
+    }
+
+    fn take(mut self, config: &AppConfig, task: &TaskRecord) -> Option<HttpProbe> {
+        if self.expired(Instant::now()) || task.provider != ProviderKind::Direct
+            || task.options.proxy.is_some() || !task.headers.is_empty()
+        {
+            return None;
+        }
+        let (previous, probe) = self.result.try_recv().ok()?;
+        (previous.proxy == config.proxy && previous.network == config.network
+            && probe.info.provider == ProviderKind::Direct
+            && probe.info.original_url == task.source_url
+            && parse_http_url(&task.source_url).is_ok_and(|url| url.as_str() == probe.info.final_url))
+            .then_some(probe)
     }
 }
 
@@ -316,7 +344,7 @@ pub struct DaemonCoordinator {
     idle_optimized: bool,
     keep_awake: bool,
     auto_exit_override: Option<bool>,
-    launchers: BTreeSet<u64>,
+    launchers: BTreeMap<u64, Option<ProbeHandoff>>,
     agent_lifetimes: Option<crate::agent::Lifetimes>,
     idle_exit_override: Option<Duration>,
     idle_exit_since: Option<Instant>,
@@ -456,7 +484,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         idle_optimized: false,
         keep_awake: false,
         auto_exit_override: opts.auto_exit_override,
-        launchers: BTreeSet::new(),
+        launchers: BTreeMap::new(),
         agent_lifetimes: opts.agent_mode.then(|| {
             crate::agent::Lifetimes::starting(Instant::now() + Duration::from_secs(60))
         }),
@@ -1113,6 +1141,12 @@ impl DaemonCoordinator {
 
     fn on_tick(&mut self) {
         self.poll_ui_launch_state();
+        let now = Instant::now();
+        for pending in self.launchers.values_mut() {
+            if pending.as_ref().is_some_and(|p| p.expired(now)) {
+                *pending = None;
+            }
+        }
         if self.snapshot_dirty && self.last_snapshot_at.elapsed() >= SNAPSHOT_THROTTLE {
             self.broadcast_snapshots_now();
         }
@@ -1135,6 +1169,15 @@ impl DaemonCoordinator {
     }
 
     fn schedule_tasks(&mut self) {
+        self.schedule_queue(None, None);
+    }
+
+    // A new task is durable before it enters this queue. Persist only the
+    // resulting order, and avoid two file flushes when it can start immediately.
+    fn schedule_queue(&mut self, enqueue: Option<TaskId>, mut probe: Option<HttpProbe>) {
+        let had_waiters = !self.pending_queue.is_empty();
+        let mut queue_changed = enqueue.is_some();
+        self.pending_queue.extend(enqueue.iter().cloned());
         if self.batching {return;}
         let max_active = self.config.max_active_tasks as usize;
         let mut active = self
@@ -1142,8 +1185,6 @@ impl DaemonCoordinator {
             .values()
             .filter(|t| t.record.status.is_transferring())
             .count();
-        let mut queue_changed = false;
-
         while active < max_active {
             let Some(task_id) = self.pending_queue.pop_front() else {
                 break;
@@ -1186,7 +1227,8 @@ impl DaemonCoordinator {
             entry.record.last_error = None;
             entry.record.updated_at = now_unix_secs();
             entry.cancel = Some(cancel.clone());
-            let _ = self.storage.save_task(&entry.record);
+            // Waiting and Probing both recover as Paused. The engine persists
+            // the resolved plan before writing any data, or saves the error.
 
             entry.files.remember_login(entry.record.options.ftp_login.clone());
             let ctx = TaskRunContext {
@@ -1206,11 +1248,14 @@ impl DaemonCoordinator {
                     let manager=self.tool_manager.get_or_init(||crate::tool_manager::ToolManager::new(&self.storage)).clone();
                     tokio::spawn(crate::runtimes::run_verified(ctx,manager))
                 }
-                _=>tokio::spawn(run_download_task(ctx)),
+                _ => {
+                    let first = if enqueue.as_ref() == Some(&task_id) { probe.take() } else { None };
+                    tokio::spawn(run_download_with_probe(ctx, first))
+                }
             });
             active += 1;
         }
-        if queue_changed {
+        if queue_changed && (had_waiters || !self.pending_queue.is_empty()) {
             self.persist_waiting_order();
         }
         self.sync_keep_awake(active > 0);
@@ -1750,7 +1795,7 @@ impl DaemonCoordinator {
                 if self.shutting_down_sent || self.shutdown_token.is_cancelled() {
                     return;
                 }
-                self.launchers.insert(conn_id);
+                self.launchers.insert(conn_id, None);
                 if ready.send(()).is_err() {
                     self.launchers.remove(&conn_id);
                 }
@@ -1877,7 +1922,8 @@ impl DaemonCoordinator {
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
                     IpcClientMsg::CreateTransfer { spec, options }=>{
-                        let msg=self.create_transfer(spec,options);
+                        let pending = self.launchers.get_mut(&conn_id).and_then(Option::take);
+                        let msg=self.create_transfer(spec,options,pending);
                         if let Some(agent) = &mut self.agent_lifetimes
                             && matches!(msg, IpcServerMsg::Created { drafted: false, .. })
                         {
@@ -1946,6 +1992,12 @@ impl DaemonCoordinator {
                     }
                     IpcClientMsg::ProbeFtp {url,ftp_login}=>self.inspect_transfer(url,ftp_login,true,None,false,reply),
                     IpcClientMsg::ProbeUrl { url, mut headers } => {
+                        let handoff = self.launchers.get_mut(&conn_id).map(|pending| {
+                            let (tx, result) = oneshot::channel();
+                            let until = Arc::new(OnceLock::new());
+                            *pending = Some(ProbeHandoff { until: until.clone(), result });
+                            (tx, until)
+                        });
                         if transfers::is_ftp(&url){
                             self.inspect_transfer(url,None,true,None,false,reply);
                             return;
@@ -1986,7 +2038,18 @@ impl DaemonCoordinator {
                             )
                             .await
                             {
-                                Ok((_, _, probe)) => IpcServerMsg::ProbeResult(probe),
+                                Ok((plan, _, probe)) => {
+                                    let info = probe.info.clone();
+                                    if let Some((tx, until)) = handoff
+                                        && info.provider == ProviderKind::Direct
+                                        && headers.is_empty() && plan.configured_headers().is_none()
+                                        && parse_http_url(&info.original_url).is_ok_and(|url| url.as_str() == info.final_url)
+                                    {
+                                        let _ = until.set(Instant::now() + Duration::from_secs(3));
+                                        let _ = tx.send((cfg, probe));
+                                    }
+                                    IpcServerMsg::ProbeResult(info)
+                                }
                                 Err(err) => IpcServerMsg::Error(err),
                             };
                             let _ = reply.send((rev_ref.load(Ordering::Relaxed), msg));
@@ -2132,7 +2195,7 @@ impl DaemonCoordinator {
     }
 
     fn handle_ipc_create_task(&mut self, spec: CreateTaskSpec) -> IpcServerMsg {
-        self.create_transfer(spec,Default::default())
+        self.create_transfer(spec,Default::default(),None)
     }
 
     fn resolve_category(
@@ -2175,7 +2238,8 @@ impl DaemonCoordinator {
         }
     }
 
-    fn create_transfer(&mut self, mut spec:CreateTaskSpec,mut options:ghostdl_core::task::TransferOptions)->IpcServerMsg{
+    fn create_transfer(&mut self, mut spec:CreateTaskSpec,mut options:ghostdl_core::task::TransferOptions,
+                       pending: Option<ProbeHandoff>)->IpcServerMsg{
         if let Some(proxy)=&options.proxy&&let Err(msg)=edit_transfer::proxy_valid(proxy){return IpcServerMsg::Error(TaskError::permanent("invalid_proxy",msg,None));}
         options.output_identity=None;
         options.verify_existing=false;
@@ -2288,11 +2352,10 @@ impl DaemonCoordinator {
         if let Err(e) = self.storage.save_task(&entry.record) {
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));
         }
+        let probe = pending.and_then(|value| value.take(&self.config, &entry.record));
         self.tasks.insert(task_id.clone(), entry);
         if spec.auto_start {
-            self.pending_queue.push_back(task_id.clone());
-            self.persist_waiting_order();
-            self.schedule_tasks();
+            self.schedule_queue(Some(task_id.clone()), probe);
         }
         self.broadcast_snapshots_now();
         IpcServerMsg::Created {
@@ -2407,9 +2470,7 @@ impl DaemonCoordinator {
 
         self.tasks.insert(task_id.clone(), entry);
         if auto_start {
-            self.pending_queue.push_back(task_id.clone());
-            self.persist_waiting_order();
-            self.schedule_tasks();
+            self.schedule_queue(Some(task_id.clone()), None);
         }
         self.broadcast_snapshots_now();
         IpcServerMsg::Created {
@@ -3048,9 +3109,7 @@ impl DaemonCoordinator {
         }
         self.tasks.insert(task_id.clone(), entry);
         if !handoff {
-            self.pending_queue.push_back(task_id.clone());
-            self.persist_waiting_order();
-            self.schedule_tasks();
+            self.schedule_queue(Some(task_id.clone()), None);
         }
 
         (
@@ -3149,6 +3208,42 @@ fn browser_manifest_suffix(filename: &str) -> Option<&str> {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn launcher_probe_is_limited_to_fresh_matching_direct_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut task = crate::tests::make_test_record(
+            tmp.path(), "https://example.invalid/data".into(), "data", 1,
+        );
+        let url = task.source_url.clone();
+        let handoff = || {
+            let (sender, result) = oneshot::channel();
+            let info = ghostdl_core::task::ProbeResult {
+                original_url: url.clone(), final_url: url.clone(), filename: "data".into(),
+                file_size: Some(12), supports_range: true, provider: ProviderKind::Direct,
+                active_route: "direct".into(), strong_etag: None, last_modified: None,
+                content_type: None, pinned_revision: None, expected_sha256: None,
+            };
+            assert!(sender.send((AppConfig::default(), HttpProbe::from(info))).is_ok());
+            ProbeHandoff { until: Arc::new(OnceLock::from(Instant::now() + Duration::from_secs(3))), result }
+        };
+        let cfg = AppConfig::default();
+        assert!(handoff().take(&cfg, &task).is_some());
+        let mut expired = handoff();
+        expired.until = Arc::new(OnceLock::from(Instant::now()));
+        assert!(expired.take(&cfg, &task).is_none());
+        let mut changed = cfg.clone();
+        changed.proxy.bypass_proxy_for_mirrors = !changed.proxy.bypass_proxy_for_mirrors;
+        assert!(handoff().take(&changed, &task).is_none());
+        task.options.proxy = Some(cfg.proxy.clone());
+        assert!(handoff().take(&cfg, &task).is_none());
+        task.options.proxy = None;
+        task.headers.insert("x-test".into(), "custom".into());
+        assert!(handoff().take(&cfg, &task).is_none());
+        task.headers.clear();
+        task.source_url.push_str("?other=1");
+        assert!(handoff().take(&cfg, &task).is_none());
+    }
 
     #[test]
     fn reopen_while_closing_retries_unhandled_routes_once() {

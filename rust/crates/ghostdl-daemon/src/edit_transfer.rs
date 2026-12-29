@@ -117,9 +117,7 @@ impl DaemonCoordinator{
         entry.record=updated;
         entry.open_when_done=false;
         if edit.resume{
-            self.pending_queue.push_back(id.to_string());
-            self.persist_waiting_order();
-            self.schedule_tasks();
+            self.schedule_queue(Some(id.to_string()), None);
         }
         let _=reply.send((self.cur_state_rev(),IpcServerMsg::Ack));
     }

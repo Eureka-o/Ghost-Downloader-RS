@@ -1,5 +1,5 @@
 use crate::http::{
-    ContentRange, CredentialPolicy, HttpClients, classify_http_status, classify_reqwest_error,
+    ContentRange, CredentialPolicy, HttpClients, HttpProbe, classify_http_status, classify_reqwest_error,
     header_str, is_identity_encoding, parse_content_range, parse_retry_after, probe_http_resource,
     send_with_redirects,
 };
@@ -483,11 +483,13 @@ struct Publication {
 }
 
 impl TransferFiles {
-    pub fn save_category(&self,storage:&Storage,record:&TaskRecord)->Result<(),String>{
-        let mut state=self.0.lock().unwrap();
-        if state.retired{return Err("任务已移除".into());}
-        storage.save_task(record)?;
-        state.category_change=Some(record.options.category_id.clone());
+    pub fn save_category(&self, storage: &Storage, id: &str, category: Option<String>) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        if state.retired { return Err("任务已移除".into()); }
+        // The coordinator snapshot may predate a durable rename journal.
+        // Merge only this field under the same lock as save_record.
+        storage.update_category(id, category.clone())?;
+        state.category_change = Some(category);
         Ok(())
     }
     pub fn category_override(&self)->Option<Option<String>>{
@@ -546,7 +548,12 @@ impl TaskRunContext {
     }
 }
 
-pub async fn run_download_task(mut ctx: TaskRunContext) {
+#[cfg(test)]
+pub async fn run_download_task(ctx: TaskRunContext) {
+    run_download_with_probe(ctx, None).await
+}
+
+pub async fn run_download_with_probe(mut ctx: TaskRunContext, first: Option<HttpProbe>) {
     use ghostdl_core::task::ProviderKind;
     match ctx.record.provider{
         ProviderKind::Ftp=>return crate::ftp_engine::run(ctx).await,
@@ -608,7 +615,10 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
     ctx.record.provider = plan.provider;
 
     let mut cand_idx = 0usize;
-    let mut preflight: Option<ProbeResult> = None;
+    let mut preflight = first.filter(|probe| {
+        plan.provider == ProviderKind::Direct && plan.configured_headers().is_none()
+            && plan.candidates.first().is_some_and(|c| !c.is_mirror && c.url == probe.info.final_url)
+    });
     let mut last_err: Option<TaskError> = None;
 
     while cand_idx < plan.candidates.len() {
@@ -636,6 +646,7 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             .record
             .has_explicit_name
             .then_some(ctx.record.name.as_str());
+        let from_launcher = preflight.is_some() && cand_idx == 0;
         let probe_res = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
@@ -666,7 +677,7 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             } => r
         };
 
-        let mut probe = match probe_res {
+        let HttpProbe { info: mut probe, full_response } = match probe_res {
             Ok(p) => p,
             Err(err) => {
                 if !cand.is_mirror && !err.retryable {
@@ -838,21 +849,36 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             )
             .await
         } else {
-            run_sequential_transfer(
+            let reuse = full_response.is_some() && resumed_segments.is_none();
+            let result = run_sequential_transfer(
                 &mut ctx,
                 &client,
                 &cand,
                 &probe,
                 resumed_segments,
                 plan.configured_headers(),
+                full_response,
             )
-            .await
+            .await;
+            // Some origins abort the body of a ranged request even though
+            // they replied 200. Try one ordinary GET only if nothing was
+            // written. Keep the length and validator from the original probe.
+            if reuse && ctx.record.received_bytes == 0 && !ctx.cancel.is_cancelled()
+                && let TransferOutcome::Failed(error) = &result
+                && matches!(error.code.as_str(), "network_error" | "http_error" | "timeout" | "truncated_body")
+            {
+                run_sequential_transfer(
+                    &mut ctx, &client, &cand, &probe, None, plan.configured_headers(), None,
+                ).await
+            } else {
+                result
+            }
         };
 
         match outcome {
             TransferOutcome::Completed => return,
             TransferOutcome::Switch(probe) => {
-                preflight=Some(*probe);
+                preflight=Some(HttpProbe::from(*probe));
                 cand_idx+=1;
                 continue;
             }
@@ -869,6 +895,13 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
                 return;
             }
             TransferOutcome::Failed(err) => {
+                // The CLI handoff is single-use. If If-Range saw a new object
+                // before the first write, obtain a fresh plan once.
+                if from_launcher && err.code == "stream_changed" && ctx.record.received_bytes == 0
+                    && !ctx.record.progress_path.exists() && !ctx.cancel.is_cancelled()
+                {
+                    continue;
+                }
                 // A local publication failure must not redownload a verified body.
                 if ctx.record.status != TaskStatus::Finalizing
                     && cand.is_mirror && cand_idx + 1 < plan.candidates.len()
@@ -1003,10 +1036,10 @@ enum WorkerMsg {
         wanted: usize,
         reply: oneshot::Sender<Option<WriteLease>>,
     },
-    CheckRemaining {
+    CurrentEnd {
         segment_id: u64,
         worker_id: u64,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<Option<u64>>,
     },
     Written {
         lease: WriteLease,
@@ -1187,10 +1220,8 @@ async fn run_ranged_transfer(
         handles.push(tokio::spawn(run_segment_worker(args)));
     };
 
-    // A validated resume already has this exact map on disk.
-    if !is_resume && let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
-        return TransferOutcome::Failed(error);
-    }
+    // A fresh plan has zero durable bytes until its first checkpoint.
+    // Preallocation and splitting a range alone do not advance that map.
 
     let mut progress_tick = tokio::time::interval(PROGRESS_EMIT_INTERVAL);
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1200,7 +1231,6 @@ async fn run_ranged_transfer(
     );
     sec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut dirty = false;
     let mut bytes_since_ckpt: u64 = 0;
     let mut last_ckpt_at = Instant::now();
     let mut bytes_this_sec: u64 = 0;
@@ -1234,7 +1264,7 @@ async fn run_ranged_transfer(
         tokio::time::timeout(Duration::from_secs(4),probe_http_resource(
             &fallback_client,&alternate.url,&source,&base_headers,&alternate.policy,
             Some(&source_name),&task_id,probe.provider,&alternate.route_label
-        )).await.ok()?.ok()
+        )).await.ok()?.ok().map(|probe| probe.info)
     };
     tokio::pin!(check);
 
@@ -1271,7 +1301,6 @@ async fn run_ranged_transfer(
                         }) {
                             i
                         } else if let Some(i) = split_slowest_slot(&mut slots, &mut next_seg_id, min_seg_bytes) {
-                            dirty = true;
                             i
                         } else {
                             // The final few bytes cannot use another connection.
@@ -1330,13 +1359,12 @@ async fn run_ranged_transfer(
                         };
                         let _ = reply.send(lease);
                     }
-                    WorkerMsg::CheckRemaining { segment_id, worker_id, reply } => {
-                        let has_more = !draining
-                            && slots
-                                .iter()
-                                .find(|s| s.id == segment_id && s.active_worker == Some(worker_id))
-                                .is_some_and(|s| s.reserved_until < s.state.end);
-                        let _ = reply.send(has_more);
+                    WorkerMsg::CurrentEnd { segment_id, worker_id, reply } => {
+                        let end = slots.iter()
+                            .find(|s| s.id == segment_id && s.active_worker == Some(worker_id))
+                            .filter(|s| !draining && s.reserved_until < s.state.end)
+                            .map(|s| s.state.end);
+                        let _ = reply.send(end);
                     }
                     WorkerMsg::Written { lease, elapsed_ms } => {
                         if let Some(slot) = slots.iter_mut().find(|s| s.id == lease.segment_id && s.active_worker == Some(lease.worker_id)) {
@@ -1353,7 +1381,6 @@ async fn run_ranged_transfer(
                             };
                             bytes_this_sec = bytes_this_sec.saturating_add(n);
                             bytes_since_ckpt = bytes_since_ckpt.saturating_add(n);
-                            dirty = true;
                         }
                         if !draining && bytes_since_ckpt >= CHECKPOINT_BYTES_THRESHOLD
                             && slots.iter().any(|slot| !slot.state.is_done())
@@ -1366,7 +1393,6 @@ async fn run_ranged_transfer(
                             } else {
                                 bytes_since_ckpt = 0;
                                 last_ckpt_at = Instant::now();
-                                dirty = false;
                                 if first_wave {
                                     first_wave = false;
                                     reassess = true;
@@ -1426,7 +1452,7 @@ async fn run_ranged_transfer(
                     active_route: ctx.record.active_route.clone(),
                 });
 
-                if dirty && last_ckpt_at.elapsed() >= CHECKPOINT_INTERVAL {
+                if bytes_since_ckpt > 0 && last_ckpt_at.elapsed() >= CHECKPOINT_INTERVAL {
                     if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
                         pending_failure.get_or_insert(error);
                         draining = true;
@@ -1434,7 +1460,6 @@ async fn run_ranged_transfer(
                     } else {
                         bytes_since_ckpt = 0;
                         last_ckpt_at = Instant::now();
-                        dirty = false;
                     }
                 }
             }
@@ -1475,7 +1500,7 @@ async fn run_ranged_transfer(
 
     // Before a pause, fallback or hash verification, publish any last writes.
     // Avoid rewriting the same checkpoint when a peer stalled after a save.
-    if dirty
+    if bytes_since_ckpt > 0
         && let Err(error) = write_checkpoint(ctx, &writer, &slots).await
     {
         return TransferOutcome::Failed(error);
@@ -1503,7 +1528,7 @@ async fn run_ranged_transfer(
         // the fresh stream before reusing any part of the acknowledged map.
         drop(allocation);
         let states = slots.iter().map(|slot| slot.state).collect();
-        run_sequential_transfer(ctx, client, cand, probe, Some(states), configured_headers).await
+        run_sequential_transfer(ctx, client, cand, probe, Some(states), configured_headers, None).await
     } else if let Some(err) = pending_failure {
         TransferOutcome::Failed(err)
     } else {
@@ -1725,9 +1750,23 @@ fn validator_matches(expected: &Option<String>, headers: &reqwest::header::Heade
 async fn run_segment_worker(args: WorkerLaunchArgs) {
     let mut cur_offset = args.start;
     let mut retries: u32 = 0;
+    let mut first_end = Some(args.end);
 
     'retry: loop {
-        if args.cancel.is_cancelled() || cur_offset >= args.end {
+        // Another worker may have taken the tail while this request was
+        // running or backing off. Refresh the boundary before each retry.
+        let request_end = if let Some(end) = first_end.take() {
+            end
+        } else {
+            let (reply, result) = oneshot::channel();
+            let _ = args.tx.send(WorkerMsg::CurrentEnd {
+                segment_id: args.segment_id,
+                worker_id: args.worker_id,
+                reply,
+            });
+            result.await.ok().flatten().unwrap_or(cur_offset)
+        };
+        if args.cancel.is_cancelled() || cur_offset >= request_end {
             let _ = args.tx.send(WorkerMsg::Finished {
                 segment_id: args.segment_id,
                 worker_id: args.worker_id,
@@ -1735,7 +1774,7 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
             return;
         }
 
-        let range_hdr = format!("bytes={}-{}", cur_offset, args.end - 1);
+        let range_hdr = format!("bytes={}-{}", cur_offset, request_end - 1);
         let mut extra: Vec<(&str, &str)> = vec![
             ("range", range_hdr.as_str()),
             ("accept-encoding", "identity"),
@@ -1802,7 +1841,7 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
             .and_then(parse_content_range)
         {
             Some(ContentRange::Satisfied { first, last, total })
-                if first == cur_offset && last < args.end && total == Some(args.total_size)
+                if first == cur_offset && last < request_end && total == Some(args.total_size)
                     && resp.content_length().is_none_or(|len| len == last - first + 1)
                     && is_identity_encoding(resp.headers())
                     && validator_matches(&args.if_range, resp.headers()) => last + 1,
@@ -1917,37 +1956,22 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                             }
                         }
                     }
-                    // Check if server closed stream early before supervisor's segment end without reserving a byte.
-                    let (rtx, rrx) = oneshot::channel();
-                    let _ = args.tx.send(WorkerMsg::CheckRemaining {
-                        segment_id: args.segment_id,
-                        worker_id: args.worker_id,
-                        reply: rtx,
-                    });
-                    match rrx.await {
-                        Ok(true) => {
-                            // Still bytes remaining in this segment -> retry from cur_offset!
-                            let err = TaskError::retryable(
-                                "unexpected_eof",
-                                "连接提前中断，正在从断点重试",
-                                None,
-                            );
-                            if cur_offset > request_start {
-                                retries = 0;
-                            }
-                            if !handle_worker_retry(&args, err, None, &mut retries).await {
-                                return;
-                            }
-                            continue 'retry;
-                        }
-                        _ => {
-                            let _ = args.tx.send(WorkerMsg::Finished {
-                                segment_id: args.segment_id,
-                                worker_id: args.worker_id,
-                            });
-                            return;
-                        }
+                    if cur_offset > request_start {
+                        retries = 0;
                     }
+                    // A server can cap each 206 at a smaller interval. If it
+                    // delivered that entire interval, continue without a 1 s
+                    // penalty. Keep backoff for truncation and tiny replies.
+                    if cur_offset == response_end && cur_offset - request_start >= LEASE_CHUNK_BYTES as u64 {
+                        continue 'retry;
+                    }
+                    let err = TaskError::retryable(
+                        "unexpected_eof", "连接提前中断，正在从断点重试", None,
+                    );
+                    if !handle_worker_retry(&args, err, None, &mut retries).await {
+                        return;
+                    }
+                    continue 'retry;
                 }
                 Err(req_err) => {
                     // A failed body must leave the final lease unacknowledged.
@@ -2129,6 +2153,7 @@ async fn run_sequential_transfer(
     probe: &ProbeResult,
     resumed: Option<Vec<SegmentState>>,
     configured_headers: Option<&BTreeMap<String, String>>,
+    full_response: Option<reqwest::Response>,
 ) -> TransferOutcome {
     let mut allocation = ctx.worker_budget.join(&probe.final_url);
     tokio::select! {
@@ -2137,27 +2162,31 @@ async fn run_sequential_transfer(
         _ = allocation.acquire_one() => {}
     }
 
-    let resp_res = tokio::select! {
-        biased;
-        _ = ctx.cancel.cancelled() => return TransferOutcome::Paused(Vec::new()),
-        r = send_with_redirects(
-            client,
-            &probe.final_url,
-            configured_headers.unwrap_or(&ctx.record.headers),
-            &cand.policy,
-            &[("accept-encoding", "identity")],
-            None,
-        ) => r
-    };
-    let mut resp = match resp_res {
-        Ok((r, _)) => r,
-        Err(err) => return TransferOutcome::Failed(err),
+    let mut resp = if let Some(body) = full_response {
+        body
+    } else {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return TransferOutcome::Paused(Vec::new()),
+            r = send_with_redirects(
+                client,
+                &probe.final_url,
+                configured_headers.unwrap_or(&ctx.record.headers),
+                &cand.policy,
+                &[("accept-encoding", "identity")],
+                None,
+            ) => match r {
+                Ok((body, _)) => body,
+                Err(err) => return TransferOutcome::Failed(err),
+            }
+        }
     };
     if !resp.status().is_success() {
         return TransferOutcome::Failed(classify_http_status(resp.status(), resp.headers()));
     }
     let expected_validator = probe.strong_etag.clone().or_else(|| probe.last_modified.clone());
     if resp.status() != StatusCode::OK
+        || resp.headers().contains_key("content-range")
         || !is_identity_encoding(resp.headers())
         || !validator_matches(&expected_validator, resp.headers())
         || matches!((probe.file_size, resp.content_length()), (Some(expected), Some(actual)) if actual != expected)
@@ -2280,12 +2309,12 @@ async fn run_sequential_transfer(
     };
     drop(resp);
     drop(allocation);
-    ctx.record.received_bytes = progress.received;
     if progress.received != last_saved && !progress.states.is_empty()
         && let Err(error) = checkpoint_states(ctx, &writer, &progress.states).await
     {
         return TransferOutcome::Failed(error);
     }
+    ctx.record.received_bytes = progress.received;
     if let Some(outcome) = stopped {
         return outcome;
     }

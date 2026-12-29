@@ -33,6 +33,7 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 - **Agent downloads.** Agents share a headless queue separate from the desktop. By default the service stays idle for 15, 120 or 300 seconds based on recent submissions. An agent can also [choose when to exit](#agent-lifetime).
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
+- **HTTP transfers.** A plain CLI download that starts immediately can reuse its own inspection result. When a server ignores Range and returns the full file, the downloader can consume that response directly. Segments write to offsets in one temporary file. After verification the file is renamed in place. Recovery uses the last checkpoint saved after the data was flushed.
 - **Single-file HTTP recovery.** Workers write to their assigned offsets in one partial file. A progress map records confirmed ranges. When a server ignores Range, the downloader can compare existing bytes and fill gaps. The completed file is renamed in place without a full-file merge. A crash can lose progress since the last successful checkpoint.
 - **File selection.** Browse and filter GitHub directories and releases, Hugging Face repositories, FTP/FTPS directories and remote ZIP entries. Queue selected files or retry individual failures. Torrent selection requires the relevant peer settings.
 - **Media and download tools.** Inspect supported HTTPS playlists or public video pages, choose the output format and manage optional tools. Importing a local tool requires an independently obtained SHA-256 digest.
@@ -162,7 +163,7 @@ Plain queries and waits do not extend the countdown. Neither `agent-status` nor 
 
 ## Development & Verification
 
-Select `speed_check` in the Windows Actions workflow to compare the packaged daemon with RS 0.2.2 and the upstream 4.7.3 HTTP engine on one loopback server. The report separates engine completion from completion with an extra OS flush. Upstream starts with the size and range capability known. RS uses IPC, probes the origin and saves checkpoints. The benchmark verifies the SHA-256 of each output after timing. Public network speeds will vary.
+Select `speed_check` in the Windows Actions workflow to compare the packaged daemon with RS 0.2.5 and the upstream 4.7.3 HTTP engine on one loopback server. Compare `defaults` and `previous` for the two RS versions with their shipped settings. The report separates engine completion from completion with an extra OS flush. Upstream starts with the size and range capability known. RS uses IPC, probes the origin and saves checkpoints. Timing starts at the first payload request, including any complete response sent in place of a requested range. The benchmark verifies the SHA-256 of each output after timing. Public network speeds will vary.
 
 ### Rust Daemon
 

@@ -24,6 +24,8 @@ Git、包管理器和 API 请求沿用各自工具。
 
 **Agent 后台。** 与桌面队列独立。连续下载可使用默认 `auto`，已知下一次下载时间可用 `--agent-keepalive 90` 保留 90 秒。最后一次 `wait` 可指定 `--agent-keepalive exit`，仅释放本次会话。用 `--version` 或 `--help` 可检查程序，无需启动后台。
 
+**下载与恢复。** 普通 HTTP 链接通过 CLI 立即下载时可复用刚取得的探测结果。服务器忽略分段请求并发回完整文件时，可直接接收。各段按偏移写进同一临时文件，最后原位改名。完成校验和保存后才显示 100%。意外中断后，从最近一次成功保存的断点继续。
+
 详见 [RS 命令示例](README.md#command-line)、[空闲退出策略](README.md#agent-lifetime)、[中文使用说明](docs/Ghost-Downloader-RS-使用说明.txt)和 [v0.2.6 更新说明](docs/releases/v0.2.6.md)。
 
 ---

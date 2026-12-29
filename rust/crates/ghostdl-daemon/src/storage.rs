@@ -209,6 +209,22 @@ impl Storage {
         atomic_write_bytes(&self.task_path(&record.task_id), &bytes)
     }
 
+    fn read_task(&self, path: &Path) -> Option<TaskRecord> {
+        let mut record = decode_request::<TaskRecord>(&fs::read(path).ok()?)?;
+        if self.profile_paths {
+            crate::portable::decode_task_paths(&self.root, &mut record).ok()?;
+        }
+        Some(record)
+    }
+
+    pub(crate) fn update_category(&self, id: &str, category: Option<String>) -> Result<(), String> {
+        let mut record = self.read_task(&self.task_path(id))
+            .filter(|record| record.task_id == id)
+            .ok_or_else(|| "无法读取任务记录".to_owned())?;
+        record.options.category_id = category;
+        self.save_task(&record)
+    }
+
     pub fn delete_task(&self, task_id: &str) {
         let _ = fs::remove_file(self.task_path(task_id));
     }
@@ -263,14 +279,9 @@ impl Storage {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(raw) = fs::read(&path) else {
+            let Some(mut record) = self.read_task(&path) else {
                 continue;
             };
-            let Some(mut record) = decode_request::<TaskRecord>(&raw) else {
-                continue;
-            };
-
-            if self.profile_paths && crate::portable::decode_task_paths(&self.root,&mut record).is_err(){continue;}
             let mut dirty = false;
             let mut retire_progress = false;
             match record.status {
@@ -362,7 +373,11 @@ impl Storage {
                                 }
                             }
                         }
-                    } else if !record.partial_path.exists() && record.received_bytes != 0 {
+                    } else if record.received_bytes != 0 && (matches!(record.provider,
+                        ProviderKind::Direct | ProviderKind::Github | ProviderKind::HuggingFace
+                    ) || !record.partial_path.exists()) {
+                        // A preallocated HTTP file can have its final length
+                        // before a single recoverable byte has been written.
                         record.received_bytes = 0;
                         dirty = true;
                     }

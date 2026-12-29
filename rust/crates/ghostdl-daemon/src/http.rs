@@ -227,6 +227,18 @@ pub async fn send_with_redirects(
     extra_headers: &[(&str, &str)],
     timeout: Option<Duration>,
 ) -> Result<(Response, Url), TaskError> {
+    follow_redirects(client, initial_url_str, user_headers, policy, extra_headers, timeout, None).await
+}
+
+async fn follow_redirects(
+    client: &Client,
+    initial_url_str: &str,
+    user_headers: &BTreeMap<String, String>,
+    policy: &CredentialPolicy,
+    extra_headers: &[(&str, &str)],
+    timeout: Option<Duration>,
+    header_timeout: Option<Duration>,
+) -> Result<(Response, Url), TaskError> {
     let initial_url = parse_http_url(initial_url_str)?;
     let mut current_url = initial_url.clone();
 
@@ -236,7 +248,12 @@ pub async fn send_with_redirects(
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
-        let resp = req.send().await.map_err(classify_reqwest_error)?;
+        let resp = if let Some(limit) = header_timeout {
+            tokio::time::timeout(limit, req.send()).await
+                .map_err(|_| TaskError::retryable("timeout", "等待下载响应超时", None))?
+        } else {
+            req.send().await
+        }.map_err(classify_reqwest_error)?;
         let status = resp.status();
 
         if matches!(
@@ -389,6 +406,33 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(|s| Duration::from_secs(s.clamp(1, 60)))
 }
 
+/// Keep the already-open body local to the transfer. IPC exposes only info.
+pub struct HttpProbe {
+    pub info: ProbeResult,
+    pub full_response: Option<Response>,
+}
+
+impl From<ProbeResult> for HttpProbe {
+    fn from(info: ProbeResult) -> Self {
+        Self { info, full_response: None }
+    }
+}
+
+async fn probe_range(
+    client: &Client,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    policy: &CredentialPolicy,
+    range: &str,
+) -> Result<(Response, Url), TaskError> {
+    // Limit time to headers on each hop. A server ignoring Range can
+    // return a large body which must use the normal per-read timeout.
+    follow_redirects(
+        client, url, headers, policy, &[("range", range), ("accept-encoding", "identity")],
+        None, Some(Duration::from_secs(15)),
+    ).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn probe_http_resource(
     client: &Client,
@@ -400,16 +444,9 @@ pub async fn probe_http_resource(
     fallback_id: &str,
     provider: ProviderKind,
     active_route: &str,
-) -> Result<ProbeResult, TaskError> {
-    let (mut resp, mut final_url) = send_with_redirects(
-        client,
-        request_url,
-        user_headers,
-        policy,
-        &[("range", "bytes=1-1"), ("accept-encoding", "identity")],
-        Some(Duration::from_secs(15)),
-    )
-    .await?;
+) -> Result<HttpProbe, TaskError> {
+    let (mut resp, mut final_url) =
+        probe_range(client, request_url, user_headers, policy, "bytes=1-1").await?;
 
     let mut requested_pos: u64 = 1;
 
@@ -438,19 +475,12 @@ pub async fn probe_http_resource(
                     content_type: header_str(resp.headers(), "content-type").map(str::to_string),
                     pinned_revision: None,
                     expected_sha256: None,
-                });
+                }.into());
             }
             _ => {
                 // Retry with bytes=0-0 (e.g. 1-byte file or strict range server).
-                let (r2, u2) = send_with_redirects(
-                    client,
-                    request_url,
-                    user_headers,
-                    policy,
-                    &[("range", "bytes=0-0"), ("accept-encoding", "identity")],
-                    Some(Duration::from_secs(15)),
-                )
-                .await?;
+                let (r2, u2) =
+                    probe_range(client, request_url, user_headers, policy, "bytes=0-0").await?;
                 resp = r2;
                 final_url = u2;
                 requested_pos = 0;
@@ -483,7 +513,7 @@ pub async fn probe_http_resource(
                                 .map(str::to_string),
                             pinned_revision: None,
                             expected_sha256: None,
-                        });
+                        }.into());
                     }
                 }
             }
@@ -539,7 +569,7 @@ pub async fn probe_http_resource(
         fallback_id,
     );
 
-    Ok(ProbeResult {
+    let info = ProbeResult {
         original_url: original_url.to_string(),
         final_url: final_url.to_string(),
         filename,
@@ -552,7 +582,10 @@ pub async fn probe_http_resource(
         content_type: header_str(headers, "content-type").map(str::to_string),
         pinned_revision: None,
         expected_sha256: None,
-    })
+    };
+    let full = status == StatusCode::OK && is_identity_encoding(headers)
+        && !headers.contains_key("content-range");
+    Ok(HttpProbe { info, full_response: full.then_some(resp) })
 }
 
 pub fn parse_http_url(raw: &str) -> Result<Url, TaskError> {

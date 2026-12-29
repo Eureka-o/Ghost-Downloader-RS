@@ -52,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin",
+        if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin", "/stream.bin",
                              "/agent.bin?case=cli&part=1", "/expired.bin", "/archive.zip"):
             self.send_error(404)
             return
@@ -77,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(416)
                 return
         # Advertise ranges during the probe, then ignore the actual worker's Range.
-        isRange = bool(header and (self.path != "/fallback.bin" or start == end))
+        isRange = bool(header and self.path != "/stream.bin" and (self.path != "/fallback.bin" or start == end))
         with origin.lock:
             origin.requests.append((self.path, header, start, end, isRange))
         if not isRange:

@@ -117,9 +117,7 @@ impl DaemonCoordinator{
         let mut failures=0;
         for id in ids.into_iter().collect::<BTreeSet<_>>(){
             if let Some(entry)=self.tasks.get_mut(&id){
-                let mut rec=entry.record.clone();
-                rec.options.category_id=category.clone();
-                if entry.files.save_category(&self.storage,&rec).is_ok(){
+                if entry.files.save_category(&self.storage,&id,category.clone()).is_ok(){
                     entry.record.options.category_id=category.clone();
                 }else{failures+=1;}
             }
