@@ -1,6 +1,7 @@
 """Check the public CLI of the extracted Windows installer, using a disposable profile."""
 
 import argparse
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,26 @@ from smoke_transfers import Origin, fileIdentity
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def readAfterExit(stream):
+    # A background child can keep stdout/stderr open after its parent exits.
+    # A regular communicate() would then wait for the child indefinitely.
+    import _winapi
+    import msvcrt
+
+    data = bytearray()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(stream.fileno()), 0)
+        except BrokenPipeError:
+            return bytes(data).decode("utf-8"), True
+        if available:
+            data.extend(os.read(stream.fileno(), available))
+        else:
+            time.sleep(0.02)
+    return bytes(data).decode("utf-8"), False
 
 
 def measureCli(invoke, origin, folder):
@@ -93,11 +114,28 @@ def checkCli(exe, root, origin):
     invoke("add", url, "--name", "../unsafe.bin", code=2, error="usage")
     invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
     print("PASS CLI missing daemon, invalid input and no-start exit codes", flush=True)
+    openPipes = []
     try:
         # Two clients race to launch the default daemon. Both must see the same queue.
         def submit(index):
-            item, = invoke("add", url, "--folder", folder, "--name", f"文件 {index}.bin",
-                           "--conflict", "keep")
+            args = [exe, "add", url, "--folder", folder, "--name", f"文件 {index}.bin",
+                    "--conflict", "keep"]
+            with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0) as proc:
+                try:
+                    code = proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                print(f"Cold client {index} exited with {code}", flush=True)
+                stdout, closedOut = readAfterExit(proc.stdout)
+                stderr, closedErr = readAfterExit(proc.stderr)
+                print(f"Cold client {index}: stdout EOF={closedOut}, stderr EOF={closedErr}, "
+                      f"JSON={stdout.strip()!r}, stderr={stderr.strip()!r}", flush=True)
+                if not (closedOut and closedErr):
+                    openPipes.append(index)
+                require(code == 0, f"Cold start failed: {stdout} {stderr}")
+            item, = json.loads(stdout)["result"]
             return item["taskId"]
 
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -178,6 +216,7 @@ def checkCli(exe, root, origin):
                 and not (folder / "nested/unselected.txt").exists(), "Incorrect ZIP output")
         print("PASS CLI probe and selective ZIP download", flush=True)
         measureCli(invoke, origin, folder)
+        require(not openPipes, f"Cold CLI process exited but its pipes are still open: {openPipes}")
     finally:
         origin.resume.set()
         subprocess.run([exe, "--shutdown"], env=env, stdin=subprocess.DEVNULL, timeout=10, check=True)
@@ -199,6 +238,7 @@ def main():
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and exe.is_file() and exe.parent == Path(os.environ["RUNNER_TEMP"]).resolve() / "rs-portable-check",
             "Run only against the extracted installer on a hosted Windows Actions runner")
+    faulthandler.dump_traceback_later(45)
     with tempfile.TemporaryDirectory(prefix="ghost-cli-") as temp, Origin() as origin:
         server = threading.Thread(target=origin.serve_forever, daemon=True)
         server.start()
@@ -207,6 +247,7 @@ def main():
         finally:
             origin.shutdown()
             server.join(timeout=3)
+            faulthandler.cancel_dump_traceback_later()
 
 
 if __name__ == "__main__":
