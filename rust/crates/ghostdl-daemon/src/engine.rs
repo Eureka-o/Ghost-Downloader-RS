@@ -227,10 +227,29 @@ impl GlobalLimiter {
         };
         Ok(BodyRead::Data(pending.split_to(count)))
     }
+
+    async fn receive_until(
+        &self,
+        response: &mut reqwest::Response,
+        pending: &mut Bytes,
+        cancel: &CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<BodyRead, reqwest::Error> {
+        let receive = self.receive(response, pending, cancel);
+        let Some(deadline) = deadline else {
+            return receive.await;
+        };
+        // Pending bytes stay with the worker. Dropping an unserved limiter
+        // waiter removes it from the FIFO without charging its token budget.
+        tokio::time::timeout_at(deadline.into(), receive)
+            .await
+            .unwrap_or(Ok(BodyRead::Flush))
+    }
 }
 
 enum BodyRead {
     Data(Bytes),
+    Flush,
     Eof,
     Cancelled,
 }
@@ -244,6 +263,11 @@ fn bucket_capacity(rate_bps: u64) -> u64 {
 fn batch_ready(len: usize, first: bool, started: Instant) -> bool {
     len >= WRITE_BATCH_BYTES
         || (len >= LEASE_CHUNK_BYTES && (first || started.elapsed() >= WRITE_BATCH_WINDOW))
+}
+
+fn flush_deadline(buffered: usize, remaining: u64, started: Instant) -> Option<Instant> {
+    // Never publish the final block of a known-length response before clean EOF.
+    (buffered > 0 && (buffered as u64) < remaining).then_some(started + WRITE_BATCH_WINDOW)
 }
 
 struct OutputFile {
@@ -1153,8 +1177,8 @@ async fn run_ranged_transfer(
         handles.push(tokio::spawn(run_segment_worker(args)));
     };
 
-    // Write initial .ghd checkpoint so crash right after start is recoverable.
-    if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
+    // A validated resume already has this exact map on disk.
+    if !is_resume && let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
         return TransferOutcome::Failed(error);
     }
 
@@ -1414,24 +1438,22 @@ async fn run_ranged_transfer(
         let _ = h.await;
     }
 
+    // Before a pause, fallback or hash verification, publish any last writes.
+    // Avoid rewriting the same checkpoint when a peer stalled after a save.
+    if (dirty || pending_failure.is_some())
+        && let Err(error) = write_checkpoint(ctx, &writer, &slots).await
+    {
+        return TransferOutcome::Failed(error);
+    }
     let all_done = slots.iter().all(|s| s.state.is_done());
     if all_done && pending_failure.is_none() && !fallback_sequential {
         if let Some(start) = plan.learned_start() {
             allocation.learn(start, false);
         }
         drop(allocation);
-        // Persist the last acknowledged offsets too: a pause during hash
-        // verification or a failed rename must not force a second payload pass.
-        if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
-            return TransferOutcome::Failed(error);
-        }
         return finish_transfer(ctx, writer, total_size).await;
     }
 
-    // Flush and checkpoint partial state before closing file handle.
-    if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
-        return TransferOutcome::Failed(error);
-    }
     let views: Vec<SegmentView> = slots.iter().map(SegmentSlot::to_view).collect();
     if let Ok(w) = Arc::try_unwrap(writer) {
         let _ = w.close().await;
@@ -1578,7 +1600,10 @@ async fn checkpoint_states(
     ctx.record.received_bytes = total_completed_bytes(states);
     ctx.record.checkpoint_generation = ctx.record.checkpoint_generation.saturating_add(1);
     ctx.record.updated_at = now_unix_secs();
-    persist_transfer(ctx)
+    // The HTTP plan (including validators and expected size) is durable before
+    // the first write. Recovery derives the offset from the synchronized .ghd,
+    // so periodic saves need not rewrite the task record as well.
+    Ok(())
 }
 
 fn validator_matches(expected: &Option<String>, headers: &reqwest::header::HeaderMap) -> bool {
@@ -1703,7 +1728,8 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                 return;
             }
 
-            match args.limiter.receive(&mut resp, &mut pending, &args.cancel).await {
+            let deadline = flush_deadline(buf.len(), response_end - cur_offset, batch_started);
+            match args.limiter.receive_until(&mut resp, &mut pending, &args.cancel, deadline).await {
                 Ok(BodyRead::Cancelled) => {
                     let _ = args.tx.send(WorkerMsg::Finished {
                         segment_id: args.segment_id,
@@ -1711,7 +1737,12 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
                     });
                     return;
                 }
-                Ok(BodyRead::Data(chunk)) => {
+                Ok(read @ (BodyRead::Data(_) | BodyRead::Flush)) => {
+                    let timed_out = matches!(read, BodyRead::Flush);
+                    let chunk = match read {
+                        BodyRead::Data(chunk) => chunk,
+                        _ => Bytes::new(),
+                    };
                     if (buf.len() + chunk.len()) as u64 > response_end.saturating_sub(cur_offset) {
                         let _ = args.tx.send(WorkerMsg::Failed {
                             segment_id: args.segment_id,
@@ -1728,7 +1759,8 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
 
                     // The final lease can complete the task. Wait for EOF first:
                     // a chunked 206 may still send extra data or a framing error.
-                    while batch_ready(buf.len(), cur_offset == request_start, batch_started)
+                    while !buf.is_empty()
+                        && (timed_out || batch_ready(buf.len(), cur_offset == request_start, batch_started))
                         && (buf.len() as u64) < response_end - cur_offset
                     {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
@@ -2060,11 +2092,19 @@ async fn run_sequential_transfer(
     let mut pending = Bytes::new();
     let mut buf = BytesMut::with_capacity(LEASE_CHUNK_BYTES);
     let stopped = loop {
-        let incoming = ctx.limiter.receive(&mut resp, &mut pending, &ctx.cancel).await;
+        let remaining = total.map_or(u64::MAX, |size| size - progress.offset);
+        let mut deadline = flush_deadline(buf.len(), remaining, batch_started);
+        if !progress.states.is_empty() && progress.received > last_saved {
+            let save_at = checkpoint + CHECKPOINT_INTERVAL;
+            deadline = Some(deadline.map_or(save_at, |at| at.min(save_at)));
+        }
+        let incoming = ctx.limiter.receive_until(&mut resp, &mut pending, &ctx.cancel, deadline).await;
+        let timed_out = matches!(incoming, Ok(BodyRead::Flush));
         let eof = match incoming {
             Ok(BodyRead::Cancelled) => break Some(TransferOutcome::Paused(Vec::new())),
             Err(err) => break Some(TransferOutcome::Failed(classify_reqwest_error(err))),
             Ok(BodyRead::Eof) => true,
+            Ok(BodyRead::Flush) => false,
             Ok(BodyRead::Data(chunk)) => {
                 bytes_this_sec += chunk.len() as u64;
                 buf.extend_from_slice(&chunk);
@@ -2073,18 +2113,14 @@ async fn run_sequential_transfer(
         };
         // A complete checkpoint can be published on resume without another GET.
         // Keep the last block pending until the stream ends cleanly.
-        if let Some(size) = total {
-            let remaining = size - progress.offset;
-            if buf.len() as u64 > remaining {
-                break Some(TransferOutcome::Failed(TaskError::permanent(
-                    "oversize_body", "下载数据超过预期文件大小", None,
-                )));
-            }
-            if !eof && buf.len() as u64 == remaining {
-                continue;
-            }
+        if buf.len() as u64 > remaining {
+            break Some(TransferOutcome::Failed(TaskError::permanent(
+                "oversize_body", "下载数据超过预期文件大小", None,
+            )));
         }
-        if !buf.is_empty() && (eof || batch_ready(buf.len(), progress.offset == 0, batch_started)) {
+        if !buf.is_empty() && (eof || ((buf.len() as u64) < remaining
+            && (timed_out || batch_ready(buf.len(), progress.offset == 0, batch_started))))
+        {
             if let Err(err) = progress.accept(&writer, buf.split().freeze()).await {
                 return TransferOutcome::Failed(err);
             }

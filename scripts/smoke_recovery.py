@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from benchmark_http import MIB, Daemon, payload
-from smoke_transfers import addTask, call, connect, waitTask
+from smoke_transfers import addTask, call, connect, fileIdentity, waitTask
 
 
 class Origin(ThreadingHTTPServer):
@@ -151,9 +151,10 @@ def smokeRecovery(exe, origin, profile, output):
         taskId = addTask(client, origin, target, digest)
         checkpoint = target.with_name(f"{target.name}.{taskId}.ghostdl.ghd")
         partial = checkpoint.with_suffix(".part")
-        waitTask(client, taskId, "running", lambda task: loadOffset(checkpoint, size) > 0)
+        waitTask(client, taskId, "running", lambda task: loadOffset(checkpoint, size) == 4 * MIB)
         if target.exists() or not partial.is_file():
             raise RuntimeError("Expected an unpublished partial file before the crash")
+        identity = fileIdentity(partial)
         if process.poll() is not None:
             raise RuntimeError(f"Daemon exited before crash simulation ({process.returncode})")
         process.terminate()
@@ -161,7 +162,7 @@ def smokeRecovery(exe, origin, profile, output):
             raise RuntimeError("Expected abnormal daemon exit")
 
     offset = loadOffset(checkpoint, size)
-    if not 0 < offset <= 4 * MIB or not partial.is_file() or target.exists():
+    if offset != 4 * MIB or not partial.is_file() or target.exists():
         raise RuntimeError(f"Partial checkpoint did not survive the crash (offset {offset})")
     origin.allowResume(offset)
     with startDaemon(exe, pipeName, profile) as (process, client):
@@ -179,6 +180,8 @@ def smokeRecovery(exe, origin, profile, output):
             raise RuntimeError(f"Expected first recovery Range at {offset}, got {requests}")
         if not target.is_file() or sha256(target.read_bytes()).hexdigest() != digest:
             raise RuntimeError("Recovered file failed SHA-256 verification")
+        if fileIdentity(target) != identity:
+            raise RuntimeError("Recovery copied the payload into another file")
         if checkpoint.exists() or partial.exists():
             raise RuntimeError("Completed recovery left a checkpoint or partial file behind")
         call(client, "ShutdownDaemon")

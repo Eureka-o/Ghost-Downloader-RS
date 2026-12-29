@@ -157,6 +157,15 @@ def verifyOutput(target, origin):
         raise RuntimeError(f"Incorrect bytes in {target.name}")
 
 
+def fileIdentity(path):
+    # The final pathname must reference the very same NTFS file as the live
+    # .part file. Checking content alone cannot distinguish a rename from a copy.
+    info = path.stat()
+    if not info.st_ino:
+        raise RuntimeError(f"No file ID for {path.name}")
+    return info.st_dev, info.st_ino
+
+
 def smokeTransfers(client, origin, folder, digest):
     target = folder / "resume.bin"
     taskId = addTask(client, origin, target, digest, workers=2)
@@ -167,6 +176,8 @@ def smokeTransfers(client, origin, folder, digest):
     call(client, "TaskAction", {"taskId": taskId, "action": "pause"})
     paused = waitTask(client, taskId, "paused")
     checkpoint = target.with_name(f"{target.name}.{taskId}.ghostdl.ghd")
+    partial = checkpoint.with_suffix(".part")
+    identity = fileIdentity(partial)
     offsets = {part["pos"] for part in paused["segments"]
                if part["start"] < part["pos"] < part["end"]}
     if (not 0 < paused["receivedBytes"] < len(origin.content)
@@ -185,9 +196,9 @@ def smokeTransfers(client, origin, folder, digest):
             or any(not isRange for _, _, _, _, isRange in resumed)):
         raise RuntimeError(f"Expected range-only resume at offsets {offsets}, got {resumed}")
     verifyOutput(target, origin)
-    if checkpoint.exists():
-        raise RuntimeError("Completed task left its checkpoint behind")
-    print("PASS segmented pause/resume and matching SHA-256", flush=True)
+    if checkpoint.exists() or partial.exists() or fileIdentity(target) != identity:
+        raise RuntimeError("Expected an in-place rename of the original partial file")
+    print("PASS segmented pause/resume, matching SHA-256 and unchanged file ID", flush=True)
 
     target = folder / "wrong.bin"
     taskId = addTask(client, origin, target, "0" * 64)

@@ -302,6 +302,26 @@ fn seed_partial(record: &mut TaskRecord, payload: &[u8], saved: &[(u64, u64)]) -
 }
 
 #[tokio::test]
+async fn eight_workers_write_once_across_periodic_checkpoints() {
+    let payload = Arc::new(make_payload(20 * 1024 * 1024 + 313));
+    let (addr, server) = start_mock_http_server(
+        payload.clone(), true, None, Arc::new(AtomicBool::new(false)),
+    ).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("target");
+    let mut record = make_test_record(&out, format!("http://{addr}/large"), "large.bin", 8);
+    record.options.sha256 = Some(sha256_hex(&payload));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let done = audited_transfer(record, &tmp.path().join("data"), &writes).await;
+    server.cancel();
+    assert_eq!(done.status, TaskStatus::Completed, "{:?}", done.last_error);
+    assert!(done.checkpoint_generation >= 3, "initial, periodic and final checkpoints");
+    check_intervals(&writes, payload.len() as u64);
+    assert_eq!(std::fs::read(done.output_path()).unwrap(), *payload);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn fallback_200_fills_only_missing_bytes_even_without_an_etag() {
     for mode in [Unstable::LostRange, Unstable::NoValidator] {
         let payload = Arc::new(make_payload(1_024_311));
