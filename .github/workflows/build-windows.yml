@@ -39,7 +39,7 @@ jobs:
   build-windows:
     name: Build Windows x64 Setup
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 25
     outputs:
       version: ${{ steps.version.outputs.version }}
       setup_sha256: ${{ steps.installer.outputs.sha256 }}
@@ -351,6 +351,17 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           .venv/Scripts/python.exe -B scripts/smoke_cli.py --exe "$env:RUNNER_TEMP\rs-portable-check\Ghost-Downloader-RS.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify independent desktop and Agent process lifetimes
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PYTHONUTF8: "1"
+        run: |
+          .venv/Scripts/python.exe -B scripts/smoke_agent_lifetime.py --exe "$env:RUNNER_TEMP\rs-portable-check\Ghost-Downloader-RS.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Setup.exe artifact

@@ -1,0 +1,352 @@
+"""Check packaged Windows Agent routing, host reuse and idle exit on hosted CI."""
+
+import argparse
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+
+HOST_SOURCE = r"""
+use std::{env, process::{self, Command}};
+
+fn main() {
+    // Let the parent attach this process to the test job before spawning a child.
+    let mut ready = [0];
+    std::io::Read::read_exact(&mut std::io::stdin(), &mut ready).unwrap();
+    let mut args = env::args_os().skip(1);
+    let code = Command::new(args.next().expect("missing program"))
+        .args(args)
+        .status()
+        .expect("could not run child")
+        .code()
+        .unwrap_or(1);
+    process::exit(code);
+}
+"""
+
+CLI_WORKER = r"""
+import json
+import subprocess
+import sys
+import tempfile
+
+for line in sys.stdin:
+    args = json.loads(line)
+    # A daemon can inherit a stream. Regular files keep CLI exit independent of EOF.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        out.seek(0)
+        err.seek(0)
+        print(json.dumps([proc.returncode, out.read().decode("utf-8"),
+                          err.read().decode("utf-8", "replace")]), flush=True)
+"""
+
+IDLE_SECONDS = 60
+LIVE_SECONDS = IDLE_SECONDS + 4
+EXIT_LIMIT = IDLE_SECONDS + 8
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    require(seconds > 0, "Smoke test deadline expired")
+    return seconds
+
+
+class JobAccounting(ctypes.Structure):
+    _fields_ = [
+        ("times", ctypes.c_longlong * 4),
+        ("pageFaults", wintypes.DWORD),
+        ("totalProcesses", wintypes.DWORD),
+        ("activeProcesses", wintypes.DWORD),
+        ("terminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class LoopbackHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+class Windows:
+    def __init__(self, stack):
+        import _winapi
+
+        self.api = _winapi
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        def bind(name, result, *args):
+            function = getattr(dll, name)
+            function.restype = result
+            function.argtypes = args
+            return function
+
+        handle = wintypes.HANDLE
+        dword = wintypes.DWORD
+        boolean = wintypes.BOOL
+        createJob = bind("CreateJobObjectW", handle, ctypes.c_void_p, wintypes.LPCWSTR)
+        self.assign = bind("AssignProcessToJobObject", boolean, handle, handle)
+        self.inJob = bind("IsProcessInJob", boolean, handle, handle, ctypes.POINTER(boolean))
+        self.terminate = bind("TerminateJobObject", boolean, handle, wintypes.UINT)
+        self.account = bind("QueryInformationJobObject", boolean, handle, ctypes.c_int,
+                            ctypes.c_void_p, dword, ctypes.c_void_p)
+        self.serverPid = bind("GetNamedPipeServerProcessId", boolean, handle, ctypes.POINTER(dword))
+        self.job = self.checked(createJob(None, None))
+        stack.callback(self.api.CloseHandle, self.job)
+        stack.callback(self.stopJob)
+
+    @staticmethod
+    def checked(result):
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
+    def stopJob(self):
+        self.checked(self.terminate(self.job, 1))
+        deadline = time.monotonic() + 3
+        info = JobAccounting()
+        while True:
+            self.checked(self.account(self.job, 1, ctypes.byref(info), ctypes.sizeof(info), None))
+            if not info.activeProcesses:
+                return
+            remaining(deadline)
+            time.sleep(0.025)
+
+    def addProcess(self, process):
+        # The worker waits for stdin before starting any app process.
+        try:
+            self.checked(self.assign(self.job, int(process._handle)))
+        except OSError:
+            process.kill()
+            process.wait(timeout=3)
+            raise
+
+    def pipePid(self, name):
+        try:
+            # GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, SECURITY_SQOS_PRESENT |
+            # SECURITY_IDENTIFICATION. Close immediately without sending an IPC frame.
+            pipe = self.api.CreateFile(name, 0xC0000000, 0, self.api.NULL, 3, 0x110000, self.api.NULL)
+        except OSError as error:
+            if error.winerror in (2, 231):  # Missing or all instances busy.
+                return None
+            raise
+        try:
+            pid = wintypes.DWORD()
+            self.checked(self.serverPid(pipe, ctypes.byref(pid)))
+            return pid.value
+        finally:
+            self.api.CloseHandle(pipe)
+
+    def openServer(self, name, deadline, stack):
+        while (pid := self.pipePid(name)) is None:
+            time.sleep(min(0.05, remaining(deadline)))
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        process = self.api.OpenProcess(0x101000, False, pid)
+        stack.callback(self.api.CloseHandle, process)
+        member = wintypes.BOOL()
+        self.checked(self.inJob(process, self.job, ctypes.byref(member)))
+        require(member.value, f"Unexpected process {pid} serving {name}")
+        return pid, process
+
+    def hasExited(self, process, seconds=0):
+        result = self.api.WaitForSingleObject(process, max(0, round(seconds * 1000)))
+        require(result in (0, 258), f"Unexpected process wait result: {result}")
+        return result == 0
+
+
+class Client:
+    def __init__(self, windows, stack, exe, env, root, host=None):
+        command = [sys.executable, "-I", "-B", "-X", "utf8", "-c", CLI_WORKER]
+        if host is not None:
+            command.insert(0, host)
+        self.process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        stack.callback(self.process.stdout.close)
+        stack.callback(self.process.stdin.close)
+        windows.addProcess(self.process)
+        if host is not None:
+            self.process.stdin.write("!")
+            self.process.stdin.flush()
+        self.exe = exe
+        self.replies = queue.Queue()
+        threading.Thread(target=self.readReplies, daemon=True).start()
+
+    def readReplies(self):
+        with self.process.stdout as stream:
+            for line in stream:
+                self.replies.put(line)
+        self.replies.put(None)
+
+    def send(self, *args):
+        self.process.stdin.write(json.dumps([str(self.exe), *map(str, args)]) + "\n")
+        self.process.stdin.flush()
+
+    def invoke(self, deadline, *args):
+        self.send(*args)
+        try:
+            line = self.replies.get(timeout=remaining(deadline))
+        except queue.Empty as error:
+            raise RuntimeError(f"CLI timed out: {args}") from error
+        require(line is not None, f"CLI worker exited while handling {args}")
+        code, out, err = json.loads(line)
+        require(code == 0 and len(out.splitlines()) == 1,
+                f"{args}: exit {code}, stdout={out!r}, stderr={err!r}")
+        return json.loads(out)["result"]
+
+    def close(self, deadline):
+        self.process.stdin.close()
+        require(self.process.wait(timeout=remaining(deadline)) == 0, "codex.exe failed to exit")
+
+
+def download(client, deadline, url, folder, name, content, *, cold=False):
+    endpoint = () if cold else ("--no-start",)
+    added, = client.invoke(deadline, "add", url, "-o", folder, "--name", name, *endpoint)
+    taskId = added["taskId"]
+    done, = client.invoke(deadline, "wait", taskId, "--timeout", "12", "--no-start")
+    target = Path(done["outputFolder"]) / done["name"]
+    require(done["taskId"] == taskId and done["status"] == "completed" and not done["error"],
+            f"Unexpected completion: {done}")
+    require(target.samefile(folder / name) and target.read_bytes() == content, f"Wrong output: {target}")
+    return taskId
+
+
+def checkTasks(client, deadline, expected):
+    actual = {task["taskId"] for task in client.invoke(deadline, "tasks", "--no-start")}
+    require(actual == expected, f"Unexpected task IDs: {actual}, expected {expected}")
+
+
+def checkLifetime(exe, root, url, content, started):
+    tag = "AgentSmoke" + uuid.uuid4().hex[:20]
+    desktopPipe = rf"\\.\pipe\GhostDownloaderRS.Ipc.{tag}"
+    agentPipe = desktopPipe + ".Agent"
+    env = dict(os.environ, USERNAME=tag, LOCALAPPDATA=str(root / "local"),
+               APPDATA=str(root / "roaming"), TEMP=str(root), TMP=str(root), TMPDIR=str(root))
+    desktopData = Path(env["LOCALAPPDATA"]) / "GhostDownloaderRS"
+    agentData = desktopData / "Agent"
+    folder = root / "downloads"
+    for path in (agentData, Path(env["APPDATA"]), folder):
+        path.mkdir(parents=True)
+    config = {
+        "schemaVersion": 2, "browser": {"enabled": False}, "autoExitIdle": False,
+        "clipboardSuggestions": False, "notifyComplete": False, "notifyFailure": False,
+        "updateChecks": False, "proxy": {"mode": "direct"}, "downloadFolder": str(folder),
+    }
+    for profile in (desktopData, agentData):
+        (profile / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    setupDeadline = started + 19
+    source = root / "host.rs"
+    host = root / "codex.exe"
+    source.write_text(HOST_SOURCE, encoding="utf-8")
+    subprocess.run(["rustc", source, "-o", host], cwd=root, env=env, check=True,
+                   stdin=subprocess.DEVNULL, timeout=remaining(setupDeadline))
+
+    with ExitStack() as streams, ExitStack() as processes:
+        windows = Windows(processes)
+        launcher = Client(windows, streams, exe, env, root)
+        launcher.send("--silent", "--no-auto-exit", "--no-tray")
+        desktopPid, desktop = windows.openServer(desktopPipe, setupDeadline, processes)
+        ordinary = Client(windows, streams, exe, env, root)
+        desktopId = download(ordinary, setupDeadline, url, folder, "desktop.bin", content)
+        require(windows.pipePid(agentPipe) is None, "Ordinary CLI unexpectedly started Agent")
+
+        first = Client(windows, streams, exe, env, root, host)
+        second = Client(windows, streams, exe, env, root, host)
+        firstId = download(first, setupDeadline, url, folder, "host-one.bin", content, cold=True)
+        agentPid, agent = windows.openServer(agentPipe, setupDeadline, processes)
+        require(agentPid != desktopPid, "Agent and desktop share a process")
+        checkTasks(first, setupDeadline, {firstId})
+        checkTasks(second, setupDeadline, {firstId})
+        secondId = download(second, setupDeadline, url, folder, "host-two.bin", content)
+        require(firstId != secondId, "Agent downloads share a task ID")
+        agentIds = {firstId, secondId}
+        checkTasks(first, setupDeadline, agentIds)
+        checkTasks(second, setupDeadline, agentIds)
+        checkTasks(ordinary, setupDeadline, {desktopId})
+        require(windows.pipePid(agentPipe) == agentPid and windows.pipePid(desktopPipe) == desktopPid,
+                "A backend changed process during CLI reuse")
+        require((desktopData / "tasks" / f"{desktopId}.json").is_file(), "Desktop task was not persisted")
+        require(first.process.poll() is None and second.process.poll() is None,
+                "Both codex.exe hosts must still be alive")
+        print(f"PASS desktop PID {desktopPid}, Agent PID {agentPid}, two hosts and separate queues",
+              flush=True)
+
+        first.close(setupDeadline)
+        require(not windows.hasExited(agent, LIVE_SECONDS),
+                "Agent exited while the second codex.exe host was still alive")
+        require(second.process.poll() is None, "Second codex.exe died during the 64-second barrier")
+        print("PASS Agent survived 64 idle seconds with one registered host", flush=True)
+
+        closing = time.monotonic()
+        second.close(closing + 2)
+        # Allow a small scheduling margin while catching a timer started before host exit.
+        require(not windows.hasExited(agent, max(0, closing + IDLE_SECONDS - 1 - time.monotonic())),
+                "Agent exited early after the last codex.exe host")
+        require(windows.hasExited(agent, remaining(closing + EXIT_LIMIT)),
+                "Agent did not exit within 68 seconds of closing the last host")
+        elapsed = time.monotonic() - closing
+        require(windows.api.GetExitCodeProcess(agent) == 0, "Agent did not exit normally")
+        require(windows.pipePid(agentPipe) is None, "Agent pipe is still accepting connections")
+        require(all((agentData / "tasks" / f"{taskId}.json").is_file() for taskId in agentIds),
+                "Agent tasks were not persisted under GhostDownloaderRS/Agent")
+        require(not windows.hasExited(desktop) and windows.pipePid(desktopPipe) == desktopPid,
+                "Desktop backend did not survive Agent exit")
+        checkTasks(ordinary, started + 152, {desktopId})
+        print(f"PASS Agent exited normally after {elapsed:.1f}s; desktop still serves tasks",
+              flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, required=True)
+    args = parser.parse_args()
+    require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_OS") == "Windows"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and bool(os.environ.get("RUNNER_TEMP")),
+            "Run only on a hosted Windows GitHub Actions runner")
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    expected = temp / "rs-portable-check" / "Ghost-Downloader-RS.exe"
+    exe = args.exe.resolve(strict=True)
+    require(exe == expected and exe.is_file(), f"Expected the extracted executable at {expected}")
+    require(not (exe.parent / ".ghostdl-storage.json").exists(),
+            "Expected an extraction without an activated storage profile")
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=temp, prefix="ghost-agent-") as directory:
+        root = Path(directory)
+        served = root / "origin"
+        served.mkdir()
+        content = bytes(range(256)) * 1024
+        (served / "agent.bin").write_bytes(content)
+        handler = partial(LoopbackHandler, directory=served)
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as origin:
+            server = threading.Thread(target=origin.serve_forever,
+                                      kwargs={"poll_interval": 0.05}, daemon=True)
+            server.start()
+            try:
+                url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
+                checkLifetime(exe, root, url, content, started)
+            finally:
+                origin.shutdown()
+                server.join(timeout=1)
+
+
+if __name__ == "__main__":
+    main()

@@ -155,7 +155,7 @@ def main():
     otherData = root / "other data"
     oldData.mkdir()
     otherData.mkdir()
-    old = other = None
+    old = other = agent = None
     otherPipe = rf"\\.\pipe\GhostDownloaderRS.UpgradeSmoke.{uuid.uuid4().hex}"
     user = os.environ.get("USERNAME", os.environ.get("USER", "user"))
     tag = "".join(c if c.isascii() and c.isalnum() else "_" for c in user)[:32] or "user"
@@ -207,7 +207,18 @@ def main():
             require((install / name).read_bytes() == content, f"user file changed: {name}")
 
         (install / "app" / "assets" / "logo.ico").unlink()
+        if args.old_version == "0.2.3":
+            old = subprocess.Popen([str(install / EXE), "--silent", "--no-tray", "--no-auto-exit",
+                                    "--data-dir", str(oldData)])
+            waitPipe(defaultPipe, old)
+            agent = subprocess.Popen([str(install / EXE), "--agent-daemon"],
+                                     env=dict(os.environ, LOCALAPPDATA=str(root / "agent-local")))
+            waitPipe(defaultPipe + ".Agent", agent)
         runInstaller(setup, "/S")
+        if agent is not None:
+            require(agent.wait(timeout=10) == 0 and old.wait(timeout=10) == 0,
+                    "repair did not shut both daemons down gracefully")
+            print("PASS repair gracefully closed both installed desktop and Agent processes", flush=True)
         require(other.poll() is None, "reinstall stopped the unrelated daemon")
         checkPayload(stage, install)
         checkRegistration(install, args.version)
@@ -223,6 +234,7 @@ def main():
               "repair and uninstall retained user files", flush=True)
     finally:
         for process, executable, pipe, data in ((old, install / EXE, defaultPipe, oldData),
+                                                 (agent, install / EXE, defaultPipe + ".Agent", root / "agent-local"),
                                                  (other, stage / EXE, otherPipe, otherData)):
             if process is not None and process.poll() is None:
                 try:
