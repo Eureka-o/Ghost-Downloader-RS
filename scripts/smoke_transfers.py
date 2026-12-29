@@ -53,12 +53,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path not in ("/resume.bin", "/wrong.bin", "/fallback.bin", "/agent.bin",
-                             "/agent.bin?case=cli&part=1", "/archive.zip"):
+                             "/agent.bin?case=cli&part=1", "/expired.bin", "/archive.zip"):
             self.send_error(404)
             return
         origin = self.server
         content = origin.zipContent if self.path == "/archive.zip" else origin.content
         header = self.headers.get("Range")
+        if self.path == "/expired.bin" and header != "bytes=1-1":
+            self.send_error(410)
+            return
         start, end = 0, len(content) - 1
         if header:
             match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)

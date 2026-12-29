@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import tempfile
 import threading
@@ -18,6 +19,34 @@ from smoke_transfers import Origin, fileIdentity
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def measureCli(invoke, origin, folder):
+    """Separate submission, publication and the first successful wait response."""
+    samples = []
+    url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for index in range(3):
+            target = folder / f"timing-{index}.bin"
+            before = len(origin.snapshot())
+            start = time.perf_counter()
+            item, = invoke("add", url, "-o", folder, "--name", target.name, "--no-start")
+            submitted = time.perf_counter()
+            waiter = worker.submit(invoke, "wait", item["taskId"], "--timeout", "15", "--no-start")
+            while not target.exists() and not waiter.done():
+                time.sleep(0.002)
+            visible = time.perf_counter()
+            done, = waiter.result()
+            finished = time.perf_counter()
+            require(done["status"] == "completed" and target.read_bytes() == origin.content,
+                    "CLI timing sample did not produce the expected file")
+            requests = origin.snapshot()[before:]
+            probes = sum(startByte == endByte for _, _, startByte, endByte, _ in requests)
+            samples.append(((submitted - start) * 1000, (visible - start) * 1000,
+                            (finished - start) * 1000, (finished - visible) * 1000, probes))
+    values = [median(column) for column in zip(*samples)]
+    print("CLI timing (8 MiB loopback, warm, median of 3): add %.1f ms, file seen %.1f ms, "
+          "wait returned %.1f ms, wait lag %.1f ms, %d single-byte probes" % tuple(values), flush=True)
 
 
 def checkCli(exe, root, origin):
@@ -132,6 +161,12 @@ def checkCli(exe, root, origin):
         require(not (folder / "missing.bin").exists(), "404 published a file")
         print("PASS CLI mixed batch returns exit 1 with usable task ID and separate HTTP 404 error", flush=True)
 
+        item, = invoke("add", base + "/expired.bin", "-o", folder, "--no-start")
+        failed, = invoke("wait", item["taskId"], "--timeout", "15", "--no-start", code=1)
+        require(failed["status"] == "failed" and failed["error"]["code"] == "downloadFailed"
+                and not (folder / "expired.bin").exists(), f"Bad transfer reported success: {failed}")
+        print("PASS CLI link expires after submission, wait returns failure without publishing", flush=True)
+
         archive = base + "/archive.zip"
         info = invoke("probe", archive, "--archive", "--no-start")
         name = "nested/selected.txt"
@@ -142,6 +177,7 @@ def checkCli(exe, root, origin):
                 and (folder / name).read_bytes() == origin.zipFiles[name]
                 and not (folder / "nested/unselected.txt").exists(), "Incorrect ZIP output")
         print("PASS CLI probe and selective ZIP download", flush=True)
+        measureCli(invoke, origin, folder)
     finally:
         origin.resume.set()
         subprocess.run([exe, "--shutdown"], env=env, stdin=subprocess.DEVNULL, timeout=10, check=True)
