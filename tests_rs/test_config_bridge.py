@@ -227,6 +227,7 @@ def test_config_bridge_parity_fields_and_preserves_unknown_keys(qapp):
 
 def test_config_bridge_lowering_max_workers_clamps_initial_workers(qapp):
     assert cfg.preBlockNum.defaultValue == 8
+    assert cfg.maxReassignSize.defaultValue == 512
     ipc = FakeConfigIpc()
     bridge = ConfigBridge(ipc, cfg)
     bridge.applyRemote(defaultAppConfig(initialWorkers=8, maxWorkers=16, maxGlobalWorkers=32), 1)

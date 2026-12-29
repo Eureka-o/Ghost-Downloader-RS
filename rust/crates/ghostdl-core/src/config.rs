@@ -574,7 +574,7 @@ fn default_max_global_workers() -> u16 {
     32
 }
 fn default_min_segment_bytes() -> u64 {
-    2 * 1024 * 1024
+    512 * 1024
 }
 
 #[cfg(test)]
@@ -604,6 +604,7 @@ mod tests {
         assert_eq!(value["browser"]["pairToken"], "");
         assert_eq!(cfg.browser.should_draft_taken_download, false);
         assert_eq!(cfg.initial_workers, 8);
+        assert_eq!(cfg.min_segment_bytes, 512 * 1024);
         let parsed: AppConfig = serde_json::from_str("{}").unwrap();
         assert!(!parsed.browser.should_draft_taken_download);
         let mut lowered = AppConfig {

@@ -260,7 +260,7 @@ class Config(QConfig):
     shouldPreserveLastModified = ConfigItem("GeneralDownload", "PreserveLastModified", False, BoolValidator())
     shouldDeleteFilesOnRemove = ConfigItem("GeneralDownload", "DeleteFilesOnRemove", False, BoolValidator())
     maxReassignSize = RangeConfigItem(
-        "GeneralDownload", "MaxReassignSize", 2048, RangeValidator(64, 102400)
+        "GeneralDownload", "MaxReassignSize", 512, RangeValidator(64, 102400)
     )
 
     # 分类
