@@ -43,7 +43,7 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 - **Settings** include tray icon visibility, browser wake association, notifications, clipboard suggestions, User/Portable storage migration and Aria2 RPC configuration.
 - **Desktop auto-exit.** Closing the window in background mode lets active downloads finish. Choose the idle delay in Settings → Application → Background auto-exit (`后台自动退出`). The default is 15 seconds. Reopening the window or starting work cancels the countdown.
 - **Browser downloads.** New profiles ask for confirmation by default. Magnet and eD2k links from the extension always go through desktop confirmation and the existing peer permissions. HTTP(S) CLI downloads still start with `add`.
-- **Download completion.** The CLI and task summaries reserve 100% for completed files. Windows shortens long file names while preserving common compound extensions. For HLS child requests denied with HTTP 401 or 403, RS can retry once with missing query parameters from the same-origin parent playlist.
+- **Download completion.** The CLI and task summaries reserve 100% for completed files. Windows shortens long file names while preserving common compound extensions. For HLS child requests denied with HTTP 401 or 403, RS can retry once with missing public parameters such as `download` and `raw` from a same-origin parent playlist. The media gateway still rejects credentials and signed URLs.
 - **Windows x64 NSIS installer**: `scripts/Ghost-Downloader-RS.nsi` installs to `%LOCALAPPDATA%\Programs\Ghost Downloader RS` with default-enabled protocol wake registration, optional `/PORTABLE` extraction, and safe association rollback on uninstall.
 
 ## Install on Windows
