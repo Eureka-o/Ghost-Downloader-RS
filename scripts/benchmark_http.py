@@ -40,7 +40,7 @@ def serve(control, case):
     size, cap, ranges = CASES[case]
     content = memoryview(payload(size * MIB))
     lock = threading.Lock()
-    stats = {"first": None, "active": 0, "peak": 0, "requests": 0}
+    stats = {"first": None, "last": None, "active": 0, "peak": 0, "requests": 0}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -89,6 +89,7 @@ def serve(control, case):
             finally:
                 if counted:
                     with lock:
+                        stats["last"] = time.perf_counter()
                         stats["active"] -= 1
 
     class Origin(ThreadingHTTPServer):
@@ -251,6 +252,7 @@ def measure(case, engine, runner, executables, settings):
             raise RuntimeError(f"Payload mismatch {case}/{engine}")
         duration = end - stats["first"]
         return dict(case=case, engine=engine, seconds=end - started, transferSeconds=duration,
+                    setupSeconds=stats["first"] - started, tailSeconds=end - stats["last"],
                     mibPerSecond=size / duration, peak=stats["peak"], requests=stats["requests"],
                     sha256=actual)
 
@@ -272,9 +274,8 @@ def main():
     print("Official HTTP engine", HttpTaskStep.__module__, cfg.preBlockNum.value,
           cfg.maxReassignSize.value, "KiB", flush=True)
     common = {"initialWorkers": 8, "minSegmentBytes": 2 * MIB}
-    settings = {"previous": common, "candidate": common, "fixed8": {**common, "autoSpeedup": False},
-                "smallBlocks": {**common, "minSegmentBytes": MIB // 2}}
-    executables = {name: args.candidate.resolve() if name == "candidate" else args.baseline.resolve()
+    settings = {"previous": common, "candidate": common, "defaults": {"autoSpeedup": True}}
+    executables = {name: args.baseline.resolve() if name == "previous" else args.candidate.resolve()
                    for name in settings}
     results = []
     summary = ["### HTTP loopback (median, SHA-256 verified)",
@@ -284,7 +285,7 @@ def main():
         for case in CASES:
             engines = ["upstream", "previous", "candidate"]
             if case in ("short", "capped"):
-                engines += ["fixed8", "smallBlocks"]
+                engines.append("defaults")
             for i in range(args.rounds):
                 for name in engines[i:] + engines[:i]:
                     entry = measure(case, name, runner, executables, settings)

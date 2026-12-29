@@ -29,7 +29,9 @@ use tokio_util::sync::CancellationToken;
 
 const LEASE_CHUNK_BYTES: usize = 64 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
-const CHECKPOINT_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
+// Limit synchronous data + metadata flushes on fast links. The time limit
+// and explicit pause/failure/completion barriers still apply independently.
+const CHECKPOINT_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_GHD_SEGMENTS: usize = 512;
 const MAX_WORKER_RETRIES: u32 = 5;
@@ -1283,7 +1285,9 @@ async fn run_ranged_transfer(
                             bytes_since_ckpt = bytes_since_ckpt.saturating_add(n);
                             dirty = true;
                         }
-                        if !draining && bytes_since_ckpt >= CHECKPOINT_BYTES_THRESHOLD {
+                        if !draining && bytes_since_ckpt >= CHECKPOINT_BYTES_THRESHOLD
+                            && slots.iter().any(|slot| !slot.state.is_done())
+                        {
                             if let Err(error) = write_checkpoint(ctx, &writer, &slots).await {
                                 pending_failure.get_or_insert(error);
                                 draining = true;
