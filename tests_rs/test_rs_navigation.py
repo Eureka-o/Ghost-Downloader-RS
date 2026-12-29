@@ -7,12 +7,11 @@ from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QResource, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtTest import QTest
 from qfluentwidgets import Theme, qconfig, setTheme
 
 from app.config.cfg import cfg
-from app.config.paths import EXECUTABLE_DIR
 from app.rs_bridge import (
     ConfigBridge, RsAria2Stub, RsBrowserService, RsCategoryService,
     RsFeatureService, RsSpeedMeter, RsTaskService,
@@ -20,6 +19,7 @@ from app.rs_bridge import (
 from app.rs_bridge.collection_page import RsCollectionPage
 from app.rs_bridge.tools_page import RsToolsPage
 from app.services.coroutine_runner import CoroutineRunner
+from app.startup import loadResources
 from app.view.dialogs.task_drawer import RsTransferCard
 from app.view.windows.main_window import MainWindow
 
@@ -81,8 +81,7 @@ def capture(widget, name):
 def test_navigation_and_preview(qapp, qtTrap, theme):
     previousTheme = qconfig.theme
     previousThemeMode = cfg.themeMode.value
-    resource = str(EXECUTABLE_DIR / "app" / "assets" / "resources.rcc")
-    registered = QResource.registerResource(resource)
+    loadResources(qapp)
     runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
     runner.start()
     win = drawer = config = None
@@ -169,5 +168,3 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         runner.stop()
         setTheme(previousTheme, save=False)
         cfg.set(cfg.themeMode, previousThemeMode, save=False)
-        if registered:
-            QResource.unregisterResource(resource)
