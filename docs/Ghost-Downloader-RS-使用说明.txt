@@ -37,6 +37,24 @@ Windows x64 · 支持 Windows 10 或 11
 • 内置 GitHub 21 个镜像与 Hugging Face 镜像加速，访问令牌通过 Windows DPAPI 加密存储，不写入明文配置文件。
 • 包含敏感请求头或查询参数的任务及草稿受 Windows 当前账户保护，切换账户或设备后可能无法恢复。
 
+命令行下载
+
+• 在安装目录中打开 PowerShell 7。运行 .\Ghost-Downloader-RS.exe help 可查看命令。脚本或 Agent 下载普通 HTTP/HTTPS 文件时，可按以下步骤操作。
+• 提交任务时用 add，指定 --folder 保存目录和 --conflict keep。后台未启动时程序会尝试自动启动。附加 --no-start 后只连接已有后台。--data-dir 指的是后台数据目录。
+• 保存 add 返回的 result 中的 taskId，再用 wait 任务编号 --timeout 600 等待。退出码为 0 且状态为 completed 后，使用返回的 outputFolder 和 name 组合实际路径。重名时会保留原文件，新文件名可能改变。
+• 收到 waitTimeout 时，下载仍可能进行。可用 task 任务编号查询，或对同一编号再次 wait。批量提交返回非零退出码时，按 inputIndex 逐项核对结果，避免重新提交已获得编号的任务。
+
+以下示例假设已将下载链接和保存目录分别赋给 $url 和 $folder，且当前目录是程序安装目录。
+
+$exe = ".\Ghost-Downloader-RS.exe"
+$added = & $exe add $url --folder $folder --conflict keep | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$added.result[0].taskId) { throw "提交失败，请检查返回结果" }
+$taskId = $added.result[0].taskId
+$done = & $exe wait $taskId --timeout 600 --no-start | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "请先核对任务 $taskId" }
+$file = Join-Path $done.result[0].outputFolder $done.result[0].name
+Get-Item -LiteralPath $file -ErrorAction Stop
+
 选择下载、媒体和工具
 
 • 左侧默认显示“下载任务”“新建任务”和“功能市场”，底部是“设置”。从“功能市场”打开“选择下载”“媒体下载”或“下载工具”。这里列出 RS 已有功能。

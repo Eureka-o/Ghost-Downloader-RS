@@ -43,19 +43,24 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 
 ## Command line
 
-The Windows executable supports `version`, `add` and `wait`. Given a running daemon, an HTTP(S) URL in `$url` and a destination in `$folder`, a client can submit a download and wait for its task ID.
+The Windows executable accepts terminal commands directly. Run `Ghost-Downloader-RS.exe help` to list them. For one HTTP(S) URL in `$url` and a destination in `$folder`, use the following PowerShell 7 example. The first command can start the background service. Add `--no-start` to `add` if the client must use an existing service.
 
 ```powershell
 $exe = ".\Ghost-Downloader-RS.exe"
-$added = & $exe add $url --folder $folder --conflict keep --no-start | ConvertFrom-Json
+$added = & $exe add $url --folder $folder --conflict keep | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or !$added.result[0].taskId) { throw "Could not add download" }
-$done = & $exe wait $added.result[0].taskId --timeout 600 --no-start | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "Download incomplete" }
+$taskId = $added.result[0].taskId
+$done = & $exe wait $taskId --timeout 600 --no-start | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "Check task $taskId before retrying" }
 $file = Join-Path $done.result[0].outputFolder $done.result[0].name
 Get-Item -LiteralPath $file -ErrorAction Stop
 ```
 
-Read the resulting file name from the completed task because conflict handling can change it. Verify a publisher-provided digest when available.
+`add` confirms submission. Persist the task ID and use `wait` to confirm completion. Read the final path from the completed task because `--conflict keep` can change the file name. Verify a publisher-provided digest when available.
+
+- `waitTimeout` ends the wait and leaves the download running. Check `task ID` or repeat `wait ID` before considering a new submission.
+- For a batch, exit code 1 can include both successful submissions and errors. Match `result` entries by `inputIndex` and retain all returned task IDs. Invalid command arguments return exit code 2.
+- Use `--folder` for downloaded files. `--data-dir` selects service state. Avoid custom pipe names when sharing the desktop queue.
 
 ## Development & Verification
 
