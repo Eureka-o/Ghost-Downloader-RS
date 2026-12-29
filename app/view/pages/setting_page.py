@@ -160,6 +160,8 @@ class SettingPage(QWidget):
             self._initSoftwareGroup,
             self._initAboutGroup,
         ]
+        if self._isRemote:
+            steps.insert(1, self._initPeerGroup)
         for pack in self._featureService.packs:
             if pack.config:
                 steps.append(lambda p=pack: self._initPackGroup(p))
@@ -282,6 +284,24 @@ class SettingPage(QWidget):
         networkCards.append(HeadersPresetSettingCard())
         self.networkGroup.addSettingCards(networkCards)
         self.addSettingGroup(self.networkGroup)
+
+    def _initPeerGroup(self) -> None:
+        self.peerGroup = CollapsibleSettingCardGroup(self.tr("点对点下载"), "peerDownloads", self.container)
+        self.peerGroup.addSettingCards([
+            SwitchSettingCard(FluentIcon.CONNECT, self.tr("启用 BitTorrent"),
+                              self.tr("允许连接对等节点并上传数据；下载工具可在“下载工具”页面管理。"),
+                              cfg.torrentEnabled),
+            SwitchSettingCard(FluentIcon.CONNECT, self.tr("启用 eD2k"),
+                              self.tr("允许使用 eD2k 下载；还需分别允许上传和接收入站连接。"),
+                              cfg.ed2kEnabled),
+            SwitchSettingCard(FluentIcon.CONNECT, self.tr("允许 eD2k 上传"),
+                              self.tr("允许向其他节点上传数据，可能消耗网络流量。"),
+                              cfg.ed2kAllowUpload),
+            SwitchSettingCard(FluentIcon.CONNECT, self.tr("允许 eD2k 入站连接"),
+                              self.tr("允许其他节点连接本机；可能需要开放监听端口。"),
+                              cfg.ed2kAllowIncoming),
+        ])
+        self.addSettingGroup(self.peerGroup)
 
     def _initBrowserGroup(self) -> None:
         self.browserGroup = CollapsibleSettingCardGroup(self.tr("浏览器扩展"), "browser", self.container)

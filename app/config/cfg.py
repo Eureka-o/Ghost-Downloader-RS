@@ -337,6 +337,10 @@ class Config(QConfig):
     hasCompletedOobe = ConfigItem("Software", "HasCompletedOobe", True, BoolValidator())
 
     # Ghost-Downloader-RS bridge items (memory-only; daemon owns persistence)
+    torrentEnabled = ConfigItem("PeerDownloads", "TorrentEnabled", False, BoolValidator())
+    ed2kEnabled = ConfigItem("PeerDownloads", "Ed2kEnabled", False, BoolValidator())
+    ed2kAllowUpload = ConfigItem("PeerDownloads", "Ed2kAllowUpload", False, BoolValidator())
+    ed2kAllowIncoming = ConfigItem("PeerDownloads", "Ed2kAllowIncoming", False, BoolValidator())
     maxWorkers = RangeConfigItem("GeneralDownload", "MaxWorkers", 16, RangeValidator(1, 64))
     maxGlobalWorkers = RangeConfigItem("GeneralDownload", "MaxGlobalWorkers", 32, RangeValidator(1, 128))
     githubEnabled = ConfigItem("GitHub", "Enabled", True, BoolValidator())

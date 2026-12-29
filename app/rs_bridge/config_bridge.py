@@ -189,6 +189,7 @@ class ConfigBridge(QObject):
         self._configRevision = 0
         self._lastRemoteConfig: dict[str, Any] = {}
         self._pendingPatch: dict[str, Any] = {}
+        self._sentPatch: dict[str, Any] = {}
         self._saveInFlight = False
         self._hfHasToken = False
         self._needsResync = False
@@ -207,6 +208,12 @@ class ConfigBridge(QObject):
     @property
     def hfHasToken(self) -> bool:
         return self._hfHasToken
+
+    def torrentOptions(self) -> dict[str, Any]:
+        options = self._lastRemoteConfig.get("torrent")
+        result = copy.deepcopy(options) if isinstance(options, dict) else {}
+        result.pop("files", None)
+        return result
 
     def _bindLocalSignals(self) -> None:
         c = self._cfg
@@ -240,6 +247,10 @@ class ConfigBridge(QObject):
             ("hfMirror", c.hfMirror),
             ("hfCustomMirror", c.hfCustomMirror),
             ("hfAllowTokenOnMirror", c.hfAllowTokenOnMirror),
+            ("torrentEnabled", c.torrentEnabled),
+            ("ed2kEnabled", c.ed2kEnabled),
+            ("ed2kAllowUpload", c.ed2kAllowUpload),
+            ("ed2kAllowIncoming", c.ed2kAllowIncoming),
             ("isCategoryEnabled", c.isCategoryEnabled),
             ("categoryRules", c.categoryRules),
             ("shouldPreserveLastModified", c.shouldPreserveLastModified),
@@ -271,6 +282,14 @@ class ConfigBridge(QObject):
         self._applyingRemote = True
         try:
             c = self._cfg
+            for field, path in (
+                ("torrentEnabled", ("torrentEnabled",)),
+                ("ed2kEnabled", ("ed2k", "enabled")),
+                ("ed2kAllowUpload", ("ed2k", "allowUpload")),
+                ("ed2kAllowIncoming", ("ed2k", "allowIncoming")),
+            ):
+                value = self._pendingPatch.get(field, self._sentPatch.get(field, _getNested(config, path, False)))
+                c.set(getattr(c, field), value if isinstance(value, bool) else False, save=False)
             if "downloadFolder" in config and config["downloadFolder"]:
                 c.set(c.downloadFolder, str(config["downloadFolder"]), save=False)
             if "maxActiveTasks" in config:
@@ -491,6 +510,12 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("huggingface", "customMirror"), text or None)
             elif field == "hfAllowTokenOnMirror":
                 _setNested(merged, ("huggingface", "allowTokenOnMirror"), bool(value))
+            elif field == "torrentEnabled":
+                merged["torrentEnabled"] = bool(value)
+            elif field in ("ed2kEnabled", "ed2kAllowUpload", "ed2kAllowIncoming"):
+                key = {"ed2kEnabled": "enabled", "ed2kAllowUpload": "allowUpload",
+                       "ed2kAllowIncoming": "allowIncoming"}[field]
+                _setNested(merged, ("ed2k", key), bool(value))
             elif field == "isCategoryEnabled":
                 _setNested(merged, ("categories", "enabled"), bool(value))
             elif field == "categoryRules":
@@ -526,6 +551,7 @@ class ConfigBridge(QObject):
         self._debounceTimer.stop()
         sentPatch = dict(self._pendingPatch)
         self._pendingPatch.clear()
+        self._sentPatch = sentPatch
         merged = self._buildMergedConfig(sentPatch)
         expectedRev = self._configRevision
         self._saveInFlight = True
@@ -547,6 +573,7 @@ class ConfigBridge(QObject):
         future: concurrent.futures.Future[Any],
     ) -> None:
         self._saveInFlight = False
+        self._sentPatch = {}
         exc = future.exception()
         if exc is None:
             if self._configRevision == expectedRev:
