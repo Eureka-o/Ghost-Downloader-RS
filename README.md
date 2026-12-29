@@ -110,6 +110,7 @@ Use the default auto policy for several downloads. On the final wait add
 | [Claude Code](https://code.claude.com/docs/en/memory) | `~/.claude/CLAUDE.md` |
 | [Gemini CLI](https://geminicli.com/docs/cli/gemini-md/) and [Antigravity](https://antigravity.google/docs/rules/) | `~/.gemini/GEMINI.md` |
 | [OpenCode](https://opencode.ai/docs/instructions/) | `~/.config/opencode/AGENTS.md` |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/context/agent-instructions/README.md) | `~/.dsh/AGENTS.md` or `$DSH_HOME/AGENTS.md` when configured |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | `~/.copilot/copilot-instructions.md` |
 
 For a single project, use the instruction file your client reads in that repository. To verify adoption, ask for a small file you can download and check that the agent reports an RS task ID and the saved path. Process detection only routes calls that reach RS. For enforced use, configure the host's download tool to call the CLI. A remote agent needs access to a Windows runner with RS installed.

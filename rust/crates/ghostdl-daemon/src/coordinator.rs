@@ -78,12 +78,33 @@ enum UiLaunchState {
     },
     Connected {
         child: Option<std::process::Child>,
+        first_live_route: u64,
     },
     Closing {
         child: Option<std::process::Child>,
         started_at: Instant,
         relaunch_after_close: bool,
     },
+}
+
+impl UiLaunchState {
+    fn disconnected(self, pending: &[PendingRoute]) -> Self {
+        let Self::Connected { mut child, first_live_route } = self else {
+            return self;
+        };
+        // Qt stops handling routes while it flushes settings, before IPC closes.
+        // Retry only requests sent during this connection. Replaying the initial
+        // snapshot on every disconnect would restart a crashing UI indefinitely.
+        let relaunch_after_close = pending.iter().any(|request| {
+            request.route_id >= first_live_route
+                && matches!(request.route, UiRoute::Main | UiRoute::Settings | UiRoute::NewTask | UiRoute::Draft(_))
+        });
+        if relaunch_after_close || child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+            Self::Closing { child, started_at: Instant::now(), relaunch_after_close }
+        } else {
+            Self::Absent
+        }
+    }
 }
 
 struct TaskEntry {
@@ -850,8 +871,8 @@ impl DaemonCoordinator {
                     return;
                 }
             }
-            UiLaunchState::Connected { child } => {
-                self.ui_launch_state = UiLaunchState::Connected { child };
+            connected @ UiLaunchState::Connected { .. } => {
+                self.ui_launch_state = connected;
                 return;
             }
             UiLaunchState::Absent => {}
@@ -886,14 +907,14 @@ impl DaemonCoordinator {
                 }
                 Err(_) => UiLaunchState::Absent,
             },
-            UiLaunchState::Connected { mut child } => {
+            UiLaunchState::Connected { mut child, first_live_route } => {
                 if child
                     .as_mut()
                     .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
                 {
                     child = None;
                 }
-                UiLaunchState::Connected { child }
+                UiLaunchState::Connected { child, first_live_route }
             }
             UiLaunchState::Closing {
                 mut child,
@@ -990,7 +1011,7 @@ impl DaemonCoordinator {
     }
 
     fn open_urls(&mut self, urls: Vec<String>) -> Result<(), String> {
-        let mut first_draft_id: Option<DraftId> = None;
+        let mut draft_ids = Vec::new();
         let mut first_error = None;
         for raw in urls {
             use crate::associations::{AssociationKind,validate_invocation};
@@ -1012,16 +1033,18 @@ impl DaemonCoordinator {
             }
             match self.save_link_draft(trimmed, name, "cli") {
                 Ok((draft_id, _)) => {
-                    first_draft_id.get_or_insert(draft_id);
+                    draft_ids.push(draft_id);
                 }
                 Err(err) => {
                     first_error.get_or_insert(err);
                 }
             }
         }
-        if let Some(first_id) = first_draft_id {
+        if !draft_ids.is_empty() {
             self.broadcast_drafts();
-            self.ensure_ui(UiRoute::Draft(first_id));
+            for id in draft_ids {
+                self.ensure_ui(UiRoute::Draft(id));
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -1723,8 +1746,14 @@ impl DaemonCoordinator {
 
     fn handle_ipc_command(&mut self, cmd: IpcCommand) {
         match cmd {
-            IpcCommand::LauncherConnected { conn_id } => {
+            IpcCommand::LauncherConnected { conn_id, ready } => {
+                if self.shutting_down_sent || self.shutdown_token.is_cancelled() {
+                    return;
+                }
                 self.launchers.insert(conn_id);
+                if ready.send(()).is_err() {
+                    self.launchers.remove(&conn_id);
+                }
             }
             IpcCommand::AgentConnected { conn_id, owner, host, keep_alive, submitting, reply } => {
                 let now = Instant::now();
@@ -1752,11 +1781,14 @@ impl DaemonCoordinator {
                 let prev = std::mem::replace(&mut self.ui_launch_state, UiLaunchState::Absent);
                 let child = match prev {
                     UiLaunchState::Starting { child } => Some(child),
-                    UiLaunchState::Connected { child } => child,
+                    UiLaunchState::Connected { child, .. } => child,
                     UiLaunchState::Closing { child, .. } => child,
                     UiLaunchState::Absent => None,
                 };
-                self.ui_launch_state = UiLaunchState::Connected { child };
+                self.ui_launch_state = UiLaunchState::Connected {
+                    child,
+                    first_live_route: self.next_route_id,
+                };
                 self.update_idle_state();
                 let _ = reply.send((self.cur_state_rev(), self.build_app_state()));
             }
@@ -1766,23 +1798,7 @@ impl DaemonCoordinator {
                 if !self.ui_clients.has_ui() {
                     if let Some((_,token))=self.hash_job.take(){token.cancel();}
                     let prev = std::mem::replace(&mut self.ui_launch_state, UiLaunchState::Absent);
-                    self.ui_launch_state = match prev {
-                        UiLaunchState::Connected { mut child } => {
-                            if child
-                                .as_mut()
-                                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-                            {
-                                UiLaunchState::Closing {
-                                    child,
-                                    started_at: Instant::now(),
-                                    relaunch_after_close: false,
-                                }
-                            } else {
-                                UiLaunchState::Absent
-                            }
-                        }
-                        other => other,
-                    };
+                    self.ui_launch_state = prev.disconnected(&self.pending_routes);
                 }
             }
             IpcCommand::Request { conn_id, command, reply } => {
@@ -3133,6 +3149,18 @@ fn browser_manifest_suffix(filename: &str) -> Option<&str> {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn reopen_while_closing_retries_unhandled_routes_once() {
+        let connected = |first_live_route| UiLaunchState::Connected { child: None, first_live_route };
+        for route in [UiRoute::Main, UiRoute::Settings, UiRoute::NewTask, UiRoute::Draft("d".into())] {
+            let pending = [PendingRoute { route_id: 12, route }];
+            assert!(matches!(connected(12).disconnected(&pending),
+                UiLaunchState::Closing { relaunch_after_close: true, .. }));
+            assert!(matches!(connected(13).disconnected(&pending), UiLaunchState::Absent));
+        }
+        assert!(matches!(connected(12).disconnected(&[]), UiLaunchState::Absent));
+    }
 
     #[test]
     fn browser_export_uses_one_output_suffix_after_renaming_a_playlist() {

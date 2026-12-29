@@ -315,6 +315,11 @@ async fn category_tri_state_confirm_draft_and_set_category(){
     ];
     assert!(matches!(send(&mut pipe,20,IpcClientMsg::OpenUrls{urls}).await,IpcServerMsg::Ack));
     let IpcServerMsg::State(state)=send(&mut pipe,21,IpcClientMsg::GetState).await else{panic!()};
+    assert_eq!(state.drafts.len(), 3);
+    for draft in &state.drafts {
+        assert!(state.pending_routes.iter().any(|pending|
+            pending.route == ghostdl_core::ipc::UiRoute::Draft(draft.draft_id.clone())));
+    }
     let draft_for=|file:&str|state.drafts.iter().find(|d|d.suggested_name==file).unwrap().draft_id.clone();
     let d_audio=draft_for("track.mp3");
     let d_uncat=draft_for("song.mp3");
@@ -339,6 +344,7 @@ async fn category_tri_state_confirm_draft_and_set_category(){
     let IpcServerMsg::Created{task_id:t_auto,drafted:false,..}=send(&mut pipe,25,confirm(d_auto,"podcast.mp3",None)).await else{panic!()};
 
     let IpcServerMsg::State(state)=send(&mut pipe,26,IpcClientMsg::GetState).await else{panic!()};
+    assert!(state.drafts.is_empty() && state.pending_routes.is_empty());
     let find=|id:&str|state.tasks.iter().find(|t|t.task_id==id).unwrap();
     assert_eq!(find(&t_audio).category_id.as_deref(),Some("cat_audio"));
     assert_eq!(find(&t_uncat).category_id,None);

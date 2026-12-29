@@ -67,6 +67,9 @@ class RsAppSession(QObject):
         self._standaloneDraft = None
         self._pairDialog = None
         self._queuedDraftIds: collections.deque[str] = collections.deque()
+        self._draftQueueTimer = QTimer(self, singleShot=True)
+        self._draftQueueTimer.timeout.connect(self._presentQueuedDrafts)
+        self._routeReceipts: list[concurrent.futures.Future[Any]] = []
         self._exiting = False
 
         self._ipc.stateReceived.connect(self._onStateReceived)
@@ -106,6 +109,8 @@ class RsAppSession(QObject):
             )
             win.setupPacks()
             QShortcut(QKeySequence.StandardKey.New, win).activated.connect(lambda: win.addUrls([]))
+        win._draft.itemsChanged.connect(self._scheduleQueuedDrafts, owner=win)
+        win._draft.itemsCleared.connect(self._scheduleQueuedDrafts, owner=win)
         win.destroyed.connect(self._onWindowDestroyed)
         self._window = win
         return win
@@ -216,7 +221,10 @@ class RsAppSession(QObject):
             win.showSettings()
         elif kind == "new_task":
             win = self._showMainWindow(activate=True)
+            # The modal draft editor can run its own event loop.
+            self._acknowledgeRoute(routeId)
             win.addUrls([])
+            return
         elif kind == "draft" and targetId:
             if self._presentDraft(str(targetId)):
                 # Keep the route recoverable until ConfirmDraft or DismissDraft removes it.
@@ -228,9 +236,14 @@ class RsAppSession(QObject):
         else:
             self._showMainWindow(activate=True)
 
-        if routeId is not None:
-            cmd, data = cmdRouteHandled(int(routeId))
-            self._ipc.request(cmd, data)
+        self._acknowledgeRoute(routeId)
+
+    def _acknowledgeRoute(self, routeId: int | None) -> None:
+        if routeId is None:
+            return
+        cmd, data = cmdRouteHandled(int(routeId))
+        self._routeReceipts = [receipt for receipt in self._routeReceipts if not receipt.done()]
+        self._routeReceipts.append(self._ipc.request(cmd, data))
 
     def _useClipboardLink(self) -> None:
         cmd, data = cmdUseClipboard()
@@ -273,6 +286,8 @@ class RsAppSession(QObject):
         dialog = TaskDraftDialog(draft, self._featureService, self._categoryService,
                                  parent=self._standaloneHost, isRemote=True)
         dialog.finished.connect(lambda *_: QTimer.singleShot(0, self, self._onStandaloneDraftClosed))
+        draft.itemsChanged.connect(self._scheduleQueuedDrafts, owner=dialog)
+        draft.itemsCleared.connect(self._scheduleQueuedDrafts, owner=dialog)
         self._standaloneDraft = draft
         self._standaloneDraftDialog = dialog
         return dialog
@@ -282,36 +297,49 @@ class RsAppSession(QObject):
         if rawDraft is None:
             logger.debug("Draft {} not found in current state", draftId)
             return False
+
+        win = self._window
+        mainDraft = win._draft if win is not None else None
+        for draft in (mainDraft, self._standaloneDraft):
+            if draft is not None and draft.hasActiveDraftId(draftId):
+                return True
+
         task = RsTask.fromDraft(rawDraft)
-        keepPending = isAssociatedTorrent(task)
+        # Association drafts keep their own dialog during metadata lookup.
+        useMain = win is not None and win.isVisible() and not isAssociatedTorrent(task)
+        if useMain:
+            draft = mainDraft
+        else:
+            dialog = self._ensureStandaloneDraftDialog()
+            draft = self._standaloneDraft
 
-        # Association drafts use the standalone dialog so duplicate URLs can queue during metadata lookup.
-        if not keepPending and self._window is not None and self._window.isVisible():
-            self._window.addTasks([task], activate=False)
-            return False
-
-        dialog = self._ensureStandaloneDraftDialog()
-        if self._standaloneDraft.hasActiveDraftId(draftId):
-            return keepPending
-        # Serialize drafts that share the same URL because draft items are keyed by URL.
-        if self._standaloneDraft.hasDraftForUrl(task.url):
+        if draft.isConfirming() or draft.hasDraftForUrl(task.url):
             if draftId not in self._queuedDraftIds:
                 self._queuedDraftIds.append(draftId)
-            return keepPending
-        dialog.addParsedTasks([task])
-        dialog.showStandalone(activate=False)
-        return keepPending
+        elif useMain:
+            win.addTasks([task], activate=False)
+        else:
+            dialog.addParsedTasks([task])
+            dialog.showStandalone(activate=False)
+        return True
+
+    def _scheduleQueuedDrafts(self) -> None:
+        if self._queuedDraftIds and not self._exiting:
+            self._draftQueueTimer.start(0)
+
+    def _presentQueuedDrafts(self) -> None:
+        # A blocked URL stays queued while other URLs can make progress.
+        for _ in range(len(self._queuedDraftIds)):
+            if self._exiting or not self._queuedDraftIds:
+                return
+            self._presentDraft(self._queuedDraftIds.popleft())
 
     def _onStandaloneDraftClosed(self) -> None:
         if self._exiting:
             return
         if self._standaloneDraftDialog is not None and self._standaloneDraftDialog.isActive:
             return
-        while self._queuedDraftIds:
-            nextId = self._queuedDraftIds.popleft()
-            if self._browserService.draftById(nextId) is not None:
-                self._presentDraft(nextId)
-                return
+        self._presentQueuedDrafts()
         self._maybeAutoExitTempUi()
 
     def _applyPairRequest(self, raw: dict[str, Any] | None) -> None:
@@ -401,12 +429,20 @@ class RsAppSession(QObject):
         self._featureService.uiClosing.emit()
         self._ipc.suppressReconnect()
         cfg.save()
-        self._flushBeforeExit(shutdownDaemon, time.monotonic() + (0.8 if shutdownDaemon else 1.5))
+        receipts = self._routeReceipts.copy()
+        mainDraft = self._window._draft if self._window is not None else None
+        for draft in (mainDraft, self._standaloneDraft):
+            if draft is not None:
+                receipts.extend(draft.pendingDismissals())
+        self._flushBeforeExit(shutdownDaemon, time.monotonic() + (0.8 if shutdownDaemon else 1.5), receipts)
 
-    def _flushBeforeExit(self, shutdownDaemon: bool, deadline: float) -> None:
+    def _flushBeforeExit(
+        self, shutdownDaemon: bool, deadline: float, receipts: list[concurrent.futures.Future[Any]],
+    ) -> None:
         # Save callbacks run on Qt. Let them finish and flush any newer changes.
-        if self._configBridge.flush() is not None and time.monotonic() < deadline:
-            QTimer.singleShot(15, self, lambda: self._flushBeforeExit(shutdownDaemon, deadline))
+        isSaving = self._configBridge.flush() is not None
+        if (isSaving or any(not receipt.done() for receipt in receipts)) and time.monotonic() < deadline:
+            QTimer.singleShot(15, self, lambda: self._flushBeforeExit(shutdownDaemon, deadline, receipts))
             return
         if not shutdownDaemon:
             self._shutdownLocalAndQuit()

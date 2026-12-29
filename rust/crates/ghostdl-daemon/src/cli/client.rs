@@ -170,7 +170,7 @@ impl Client {
                         }
                         // A just-released pipe may close before the next hello.
                         // Never retry a transfer command or replay submitted URLs.
-                        Err(err) if agent && err.code == "daemon_connection" && handshakes < 3 => {
+                        Err(err) if err.code == "daemon_connection" && handshakes < 3 => {
                             previous_missing = false;
                         }
                         Err(err) => return Err(err),
@@ -191,7 +191,7 @@ impl Client {
                     }
                     // During a graceful exit the pipe disappears just before
                     // the instance mutex. A new child can lose that race.
-                    if agent && starts < 3 && startup.as_mut().is_some_and(|(_, child)| {
+                    if starts < 3 && startup.as_mut().is_some_and(|(_, child)| {
                         matches!(child.try_wait(), Ok(Some(status)) if status.success())
                     }) {
                         startup = None;

@@ -57,6 +57,7 @@ class RsTaskDraft:
         self._baseOptions: dict[str, Any] = {}
         self._confirming = False
         self._pendingConfirmations: dict[str, tuple[DraftItem, RsTask]] = {}
+        self._pendingDismissals: list[concurrent.futures.Future[Any]] = []
         self._confirmHadFailure = False
 
     def urls(self) -> list[str]:
@@ -92,6 +93,9 @@ class RsTaskDraft:
     def hasDraftForUrl(self, url: str) -> bool:
         item = self.itemByUrl(url)
         return item is not None and bool(self._draftId(item))
+
+    def pendingDismissals(self) -> list[concurrent.futures.Future[Any]]:
+        return [receipt for receipt in self._pendingDismissals if not receipt.done()]
 
     def _draftId(self, item: DraftItem) -> str | None:
         task = item.remoteTask if isinstance(item, AssociatedTorrentItem) else item.task
@@ -132,7 +136,7 @@ class RsTaskDraft:
         urls = [u for u in urls if u not in seen and not seen.add(u)]
 
         previous = self._items
-        associated = {item.url: item for item in previous if isinstance(item, AssociatedTorrentItem)}
+        remoteItems = {item.url: item for item in previous if self._draftId(item)}
         previousUrls = [item.url for item in previous]
         nextItems: list[DraftItem] = []
         submitErrors: list[tuple[str, TaskError]] = []
@@ -143,16 +147,15 @@ class RsTaskDraft:
                 nextItems.extend(previous[oldStart:oldEnd])
                 continue
             for item in previous[oldStart:oldEnd]:
-                if isinstance(item, AssociatedTorrentItem) and item.url in seen:
+                if item.url in remoteItems and item.url in seen:
                     continue
                 if item.parseId:
                     self._coroutineRunner.cancel(item.parseId)
                     item.parseId = ""
-                if isinstance(item, AssociatedTorrentItem):
-                    self._dismiss(item)
+                self._dismiss(item)
             for url in urls[newStart:newEnd]:
-                if url in associated:
-                    nextItems.append(associated[url])
+                if url in remoteItems:
+                    nextItems.append(remoteItems[url])
                     continue
                 item = DraftItem(url=url)
                 self._submit(item)
@@ -361,7 +364,8 @@ class RsTaskDraft:
         draftId = self._draftId(item)
         if draftId and self._ipc is not None:
             cmd, data = cmdDismissDraft(draftId)
-            self._ipc.request(cmd, data)
+            self._pendingDismissals = self.pendingDismissals()
+            self._pendingDismissals.append(self._ipc.request(cmd, data))
 
     def _buildOptions(self, item: DraftItem) -> dict[str, Any]:
         options = self._baseOptions.copy()

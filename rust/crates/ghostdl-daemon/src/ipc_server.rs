@@ -19,7 +19,7 @@ const PIPE_BUFFER_BYTES: u32 = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum IpcCommand {
-    LauncherConnected { conn_id: u64 },
+    LauncherConnected { conn_id: u64, ready: oneshot::Sender<()> },
     LauncherDisconnected { conn_id: u64 },
     AgentConnected {
         conn_id: u64,
@@ -363,7 +363,14 @@ async fn handle_pipe_client(
         return;
     }
     if is_launcher {
-        let _ = cmd_tx.send(IpcCommand::LauncherConnected { conn_id });
+        // A successful hello must pin the daemon before the client submits
+        // anything. If idle shutdown won the race, close before acknowledging.
+        let (ready, accepted) = oneshot::channel();
+        if cmd_tx.send(IpcCommand::LauncherConnected { conn_id, ready }).is_err()
+            || accepted.await.is_err()
+        {
+            return;
+        }
     }
     let greeting = if let Some((session, keep_alive, submitting)) = agent_hello {
         let (owner, host) = crate::agent::Owner::identify(peer, session, conn_id);

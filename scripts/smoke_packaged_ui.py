@@ -28,6 +28,8 @@ import win32job
 import win32process
 import win32ui
 
+from benchmark_http import Daemon
+
 
 def listWindows(job):
     pids = win32job.QueryInformationJobObject(job, win32job.JobObjectBasicProcessIdList)
@@ -142,7 +144,7 @@ def waitForDraft(mainWindow):
                     script.replace("__HANDLE__", str(mainWindow))], timeout=25, check=True)
 
 
-def checkDesktopExit(job, process, log, hwnd):
+def checkDesktopExit(job, process, log, hwnd, pipe, uiExe):
     # The first close dismisses the mask opened by clickNewTask.
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     time.sleep(1)
@@ -155,6 +157,24 @@ def checkDesktopExit(job, process, log, hwnd):
     if not win32gui.IsIconic(hwnd):
         raise RuntimeError("Could not verify the minimized window.")
     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    deadline = time.monotonic() + 6
+    while hwnd in listWindows(job):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Main window did not close before the reopen check.")
+        time.sleep(0.05)
+    # Model a closing frontend that is still connected for its settings flush.
+    # It receives a new foreground request but exits without sending RouteHandled.
+    with open(pipe, "r+b", buffering=0) as channel:
+        closing = Daemon(channel)
+        closing.call("Hello", {"clientId": "closing-ui", "role": "ui"})
+        closing.call("ShowOrFocusUi", {"route": {"kind": "main"}})
+    hwnd, _ = waitForMain(job, process, log, uiExe)
+    time.sleep(1)
+    checkRunning(process, log)
+    if hwnd not in listWindows(job):
+        raise RuntimeError("The reopened UI disappeared.")
+    print("PASS packaged desktop reopened after an unhandled foreground request", flush=True)
     started = time.monotonic()
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     if win32event.WaitForSingleObject(process, 14000) != win32event.WAIT_TIMEOUT:
@@ -224,7 +244,7 @@ def runSmoke(stage, profile, screenshots):
                 checkRunning(process, log)
                 saveScreenshot(screenshots, "02-task-draft")
                 print("PASS packaged New Task opens with Batch Add and Import File controls", flush=True)
-                checkDesktopExit(job, process, log, hwnd)
+                checkDesktopExit(job, process, log, hwnd, pipe, uiExe)
             except Exception:
                 saveScreenshot(screenshots, "failure")
                 if log.exists():

@@ -130,3 +130,26 @@ def test_task_draft_ignores_stale_probe(qapp):
         assert succeeded == []
     finally:
         runner.stop()
+
+
+def test_reorder_preserves_remote_draft_ids_and_removal_dismisses_only_removed_id(tmp_path):
+    ipc = FakeIpc()
+    draft = RsTaskDraft(None, FakeFeatureService(), lambda *_: Future(), ipc=ipc)
+    first, second = [
+        RsTask.fromDraft({
+            "draftId": draftId,
+            "url": f"https://example.com/{draftId}.zip",
+            "suggestedName": f"{draftId}.zip",
+            "outputFolder": str(tmp_path),
+        })
+        for draftId in ("first", "second")
+    ]
+    draft.addParsedTasks([first, second])
+
+    draft.setUrls([second.url, first.url])
+    assert [draft.taskByUrl(url) for url in draft.urls()] == [second, first]
+    assert not ipc.dismissed
+
+    draft.setUrls([second.url])
+    assert draft.taskByUrl(second.url) is second
+    assert ipc.dismissed == ["first"]

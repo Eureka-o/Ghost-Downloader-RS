@@ -40,15 +40,20 @@ mod tests;
 use coordinator::{CoordinatorOptions, run_daemon};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
-    ClientFrame, ClientRole, IpcClientMsg, UiRoute, default_ipc_pipe_name, encode_ipc_frame,
+    ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, UiRoute,
+    default_ipc_pipe_name, encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 use win32::{SingleInstanceGuard, TrayHandle};
+
+const LAUNCHER_RETRY_INTERVAL: Duration = Duration::from_millis(120);
+const DESKTOP_HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct CliArgs {
     silent: bool,
@@ -162,6 +167,100 @@ mod launcher_tests {
         assert_eq!(no_auto.auto_exit_override, Some(false));
         assert_eq!(no_auto.idle_exit_secs, Some(1));
     }
+
+    #[tokio::test]
+    async fn desktop_launch_acquires_guard_after_pipe_disappears() {
+        let pipe = format!(r"\\.\pipe\{}", win32::generate_id("ghostdl-launcher-test"));
+        let mut attempts = 0;
+        let guard = acquire_desktop_instance(
+            || {
+                attempts += 1;
+                Ok((attempts == 2).then_some(()))
+            },
+            &pipe,
+            IpcClientMsg::ShowOrFocusUi { route: UiRoute::Main },
+        )
+        .await;
+        assert_eq!(guard, Some(()));
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn desktop_launch_can_retry_when_pipe_closes_before_hello_ack() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        drop(server);
+        let outcome = send_launcher_command(
+            &mut client,
+            IpcClientMsg::ShowOrFocusUi { route: UiRoute::Main },
+            Some(Instant::now() + DESKTOP_HANDOFF_TIMEOUT),
+        )
+        .await;
+        assert_eq!(outcome, LauncherDelivery::NotDelivered);
+    }
+
+    #[tokio::test]
+    async fn open_urls_never_replays_after_a_successful_handshake() {
+        let storage_error = IpcServerMsg::Error(ghostdl_core::task::TaskError::permanent(
+            "storage_error", "could not save all URLs", None,
+        ));
+        for (reply, expected) in [
+            (Some((Some(2), IpcServerMsg::Ack)), LauncherDelivery::Acknowledged),
+            (Some((Some(2), IpcServerMsg::ShuttingDown)), LauncherDelivery::Unconfirmed),
+            (Some((None, IpcServerMsg::ShuttingDown)), LauncherDelivery::Unconfirmed),
+            (Some((Some(2), storage_error)), LauncherDelivery::Unconfirmed),
+            (None, LauncherDelivery::Unconfirmed),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let send = async move {
+                send_launcher_command(
+                    &mut client,
+                    IpcClientMsg::OpenUrls { urls: vec!["https://example.invalid/a".into()] },
+                    Some(Instant::now() + DESKTOP_HANDOFF_TIMEOUT),
+                )
+                .await
+            };
+            let serve = async move {
+                let hello = read_request(&mut server).await;
+                assert!(matches!(
+                    hello.command,
+                    IpcClientMsg::Hello { role: ClientRole::Launcher, .. }
+                ));
+                let greeting = ServerFrame {
+                    version: IPC_PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    revision: 0,
+                    message: IpcServerMsg::HelloAck {
+                        daemon_id: "test".into(),
+                        app_version: "test".into(),
+                    },
+                };
+                server.write_all(&encode_ipc_frame(&greeting).unwrap()).await.unwrap();
+                let request = read_request(&mut server).await;
+                assert!(matches!(
+                    request.command,
+                    IpcClientMsg::OpenUrls { urls } if urls == ["https://example.invalid/a"]
+                ));
+                if let Some((request_id, message)) = reply {
+                    let reply = ServerFrame {
+                        version: IPC_PROTOCOL_VERSION,
+                        request_id,
+                        revision: 0,
+                        message,
+                    };
+                    server.write_all(&encode_ipc_frame(&reply).unwrap()).await.unwrap();
+                }
+            };
+            let (outcome, ()) = tokio::join!(send, serve);
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    async fn read_request(server: &mut tokio::io::DuplexStream) -> ClientFrame {
+        let len = validate_ipc_frame_len(server.read_u32_le().await.unwrap()).unwrap();
+        let mut body = vec![0; len];
+        server.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -176,55 +275,98 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("init tokio runtime failed: {e}"))
 }
 
-async fn read_one_frame(client: &mut tokio::net::windows::named_pipe::NamedPipeClient) -> bool {
-    let mut len_buf = [0u8; 4];
-    if client.read_exact(&mut len_buf).await.is_err() {
-        return false;
+async fn request_launcher(
+    client: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    frame: ClientFrame,
+    deadline: Option<Instant>,
+) -> Option<IpcServerMsg> {
+    let bytes = encode_ipc_frame(&frame).ok()?;
+    let request = async {
+        client.write_all(&bytes).await.ok()?;
+        client.flush().await.ok()?;
+        let len = validate_ipc_frame_len(client.read_u32_le().await.ok()?).ok()?;
+        let mut body = vec![0; len];
+        client.read_exact(&mut body).await.ok()?;
+        let reply: ServerFrame = serde_json::from_slice(&body).ok()?;
+        (reply.version == IPC_PROTOCOL_VERSION && reply.request_id == Some(frame.request_id))
+            .then_some(reply.message)
+    };
+    match deadline {
+        Some(at) => timeout_at(at, request).await.ok().flatten(),
+        None => request.await,
     }
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > ghostdl_core::MAX_IPC_FRAME_BYTES {
-        return false;
-    }
-    let mut body = vec![0u8; len];
-    client.read_exact(&mut body).await.is_ok()
 }
 
-async fn send_launcher_command(pipe_name: &str, command: IpcClientMsg) {
+#[derive(Debug, PartialEq, Eq)]
+enum LauncherDelivery {
+    NotDelivered,
+    Acknowledged,
+    Unconfirmed,
+}
+
+async fn send_launcher_command(
+    client: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    command: IpcClientMsg,
+    deadline: Option<Instant>,
+) -> LauncherDelivery {
+    let hello = ClientFrame {
+        version: IPC_PROTOCOL_VERSION,
+        request_id: 1,
+        command: IpcClientMsg::Hello {
+            client_id: "launcher".into(),
+            role: ClientRole::Launcher,
+        },
+    };
+    if !matches!(
+        request_launcher(client, hello, deadline).await,
+        Some(IpcServerMsg::HelloAck { .. })
+    ) {
+        return LauncherDelivery::NotDelivered;
+    }
+    let request = ClientFrame {
+        version: IPC_PROTOCOL_VERSION,
+        request_id: 2,
+        command,
+    };
+    match request_launcher(client, request, deadline).await {
+        Some(IpcServerMsg::Ack) => LauncherDelivery::Acknowledged,
+        // Once a write starts, even an I/O error can leave delivery ambiguous.
+        _ => LauncherDelivery::Unconfirmed,
+    }
+}
+
+async fn request_daemon_shutdown(pipe_name: &str) {
     for _ in 0..5 {
         let Ok(mut client) = ClientOptions::new().open(pipe_name) else {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            sleep(LAUNCHER_RETRY_INTERVAL).await;
             continue;
         };
-        let hello = ClientFrame {
-            version: IPC_PROTOCOL_VERSION,
-            request_id: 1,
-            command: IpcClientMsg::Hello {
-                client_id: "launcher".to_string(),
-                role: ClientRole::Launcher,
-            },
-        };
-        let Ok(buf) = encode_ipc_frame(&hello) else {
-            return;
-        };
-        if client.write_all(&buf).await.is_err() {
-            return;
+        let _ = send_launcher_command(&mut client, IpcClientMsg::ShutdownDaemon, None).await;
+        return;
+    }
+}
+
+async fn acquire_desktop_instance<G>(
+    mut acquire: impl FnMut() -> Result<Option<G>, String>,
+    pipe_name: &str,
+    command: IpcClientMsg,
+) -> Option<G> {
+    let deadline = Instant::now() + DESKTOP_HANDOFF_TIMEOUT;
+    loop {
+        // A missing pipe also occurs during startup. Only the mutex permits a takeover.
+        if let Some(guard) = acquire().ok()? {
+            return Some(guard);
         }
-        let _ = client.flush().await;
-        if !read_one_frame(&mut client).await {
-            return;
+        if Instant::now() >= deadline {
+            return None;
         }
-        let req = ClientFrame {
-            version: IPC_PROTOCOL_VERSION,
-            request_id: 2,
-            command,
-        };
-        if let Ok(buf) = encode_ipc_frame(&req) {
-            if client.write_all(&buf).await.is_ok() {
-                let _ = client.flush().await;
-                let _ = read_one_frame(&mut client).await;
+        if let Ok(mut client) = ClientOptions::new().open(pipe_name) {
+            let delivery = send_launcher_command(&mut client, command.clone(), Some(deadline)).await;
+            if delivery != LauncherDelivery::NotDelivered {
+                return None;
             }
         }
-        return;
+        sleep_until((Instant::now() + LAUNCHER_RETRY_INTERVAL).min(deadline)).await;
     }
 }
 
@@ -262,7 +404,7 @@ fn main() {
 
     if cli.shutdown {
         if let Ok(rt) = build_runtime() {
-            rt.block_on(send_launcher_command(&pipe_name, IpcClientMsg::ShutdownDaemon));
+            rt.block_on(request_daemon_shutdown(&pipe_name));
         }
         return;
     }
@@ -270,29 +412,24 @@ fn main() {
     let _instance_guard = if !isolated_mode {
         match SingleInstanceGuard::acquire(agent_mode) {
             Ok(Some(g)) => Some(g),
-            Ok(None) if agent_mode => return,
+            Ok(None) if agent_mode || (cli.silent && cli.urls.is_empty()) => return,
             Ok(None) => {
-                if !cli.urls.is_empty() {
-                    if let Ok(rt) = build_runtime() {
-                        rt.block_on(send_launcher_command(
-                            &pipe_name,
-                            IpcClientMsg::OpenUrls { urls: cli.urls },
-                        ));
-                    }
+                let command = if cli.urls.is_empty() {
+                    IpcClientMsg::ShowOrFocusUi { route: UiRoute::Main }
+                } else {
+                    IpcClientMsg::OpenUrls { urls: cli.urls.clone() }
+                };
+                let Ok(rt) = build_runtime() else {
                     return;
-                }
-                if cli.silent {
+                };
+                let Some(guard) = rt.block_on(acquire_desktop_instance(
+                    || SingleInstanceGuard::acquire(false),
+                    &pipe_name,
+                    command,
+                )) else {
                     return;
-                }
-                if let Ok(rt) = build_runtime() {
-                    rt.block_on(send_launcher_command(
-                        &pipe_name,
-                        IpcClientMsg::ShowOrFocusUi {
-                            route: UiRoute::Main,
-                        },
-                    ));
-                }
-                return;
+                };
+                Some(guard)
             }
             Err(_) => return,
         }

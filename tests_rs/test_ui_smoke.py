@@ -434,17 +434,20 @@ def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_p
         assert hasattr(page, "clipboardAskCard")
         assert page.idleExitSpin.value() == 23 and page.idleExitSpin.isEnabled()
         assert (page.idleExitSpin.minimum(), page.idleExitSpin.maximum()) == (1, 3600)
+        page.idleExitSpin.setValue(cfg.idleExitSecs.defaultValue)
+        assert cfg.idleExitSecs.value == 15
         page.autoExitCard.switchButton.setChecked(False)
         assert not cfg.shouldAutoExitIdle.value and not page.idleExitSpin.isEnabled()
+        QTest.qWait(250)
         page.autoExitCard.switchButton.setChecked(True)
         assert cfg.shouldAutoExitIdle.value
-        assert page.idleExitSpin.isEnabled() and page.idleExitSpin.value() == 23
+        assert page.idleExitSpin.isEnabled() and page.idleExitSpin.value() == 15
         if directory := os.environ.get("GHOST_UI_PREVIEW_DIR"):
             page.resize(880, 500)
             page.show()
             collapsed = page.softwareGroup.isCollapsed
             page.softwareGroup.setCollapsed(False, animate=False)
-            QTest.qWait(250)
+            QTest.qWait(400)
             folder = Path(directory)
             folder.mkdir(parents=True, exist_ok=True)
             assert page.autoExitCard.grab().save(str(folder / "desktop-auto-exit.png"), "PNG")

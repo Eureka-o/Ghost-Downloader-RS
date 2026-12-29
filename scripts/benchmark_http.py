@@ -40,7 +40,7 @@ def payload(size: int) -> bytes:
 def serve(control, case):
     size, cap, ranges = CASES[case]
     content = memoryview(payload(size * MIB))
-    lock = threading.Lock()
+    lock = threading.Condition()
     stats = {"first": None, "last": None, "active": 0, "peak": 0, "requests": 0}
 
     class Handler(BaseHTTPRequestHandler):
@@ -92,6 +92,8 @@ def serve(control, case):
                     with lock:
                         stats["last"] = time.perf_counter()
                         stats["active"] -= 1
+                        if not stats["active"]:
+                            lock.notify_all()
 
     class Origin(ThreadingHTTPServer):
         request_queue_size = 64
@@ -100,7 +102,10 @@ def serve(control, case):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         control.send((server.server_port, hashlib.sha256(content).hexdigest()))
         control.recv()
-        control.send(dict(stats))
+        with lock:
+            if not lock.wait_for(lambda: not stats["active"], timeout=5):
+                raise TimeoutError("Origin still serving payload requests")
+            control.send(dict(stats))
 
 
 @contextmanager
@@ -200,7 +205,13 @@ def daemon(exe, folder, settings):
             client = Daemon(pipe)
             client.call("Hello", {"clientId": "benchmark", "role": "launcher"})
             cfg = client.call("GetState")["config"]
-            for key, expected in settings.items():
+            # The defaults run uses no tuning overrides. Check the values the
+            # packaged daemon actually loaded before comparing its results.
+            expected_config = settings or {
+                "initialWorkers": 8, "maxWorkers": 16, "minSegmentBytes": 512 * 1024,
+                "autoSpeedup": True, "sparseFiles": True, "speedLimitEnabled": False,
+            }
+            for key, expected in expected_config.items():
                 if cfg[key] != expected:
                     raise RuntimeError(f"Unexpected {key} = {cfg[key]}")
             yield client
@@ -257,6 +268,7 @@ def measure(case, engine, runner, executables, settings):
         if target.stat().st_size != size * MIB or actual != digest:
             raise RuntimeError(f"Payload mismatch {case}/{engine}")
         duration = end - stats["first"]
+        # Signed difference. The final handler may finish after the client returns.
         return dict(case=case, engine=engine, seconds=end - started, transferSeconds=duration,
                     setupSeconds=stats["first"] - started, tailSeconds=end - stats["last"],
                     syncSeconds=synced - end, syncedMibPerSecond=size / (synced - stats["first"]),
@@ -293,10 +305,11 @@ def main():
     from app.config.cfg import cfg
     from features.http_pack.task import HttpTaskStep
 
+    cfg.set(cfg.proxyServer, "Off", save=False)
     print("Official HTTP engine", HttpTaskStep.__module__, cfg.preBlockNum.value,
-          cfg.maxReassignSize.value, "KiB", flush=True)
+          cfg.maxReassignSize.value, "KiB, auto speedup", cfg.autoSpeedUp.value, flush=True)
     common = {"initialWorkers": 8, "minSegmentBytes": 2 * MIB}
-    settings = {"previous": common, "candidate": common, "defaults": {"autoSpeedup": True},
+    settings = {"previous": common, "candidate": common, "defaults": {},
                 "previous8": {**common, "autoSpeedup": False},
                 **{f"candidate{n}": {**common, "initialWorkers": n, "autoSpeedup": False}
                    for n in (1, 2, 4, 8)},
@@ -308,6 +321,8 @@ def main():
                "Defaults uses the shipped RS settings. Candidate and previous use eight initial workers and 2 MiB segments.",
                "Both rates start at the first payload request. The second includes a final OS flush.",
                "Wall time includes setup and stops at engine completion, before the extra flush.",
+               "Both use direct connections. Upstream receives known size and range support with its raw client.",
+               "The JSON tailSeconds is client completion minus the last server handler finish and can be negative.",
                "", "| Case | Engine | MiB/s | With fsync (MiB/s) | Peak requests | Wall seconds |",
                "| --- | --- | ---: | ---: | ---: | ---: |"]
     with asyncio.Runner(loop_factory=new_event_loop) as runner:

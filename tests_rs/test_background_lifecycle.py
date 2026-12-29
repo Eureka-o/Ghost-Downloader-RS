@@ -31,11 +31,17 @@ class FakeLifecycleIpc(QObject):
         self.calls = []
         self.suppressReconnect = Mock()
         self.stop = Mock()
+        self.dismissReceipt = None
 
     def request(self, cmd, data=None, *, timeoutMs=10000):
         self.calls.append((cmd, data))
+        if cmd == "DismissDraft" and self.dismissReceipt is not None:
+            return self.dismissReceipt
         result = Future()
-        result.set_result({"type": "Ack", "data": None})
+        reply = {"type": "Ack", "data": None}
+        if cmd == "ConfirmDraft":
+            reply = {"type": "Created", "data": {"draftId": data["draftId"], "drafted": False}}
+        result.set_result(reply)
         return result
 
 
@@ -56,7 +62,8 @@ def lifecycle(qapp, qtTrap, tmp_path, monkeypatch):
     )
 
     ipc = FakeLifecycleIpc()
-    runner = Mock(spec_set=["stop"])
+    runner = Mock(spec_set=["post", "stop"])
+    runner.post.side_effect = lambda fn, *args: QTimer.singleShot(0, qapp, lambda: fn(*args))
     meter = RsSpeedMeter()
     categories = RsCategoryService()
     tasks = RsTaskService(ipc, meter, runner)
@@ -189,17 +196,76 @@ def test_close_temporary_draft_window_releases_qt(qapp, lifecycle, tmp_path):
     assert window.isVisible()
     assert session.window is None
 
+    ipc.dismissReceipt = Future()
+
+    def acknowledgeDismissal():
+        assert session.isExiting
+        ipc.stop.assert_not_called()
+        ipc.dismissReceipt.set_result({"type": "Ack", "data": None})
+
+    def flush():
+        if not ipc.dismissReceipt.done():
+            QTimer.singleShot(0, session, acknowledgeDismissal)
+
+    config.flush.side_effect = flush
     closeWindowAndWaitForQuit(qapp, window)
 
     assert session.isExiting
+    assert ipc.dismissReceipt.done()
     assert session._standaloneDraftDialog is None
     assert session._standaloneHost is None
     assert not any(isValid(widget) for widget in (dialog, host, window))
-    config.flush.assert_called_once_with()
+    assert config.flush.call_count >= 2
     ipc.suppressReconnect.assert_called_once_with()
     ipc.stop.assert_called_once_with()
     runner.stop.assert_called_once_with()
     assert ipc.calls == [
-        ("RouteHandled", {"routeId": 3}),
         ("DismissDraft", {"draftId": "browser-draft"}),
     ]
+
+
+def test_foreground_queues_same_url_drafts_until_first_is_confirmed(lifecycle, tmp_path, qtbot):
+    session, ipc, _, _ = lifecycle
+    session.handleRoute({"kind": "main"}, routeId=1)
+    window = session.window
+    url = "https://example.com/sample.zip"
+    otherUrl = "https://example.com/other.zip"
+    ipc.eventReceived.emit("DraftsChanged", [
+        {"draftId": draftId, "url": draftUrl, "suggestedName": f"{draftId}.zip", "outputFolder": str(tmp_path)}
+        for draftId, draftUrl in (("first", url), ("second", url), ("other", otherUrl))
+    ], None)
+
+    for routeId, draftId in enumerate(("first", "second", "first", "second", "other"), start=2):
+        session.handleRoute({"kind": "draft", "id": draftId}, routeId=routeId)
+
+    draft = window._draft
+    dialog = window._draftDialog
+    assert window.isVisible() and dialog.isActive
+    assert session._standaloneDraftDialog is None
+    assert draft.taskByUrl(url).draftId == "first"
+    assert draft.taskByUrl(otherUrl).draftId == "other"
+    assert list(session._queuedDraftIds) == ["second"]
+    assert ipc.calls == [("RouteHandled", {"routeId": 1})]
+
+    draft.confirm(autoStart=False)
+    qtbot.waitUntil(lambda: draft.hasActiveDraftId("second") and not draft.isConfirming())
+    assert dialog.isActive and draft.urls() == [url]
+    assert [data["draftId"] for cmd, data in ipc.calls if cmd == "ConfirmDraft"] == ["first", "other"]
+
+    dialog.reject()
+    assert ipc.calls[-1] == ("DismissDraft", {"draftId": "second"})
+    assert not session._queuedDraftIds and not session.isExiting
+
+
+def test_acknowledge_new_task_before_opening_modal(lifecycle, monkeypatch):
+    session, ipc, _, _ = lifecycle
+    session.handleRoute({"kind": "main"}, routeId=1)
+
+    def assertRouteAcknowledged(urls):
+        assert urls == []
+        assert ipc.calls == [("RouteHandled", {"routeId": 1}), ("RouteHandled", {"routeId": 2})]
+
+    openDraft = Mock(side_effect=assertRouteAcknowledged)
+    monkeypatch.setattr(session.window, "addUrls", openDraft)
+    session.handleRoute({"kind": "new_task"}, routeId=2)
+    openDraft.assert_called_once_with([])

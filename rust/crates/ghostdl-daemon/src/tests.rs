@@ -641,6 +641,31 @@ async fn ipc_connect(pipe_name: &str) -> NamedPipeClient {
     panic!("failed to connect to named pipe {pipe_name}");
 }
 
+#[tokio::test]
+async fn launcher_never_receives_hello_if_shutdown_wins_before_registration() {
+    use crate::ipc_server::{IpcCommand, run_ipc_server};
+
+    let name = format!(r"\\.\pipe\{}", win32::generate_id("pending-launcher"));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(run_ipc_server(
+        name.clone(), "test".into(), false, tx, stop.clone(), stop.child_token(),
+    ));
+    let mut pipe = ipc_connect(&name).await;
+    ipc_send(&mut pipe, 1, IpcClientMsg::Hello {
+        client_id: "launcher".into(), role: ClientRole::Launcher,
+    }).await;
+    let Some(IpcCommand::LauncherConnected { ready, .. }) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+    else { panic!("missing launcher registration") };
+    // The coordinator already selected idle shutdown, so it drops the request.
+    drop(ready);
+    let read = tokio::time::timeout(Duration::from_secs(2), pipe.read_u8()).await;
+    assert!(read.expect("launcher connection left open").is_err());
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
 async fn ipc_send(pipe: &mut NamedPipeClient, req_id: u64, command: IpcClientMsg) {
     let frame = ClientFrame {
         version: IPC_PROTOCOL_VERSION,
