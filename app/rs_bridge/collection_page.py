@@ -4,15 +4,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event
 
-from PySide6.QtCore import QSortFilterProxyModel, Qt, Slot
-from PySide6.QtGui import QStandardItem, QStandardItemModel
+from PySide6.QtCore import QEvent, QRect, QSortFilterProxyModel, Qt, Slot
+from PySide6.QtGui import QColor, QPainter, QPen, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHeaderView,
-    QLineEdit, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QLineEdit, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import (
     BodyLabel, ComboBox, FluentIcon, LineEdit, PrimaryPushButton, PushButton,
-    SearchLineEdit, TableView, TitleLabel,
+    SearchLineEdit, TableView, TitleLabel, isDarkTheme, themeColor,
 )
 
 from app.config.cfg import cfg
@@ -21,6 +21,49 @@ from app.rs_bridge.collection import (
     MAX_BATCH, CollectionEntry, CollectionJob, CollectionResult, fetchCatalog, parseLogin,
     parseOrigin, parseSource, submitBatch,
 )
+
+
+class FileChoiceDelegate(QStyledItemDelegate):
+    """Draw one check indicator with the same hit area in both Fluent themes."""
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setClipRect(option.rect)
+        dark = isDarkTheme()
+        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+            painter.fillRect(option.rect, QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 12))
+        state = index.data(Qt.ItemDataRole.CheckStateRole)
+        if state is not None:
+            checked = Qt.CheckState(state) == Qt.CheckState.Checked
+            box = QRect(option.rect.left() + 10, option.rect.center().y() - 8, 17, 17)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(themeColor() if checked else QColor("#919191"), 1))
+            painter.setBrush(themeColor() if checked else Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, 3, 3)
+            if checked:
+                painter.setPen(QPen(QColor("#111111" if dark else "#ffffff"), 2))
+                x, y = box.left(), box.top()
+                painter.drawLine(x + 4, y + 8, x + 7, y + 11)
+                painter.drawLine(x + 7, y + 11, x + 13, y + 5)
+        painter.setPen(QColor("#f5f5f5" if dark else "#202020"))
+        rect = option.rect.adjusted(36, 0, -8, 0)
+        name = option.fontMetrics.elidedText(index.data(), Qt.TextElideMode.ElideMiddle, rect.width())
+        painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index):
+        state = index.data(Qt.ItemDataRole.CheckStateRole)
+        if state is None or not (index.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            return False
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton or event.position().x() > option.rect.left() + 36:
+                return False
+            if event.type() != QEvent.Type.MouseButtonRelease:
+                return True
+            checked = Qt.CheckState(state) == Qt.CheckState.Checked
+            value = Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked
+            return model.setData(index, value.value, Qt.ItemDataRole.CheckStateRole)
+        return super().editorEvent(event, model, option, index)
 
 
 class FtpsLoginDialog(QDialog):
@@ -148,14 +191,13 @@ class RsCollectionPage(QWidget):
         self.proxy.setSourceModel(self.model)
         self.proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.table.setModel(self.proxy)
-        # Use the same Qt style for drawing and hit-testing the checkbox. The
-        # Fluent delegate also paints a second checkbox over the path text.
-        self.table.setItemDelegateForColumn(0, QStyledItemDelegate(self.table))
+        self.table.setItemDelegateForColumn(0, FileChoiceDelegate(self.table))
+        self.table.setWordWrap(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        header.resizeSection(1, 82)
+        header.resizeSection(1, 112)
         header.resizeSection(2, 145)
         self.table.verticalHeader().hide()
 

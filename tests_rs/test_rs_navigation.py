@@ -18,6 +18,7 @@ from app.rs_bridge import (
     RsFeatureService, RsSpeedMeter, RsTaskService,
 )
 from app.rs_bridge.collection_page import RsCollectionPage
+from app.rs_bridge.media_page import RsMediaPage
 from app.rs_bridge.tools_page import RsToolsPage
 from app.services.coroutine_runner import CoroutineRunner
 from app.startup import loadResources
@@ -115,6 +116,7 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         }], [], 500000, 1)
 
         assert RsCollectionPage in features.pages()
+        assert RsMediaPage in features.pages()
         assert RsToolsPage in features.pages()
         win = MainWindow(tasks, features, browser, RsAria2Stub(), categories, meter, runner, None, None)
         win.setupPacks()
@@ -138,11 +140,22 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         assert ("ListArchive", {"url": "https://example.com/sample-archive.zip", "headers": {}}) in ipc.calls
         collection.selectButton.click()
         assert collection.model.item(0, 2).text() == "已勾选"
-        collection.model.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+        rect = collection.table.visualRect(collection.proxy.index(1, 0))
+        location = rect.center()
+        location.setX(rect.left() + 18)
+        QTest.mouseClick(collection.table.viewport(), Qt.MouseButton.LeftButton, pos=location)
         assert collection.model.item(1, 2).text() == "未勾选"
         qapp.processEvents()
         capture(win, f"collection-{theme.value.lower()}.png")
         assert collection.rect().contains(collection.downloadButton.geometry())
+
+        media = navigate(RsMediaPage)
+        media.urlEdit.setText("https://example.org/training.m3u8")
+        media.nameEdit.setText("training")
+        media.folderEdit.setText("/preview/downloads")
+        assert media.downloadButton.isEnabled()
+        capture(win, f"media-{theme.value.lower()}.png")
+        assert media.rect().contains(media.downloadButton.geometry())
 
         tools = navigate(RsToolsPage)
         waitFor(qapp, lambda: tools.cards["ffmpeg"].actionButton.isEnabled())
@@ -169,6 +182,7 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         assert not drawer.refreshTimer.isActive()
         features.uiClosing.emit()
         assert not collection.downloadButton.isEnabled()
+        assert not media.downloadButton.isEnabled()
     finally:
         if drawer is not None:
             drawer.close()

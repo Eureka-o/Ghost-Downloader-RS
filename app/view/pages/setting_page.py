@@ -216,7 +216,7 @@ class SettingPage(QWidget):
         generalCards.extend([
             SpinBoxSettingCard(
                 FluentIcon.LIBRARY, self.tr("最小再分配大小"),
-                self.tr("最小分块大小（minSegmentBytes）；自动模式结合文件大小与该值从 1 智能调用至单任务上限")
+                self.tr("分块越小，中小文件可用的连接越多。8 MB 文件设为 512 KB 时可用 8 条连接，设为 2048 KB 时最多 4 条。")
                 if self._isRemote else
                 self.tr("每线程剩余量大于此值时, 有线程完成或自动提速条件满足会触发重新分配"),
                 " KB", cfg.maxReassignSize, singleStep=64,
