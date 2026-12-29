@@ -4,8 +4,6 @@ import argparse
 from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -16,6 +14,8 @@ import tempfile
 import threading
 import time
 import uuid
+
+from smoke_transfers import Origin, fileIdentity
 
 
 HOST_SOURCE = r"""
@@ -40,17 +40,13 @@ CLI_WORKER = r"""
 import json
 import subprocess
 import sys
-import tempfile
 
+print("ready", flush=True)
 for line in sys.stdin:
     args = json.loads(line)
-    # A daemon can inherit a stream. Regular files keep CLI exit independent of EOF.
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-        out.seek(0)
-        err.seek(0)
-        print(json.dumps([proc.returncode, out.read().decode("utf-8"),
-                          err.read().decode("utf-8", "replace")]), flush=True)
+    proc = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True)
+    print(json.dumps([proc.returncode, proc.stdout.decode("utf-8"),
+                      proc.stderr.decode("utf-8", "replace")]), flush=True)
 """
 
 IDLE_SECONDS = 60
@@ -77,11 +73,6 @@ class JobAccounting(ctypes.Structure):
         ("activeProcesses", wintypes.DWORD),
         ("terminatedProcesses", wintypes.DWORD),
     ]
-
-
-class LoopbackHandler(SimpleHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
 
 
 class Windows:
@@ -186,6 +177,9 @@ class Client:
         self.exe = exe
         self.replies = queue.Queue()
         threading.Thread(target=self.readReplies, daemon=True).start()
+        # Rust's buffered stdin can read ahead. Do not send the first JSON
+        # command until the Python worker itself has taken over the pipe.
+        require(self.replies.get(timeout=8) == "ready\n", "CLI worker did not start")
 
     def readReplies(self):
         with self.process.stdout as stream:
@@ -231,7 +225,9 @@ def checkTasks(client, deadline, expected):
     require(actual == expected, f"Unexpected task IDs: {actual}, expected {expected}")
 
 
-def checkLifetime(exe, root, url, content, started):
+def checkLifetime(exe, root, origin, started):
+    url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
+    content = origin.content
     tag = "AgentSmoke" + uuid.uuid4().hex[:20]
     desktopPipe = rf"\\.\pipe\GhostDownloaderRS.Ipc.{tag}"
     agentPipe = desktopPipe + ".Agent"
@@ -250,7 +246,7 @@ def checkLifetime(exe, root, url, content, started):
     for profile in (desktopData, agentData):
         (profile / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
-    setupDeadline = started + 19
+    setupDeadline = started + 50
     source = root / "host.rs"
     host = root / "codex.exe"
     source.write_text(HOST_SOURCE, encoding="utf-8")
@@ -259,15 +255,24 @@ def checkLifetime(exe, root, url, content, started):
 
     with ExitStack() as streams, ExitStack() as processes:
         windows = Windows(processes)
+        ordinary = Client(windows, streams, exe, env, root)
+        desktopId = download(ordinary, setupDeadline, url, folder, "desktop.bin", content, cold=True)
+        _, idleDesktop = windows.openServer(desktopPipe, setupDeadline, processes)
+        idleStart = time.monotonic()
+        require(not windows.hasExited(idleDesktop, 13), "Desktop cold start exited early")
+        require(windows.hasExited(idleDesktop, 8) and windows.api.GetExitCodeProcess(idleDesktop) == 0,
+                "Desktop cold start did not exit cleanly after the download")
+        print(f"PASS ordinary CLI backend exited after {time.monotonic() - idleStart:.1f}s", flush=True)
+
         launcher = Client(windows, streams, exe, env, root)
         launcher.send("--silent", "--no-auto-exit", "--no-tray")
         desktopPid, desktop = windows.openServer(desktopPipe, setupDeadline, processes)
-        ordinary = Client(windows, streams, exe, env, root)
-        desktopId = download(ordinary, setupDeadline, url, folder, "desktop.bin", content)
+        checkTasks(ordinary, setupDeadline, {desktopId})
         require(windows.pipePid(agentPipe) is None, "Ordinary CLI unexpectedly started Agent")
 
         first = Client(windows, streams, exe, env, root, host)
         second = Client(windows, streams, exe, env, root, host)
+        print("Both host workers ready, submitting Agent cold download", flush=True)
         firstId = download(first, setupDeadline, url, folder, "host-one.bin", content, cold=True)
         agentPid, agent = windows.openServer(agentPipe, setupDeadline, processes)
         require(agentPid != desktopPid, "Agent and desktop share a process")
@@ -293,13 +298,34 @@ def checkLifetime(exe, root, url, content, started):
         require(second.process.poll() is None, "Second codex.exe died during the 64-second barrier")
         print("PASS Agent survived 64 idle seconds with one registered host", flush=True)
 
+        # Disconnect the final host while the server holds back the tail of the
+        # file. No subsequent CLI call should be needed to finish or exit.
+        deadline = time.monotonic() + 10
+        item, = second.invoke(deadline, "add", url.replace("agent.bin", "resume.bin"),
+                              "-o", folder, "--no-start")
+        agentIds.add(item["taskId"])
+        while True:
+            task = second.invoke(deadline, "task", item["taskId"], "--no-start")
+            if task["status"] == "running" and 0 < task["progress"] < 100:
+                break
+            time.sleep(min(0.1, remaining(deadline)))
+        part = folder / f"resume.bin.{item['taskId']}.ghostdl.part"
+        identity = fileIdentity(part)
+        second.close(deadline)
+        require(not windows.hasExited(agent, 6), "Last host exit interrupted an active transfer")
+        origin.resume.set()
+        target = folder / "resume.bin"
+        deadline = time.monotonic() + 10
+        while not target.exists():
+            time.sleep(min(0.05, remaining(deadline)))
         closing = time.monotonic()
-        second.close(closing + 2)
-        # Allow a small scheduling margin while catching a timer started before host exit.
+        require(fileIdentity(target) == identity and not part.exists() and target.read_bytes() == content,
+                "Transfer did not finish in place after host exit")
+        print("PASS Agent finished an in-flight download after its final host exited", flush=True)
         require(not windows.hasExited(agent, max(0, closing + IDLE_SECONDS - 1 - time.monotonic())),
-                "Agent exited early after the last codex.exe host")
+                "Agent exit deadline started before transfer completion")
         require(windows.hasExited(agent, remaining(closing + EXIT_LIMIT)),
-                "Agent did not exit within 68 seconds of closing the last host")
+                "Agent did not exit within 68 seconds of transfer completion")
         elapsed = time.monotonic() - closing
         require(windows.api.GetExitCodeProcess(agent) == 0, "Agent did not exit normally")
         require(windows.pipePid(agentPipe) is None, "Agent pipe is still accepting connections")
@@ -307,7 +333,7 @@ def checkLifetime(exe, root, url, content, started):
                 "Agent tasks were not persisted under GhostDownloaderRS/Agent")
         require(not windows.hasExited(desktop) and windows.pipePid(desktopPipe) == desktopPid,
                 "Desktop backend did not survive Agent exit")
-        checkTasks(ordinary, started + 152, {desktopId})
+        checkTasks(ordinary, time.monotonic() + 8, {desktopId})
         print(f"PASS Agent exited normally after {elapsed:.1f}s; desktop still serves tasks",
               flush=True)
 
@@ -329,23 +355,15 @@ def main():
             "Expected an extraction without an activated storage profile")
 
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(dir=temp, prefix="ghost-agent-") as directory:
-        root = Path(directory)
-        served = root / "origin"
-        served.mkdir()
-        content = bytes(range(256)) * 1024
-        (served / "agent.bin").write_bytes(content)
-        handler = partial(LoopbackHandler, directory=served)
-        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as origin:
-            server = threading.Thread(target=origin.serve_forever,
-                                      kwargs={"poll_interval": 0.05}, daemon=True)
-            server.start()
-            try:
-                url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
-                checkLifetime(exe, root, url, content, started)
-            finally:
-                origin.shutdown()
-                server.join(timeout=1)
+    with tempfile.TemporaryDirectory(dir=temp, prefix="ghost-agent-") as directory, Origin() as origin:
+        server = threading.Thread(target=origin.serve_forever, daemon=True)
+        server.start()
+        try:
+            checkLifetime(exe, Path(directory), origin, started)
+        finally:
+            origin.resume.set()
+            origin.shutdown()
+            server.join(timeout=1)
 
 
 if __name__ == "__main__":
