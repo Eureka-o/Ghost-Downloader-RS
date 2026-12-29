@@ -9,7 +9,10 @@
 3. **配置规则。** 将下方的 `<程序完整路径>` 换成 `$exe` 的实际值，追加到[各 Agent 的用户指令](README.md#agent-setup)或统一分发的规则中。保留已有内容，开启新会话后生效。仅在一个项目使用时，写入该客户端读取的项目指令即可。
 
 ```text
-在 Windows 下载 HTTP(S) 直链文件时，优先用 "<程序完整路径>"。
+在 Windows 下载 HTTP(S) 直链文件时，优先用 Ghost Downloader RS 的 MCP。
+用 ghost_add(url, folder) 提交一次，再用 ghost_wait(task_id) 等待 result[0].taskId。
+国内可信镜像用 no_proxy=true，回源时恢复默认代理。超时继续等原 ID。
+没有 MCP 时用 "<程序完整路径>"，国内镜像加 --no-proxy。
 每次调用下载器时在子进程设置 GHOSTDL_MODE=agent。
 用 add <URL> --folder <绝对目录> --conflict keep 提交一次，保存 JSON 的 result[0].taskId。
 用 wait <taskId> --timeout 600 等待。超时后按原 ID 查询或等待，避免重复提交。
@@ -21,6 +24,27 @@ Git、包管理器和 API 请求沿用各自工具。
 **验证接入。** 让 Agent 下载一个可以公开访问的小文件，检查它返回的任务 ID 和实际保存路径。`agent-status` 只查询状态，`result.defaultMode` 为 `agent` 表示下一条下载命令会走独立队列。`running` 为 `false` 表示当前没有后台，首次提交时会自动启动。进程识别只对已经调用 RS 的命令生效。需要强制执行时，请在宿主的下载工具中指定 RS，远程 Agent 还需能访问安装了 RS 的 Windows 执行环境。
 
 **桌面后台。** v0.2.6 起，可在「设置 → 应用 → 后台自动退出」开启或关闭自动退出，并设置 1～3600 秒。新配置默认 15 秒。窗口打开或最小化时不计时。关闭窗口并且下载、校验和保存全部完成后才开始计时。重新打开窗口或开始新任务会取消倒计时。升级保留旧设置。启用剪贴板监听或运行 RPC 服务时，后台会继续运行。
+
+### MCP 和 Magpie
+
+v0.2.6 内置 stdio MCP。让客户端在连接时启动 `Ghost-Downloader-RS.exe mcp`，无需添加开机启动项。列出工具和 `ghost_agent_status` 不唤醒下载后台。首次 `ghost_add` 按需启动后台，之后直接复用 CLI 逻辑和下载队列。客户端断开标准输入后 MCP 退出，已经提交的下载会继续。
+
+使用 Magpie 时，先按上文找到 `$exe`，再选择需要接入的客户端。共享路由可以让多个客户端复用一个 MCP 进程。`idle=90` 管理 MCP 空闲时间，下载后台有自己的退出策略。
+
+```powershell
+magpie library mcp add ghost-downloader "$exe" mcp 'agents=codex,opencode,dsh,gemini,antigravity' idle=90 call-timeout=120 --local
+magpie library mcp show ghost-downloader
+```
+
+没有 Magpie 时可按[标准 MCP 配置示例](README.md#mcp-and-magpie)把启动命令和参数加入客户端。每个客户端只需配置一次。打开新会话，调用 `ghost_agent_status({})` 确认工具可见。首次使用时 `running=false` 属于正常情况。
+
+1. 把 `{"url":"https://example.org/data.zip","folder":"D:\\Downloads"}` 换成真实链接和绝对目录，调用 `ghost_add`。记录 `result[0].taskId`。
+2. 用 `{"task_id":"返回的 ID","timeout":20}` 调用 `ghost_wait`。最后一次等待可加 `"keepalive":"exit"`。超时按原 ID 继续等待。确认 `isError=false`、状态为 `completed`、文件存在并核对发布方提供的校验值。
+3. `ghost_task` 查询任务，`ghost_probe` 在运行中的后台探测链接，`ghost_agent_release` 释放本次保留请求。若后台已经退出，用 CLI 在同一 Agent 队列执行 `task ID` 读取保存的记录。
+
+**网络与并发。** 新安装默认跟随系统代理，升级保留已有选择。公开数据、资源包和库优先使用可信国内镜像并直连。MCP 传 `no_proxy=true`，CLI 的 `add` 或 `probe` 加 `--no-proxy` 或 `--proxy direct`。回源时去掉直连参数，使用系统代理可显式加 `--proxy system`。单任务选择会随断点续传保留，不影响其他任务。GitHub 和 Hugging Face 内置镜像默认绕过代理。带凭据或签名的链接只交给原站。包管理器通过自身命令选择镜像，仅对该次拉取使用直连。
+
+默认队列可以并行下载。确需独立进程时，给每次 CLI 调用加 `--instance build1`，或每次 MCP 调用传 `"instance":"build1"`。同名复用，异名隔离队列、配置和管道。默认保留同名文件。[完整命令示例](README.md#proxy-and-instance-selection)
 
 **Agent 后台。** 与桌面队列独立。连续下载可使用默认 `auto`，已知下一次下载时间可用 `--agent-keepalive 90` 保留 90 秒。最后一次 `wait` 可指定 `--agent-keepalive exit`，仅释放本次会话。用 `--version` 或 `--help` 可检查程序，无需启动后台。
 

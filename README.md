@@ -30,7 +30,7 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 
 - **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. The feature market opens the built-in file selection, media and tool pages. Third-party Python packs are unavailable. New Task loads torrent metadata without importing the legacy Python installer.
-- **Agent downloads.** Agents share a headless queue separate from the desktop. By default the service stays idle for 15, 120 or 300 seconds based on recent submissions. An agent can also [choose when to exit](#agent-lifetime).
+- **Agent downloads.** The [built-in MCP server](#mcp-and-magpie) and CLI share a headless queue separate from the desktop. Recent demand determines the default idle time of 15, 120 or 300 seconds. Agents can [choose when to exit](#agent-lifetime) or use an isolated queue.
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
 - **HTTP transfers.** A plain CLI download that starts immediately can reuse its own inspection result. When a server ignores Range and returns the full file, the downloader can consume that response directly. Segments write to offsets in one temporary file. After verification the file is renamed in place. Recovery uses the last checkpoint saved after the data was flushed.
@@ -54,7 +54,7 @@ On Windows 10 or 11 x64, download the `Windows-x64-Setup.exe` asset from the [la
 
 ### Unattended installation
 
-An agent with permission to install or upgrade software can use PowerShell 7 below. Skip this step if RS v0.2.5 or newer is already installed and meets your needs. This downloads the installer once, verifies the release asset digest and runs Setup silently for the current user. It needs no additional package manager.
+An agent with permission to install or upgrade software can use PowerShell 7 below. Skip this step if RS v0.2.6 or newer is already installed. This downloads the installer once, verifies the release asset digest and runs Setup silently for the current user. Setup contains the application. New profiles follow the system proxy. An upgrade preserves explicit proxy preferences.
 
 ```powershell
 $releases = 'https://github.com/Eureka-o/Ghost-Downloader-RS/releases'
@@ -83,7 +83,7 @@ Run this in the **agent's own Windows shell** to find the registered installatio
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GhostDownloaderRS'
 $root = Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation -ErrorAction Stop
 $exe = Join-Path $root 'Ghost-Downloader-RS.exe'
-if ([version](Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.ProductVersion -lt [version]'0.2.5') { throw 'Upgrade RS for Agent controls' }
+if ([version](Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.ProductVersion -lt [version]'0.2.6') { throw 'Upgrade RS for MCP and per-download routing' }
 $state = & $exe agent-status | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or !$state.result.defaultMode) { throw 'Agent status unavailable' }
 $state.result
@@ -96,7 +96,10 @@ $state.result
 Install RS on the Windows machine where the agent runs commands. Append the following instruction to each client's user rules, or distribute it through your shared instructions. Keep existing rules. Substitute the full `$exe` path from the check above for `<RS_EXE>`. Start a new session so the client reloads its instructions.
 
 ```text
-For direct HTTP(S) file downloads on Windows, use Ghost Downloader RS at "<RS_EXE>".
+For HTTP(S) file downloads on Windows, prefer the Ghost Downloader RS MCP.
+Call ghost_add(url, folder) once, then ghost_wait(task_id) on result[0].taskId.
+Reuse the ID after timeouts. For a trusted mainland China mirror use no_proxy=true.
+If MCP is unavailable, use "<RS_EXE>" and add --no-proxy for that mirror.
 Set GHOSTDL_MODE=agent for each downloader process. Submit once with
 add <URL> --folder <absolute-folder> --conflict keep. Parse JSON, save result[0].taskId
 and run wait <taskId> --timeout 600. On timeout query or wait on the same ID.
@@ -115,6 +118,46 @@ Use the default auto policy for several downloads. On the final wait add
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | `~/.copilot/copilot-instructions.md` |
 
 For a single project, use the instruction file your client reads in that repository. To verify adoption, ask for a small file you can download and check that the agent reports an RS task ID and the saved path. Process detection only routes calls that reach RS. For enforced use, configure the host's download tool to call the CLI. A remote agent needs access to a Windows runner with RS installed.
+
+### MCP and Magpie
+
+RS v0.2.6 includes a stdio MCP server. Let the client or Magpie start `Ghost-Downloader-RS.exe mcp`. Tool discovery and status checks leave the download service stopped. The first `ghost_add` starts it. Subsequent calls run the CLI logic in the MCP process and reuse the same download queue. Closing the input stream exits the MCP process. Active transfers finish independently. No Windows startup entry is needed.
+
+For clients with an `mcpServers` configuration, merge this entry and replace the example path with the [installed executable](#locate-and-verify-the-cli).
+
+```json
+{
+  "mcpServers": {
+    "ghost-downloader": {
+      "command": "C:\\Users\\YOUR_NAME\\AppData\\Local\\Programs\\Ghost Downloader RS\\Ghost-Downloader-RS.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+If you manage clients with Magpie, register the server once using `$exe` from the path check. Edit the recipient list for your clients. Skip the manual JSON entry on these clients. The example keeps the absolute path local to this PC. Magpie's shared router can serve multiple clients from one MCP process.
+
+```powershell
+magpie library mcp add ghost-downloader "$exe" mcp 'agents=codex,opencode,dsh,gemini,antigravity' idle=90 call-timeout=120 --local
+magpie library mcp show ghost-downloader
+```
+
+Open a new client session. Check `ghost_agent_status({})`, then call `ghost_add` with `{"url":"https://example.org/archive.zip","folder":"D:\\Downloads"}` using your actual URL and absolute folder. Keep `result[0].taskId`. Call `ghost_wait` with `{"task_id":"ID","timeout":20}`, adding `"keepalive":"exit"` on the last wait. Check `isError`, `status`, the saved path and the publisher's checksum when available. Repeat a timed-out wait with the same ID. `ghost_task` looks up a task, `ghost_probe` inspects an HTTP(S) URL on a running backend, and `ghost_agent_release` releases a hold. If an idle backend has already exited, use the CLI's `task ID` in the same Agent queue to read the saved record.
+
+### Proxy and instance selection
+
+New desktop and Agent profiles follow Windows or environment proxy settings. Use `--no-proxy` or `--proxy direct` for a direct HTTP(S) request, or `--proxy system` to override a saved custom proxy. These options apply to `add` and `probe`. The choice follows the transfer through retries and resume. Other downloads keep their own settings.
+
+For public datasets, assets and libraries, an agent can prefer a trusted mainland China mirror in that region. Set `no_proxy: true` for that MCP request or pass `--no-proxy` to the CLI. For an origin retry, omit this override. Keep credentials and signed URLs on the publisher's service. Built-in GitHub and Hugging Face mirrors bypass the proxy by default. For package managers, set the mirror and direct routing only for that command.
+
+Submit parallel downloads to the default queue first. Use `--instance build1` only when you need a separate process, pipe, settings and task history. Repeat the same name on `wait`, `task`, `agent-status` and `agent-release`, or pass `"instance":"build1"` to each MCP call. Names are case insensitive, 1–32 ASCII letters, digits, underscores or hyphens, starting with a letter or digit. Each named instance starts on demand. The default `keep` policy preserves existing files.
+
+```powershell
+$job = & $exe add $mirrorUrl --folder $folder --no-proxy --instance build1 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$job.result[0].taskId) { throw 'Check the add response' }
+& $exe wait $job.result[0].taskId --instance build1 --timeout 600 --agent-keepalive exit
+```
 
 ## Command line
 

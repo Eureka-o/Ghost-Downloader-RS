@@ -85,6 +85,8 @@ pub(super) struct Endpoint {
     pub data_dir: Option<PathBuf>,
     pub no_start: bool,
     pub keep_alive: Option<AgentKeepAlive>,
+    pub instance: Option<String>,
+    pub force_agent: bool,
 }
 
 pub(super) fn keep_alive(value: &str) -> Result<AgentKeepAlive> {
@@ -104,6 +106,7 @@ pub(super) fn keep_alive(value: &str) -> Result<AgentKeepAlive> {
 
 #[derive(Default)]
 pub(super) struct Transfer {
+    pub direct: Option<bool>,
     pub folder: Option<PathBuf>,
     pub name: Option<String>,
     pub headers: BTreeMap<String, String>,
@@ -243,6 +246,19 @@ fn parse_request(verb: Verb, args: &[String]) -> Result<Invocation> {
         };
         match name {
             "--help" if joined.is_none() => return Ok(Invocation::Text(help(Some(verb)))),
+            "--instance" if verb != Verb::RpcStatus => {
+                request.endpoint.instance = Some(crate::agent::instance_name(value()?).ok_or_else(||
+                    CliError::usage("Use 1 to 32 letters, digits, '-' or '_' for --instance, starting with a letter or digit.")
+                )?);
+            }
+            "--no-proxy" if verb.is_transfer() && joined.is_none() => request.transfer.direct = Some(true),
+            "--proxy" if verb.is_transfer() => {
+                request.transfer.direct = Some(match value()? {
+                    "system" => false,
+                    "direct" => true,
+                    _ => return Err(CliError::usage("--proxy accepts system or direct.")),
+                });
+            }
             "--pipe" => request.endpoint.pipe = Some(pipe_name(value()?)?),
             "--data-dir" => request.endpoint.data_dir = Some(absolute_path(value()?)?),
             "--no-start" if joined.is_none() => request.endpoint.no_start = true,
@@ -306,15 +322,18 @@ fn parse_request(verb: Verb, args: &[String]) -> Result<Invocation> {
             }
         }
     }
+    if seen.contains("--proxy") && seen.contains("--no-proxy") {
+        return Err(CliError::usage("Choose either --no-proxy or --proxy."));
+    }
     validate(&request)?;
     Ok(Invocation::Request(request))
 }
 
 fn validate(request: &Request) -> Result<()> {
-    if (request.verb.is_agent_control() || request.endpoint.keep_alive.is_some())
+    if (request.verb.is_agent_control() || request.endpoint.keep_alive.is_some() || request.endpoint.instance.is_some())
         && (request.endpoint.pipe.is_some() || request.endpoint.data_dir.is_some())
     {
-        return Err(CliError::usage("Agent controls require the default Agent endpoint."));
+        return Err(CliError::usage("Agent controls and --instance cannot be combined with --pipe or --data-dir."));
     }
     let count = request.operands.len();
     let valid_count = match request.verb {
@@ -439,10 +458,10 @@ fn selection(raw: &str) -> Result<Vec<usize>> {
 }
 
 fn help(verb: Option<Verb>) -> String {
-    let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n\nAgent downloads\n  --agent-keepalive auto|session|exit|SECONDS (1..3600)\n  auto keeps the service for 15s, 120s or 300s based on accepted downloads in 60s.\n  session follows a detected host. Use exit on the final wait to release your hold.\n  GHOSTDL_MODE=agent selects the Agent queue for scripts. Use it consistently.\n  GHOSTDL_AGENT_KEEPALIVE sets the default for add/start. GHOSTDL_AGENT_SESSION separates callers.\n  agent-status and agent-release never start a service or stop active work.\n\nJSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
+    let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n  --instance NAME  isolated Agent queue, repeat this option for every call\n\nHTTP routing for add and probe\n  --no-proxy (alias --proxy direct)  --proxy system\n  Overrides this request only. New profiles follow the system proxy.\n\nAgent downloads\n  --agent-keepalive auto|session|exit|SECONDS (1..3600)\n  auto keeps the service for 15s, 120s or 300s based on accepted downloads in 60s.\n  session follows a detected host. Use exit on the final wait to release your hold.\n  GHOSTDL_MODE=agent selects the Agent queue for scripts. Use it consistently.\n  GHOSTDL_AGENT_KEEPALIVE sets the default for add/start. GHOSTDL_AGENT_SESSION separates callers.\n  agent-status and agent-release never start a service or stop active work.\n\nJSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
     if let Some(verb) = verb {
         if verb.is_agent_control() {
-            return format!("Ghost-Downloader-RS.exe {}\n\nReads the Agent service without starting it. agent-release drops only your hold.\ndefaultMode is the queue add/wait will use. For scripts set GHOSTDL_MODE=agent on both.\npolicy and idleSeconds describe this caller. otherHolds counts other callers.\nremainingSeconds is the shared idle countdown, null during work or a live session.\nUse --agent-keepalive auto for unknown workloads, 1..3600 for a known gap,\nsession to follow a host or exit on the final wait.", verb.usage());
+            return format!("Ghost-Downloader-RS.exe {}\n\nUse --instance NAME for a named queue.\nReads the Agent service without starting it. agent-release drops only your hold.\ndefaultMode is the queue add/wait will use. For scripts set GHOSTDL_MODE=agent on both.\npolicy and idleSeconds describe this caller. otherHolds counts other callers.\nremainingSeconds is the shared idle countdown, null during work or a live session.\nUse --agent-keepalive auto for unknown workloads, 1..3600 for a known gap,\nsession to follow a host or exit on the final wait.", verb.usage());
         }
         let details = match verb {
             Verb::Add | Verb::Probe => {
@@ -460,13 +479,38 @@ fn help(verb: Option<Verb>) -> String {
         return format!("Ghost-Downloader-RS.exe {}\n\n{shared}{details}", verb.usage());
     }
     format!(
-        "Ghost Downloader RS terminal commands\n\n  add            Create and start transfers\n  probe          Inspect a URL or file list\n  tasks          List tasks\n  task           Show a task\n  pause          Pause tasks\n  start          Resume paused or failed tasks\n  remove         Remove tasks\n  wait           Wait for terminal task states\n  rpc-status     Show aria2 RPC state\n  agent-status   Inspect Agent holds and shared idle countdown\n  agent-release  Release only this caller's hold after work\n  help           Show help for a command\n  version        Print the version\n\n{shared}"
+        "Ghost Downloader RS terminal commands\n\n  add            Create and start transfers\n  probe          Inspect a URL or file list\n  tasks          List tasks\n  task           Show a task\n  pause          Pause tasks\n  start          Resume paused or failed tasks\n  remove         Remove tasks\n  wait           Wait for terminal task states\n  rpc-status     Show aria2 RPC state\n  agent-status   Inspect Agent holds and shared idle countdown\n  agent-release  Release only this caller's hold after work\n  mcp            Serve MCP over stdio for an Agent client\n  help           Show help for a command\n  version        Print the version\n\n{shared}"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_selection_and_per_transfer_routing_are_independent() {
+        let parse_args = |args: &[&str]| parse(&args.iter().map(|v| v.to_string()).collect::<Vec<_>>()).unwrap();
+        for (args, direct) in [
+            (vec!["add", "https://example.test", "--instance", "Job_1", "--no-proxy"], Some(true)),
+            (vec!["probe", "https://example.test", "--instance=job_1", "--proxy=system"], Some(false)),
+            (vec!["agent-status", "--instance", "JOB_1"], None),
+        ] {
+            let Ok(Invocation::Request(req)) = parse_args(&args) else { panic!() };
+            assert_eq!(req.endpoint.instance.as_deref(), Some("job_1"));
+            assert_eq!(req.transfer.direct, direct);
+        }
+        for args in [
+            vec!["agent-status", "--instance", "../bad"],
+            vec!["tasks", "--instance", "x", "--data-dir", "tmp"],
+            vec!["tasks", "--instance", "x", "--pipe", "demo"],
+            vec!["rpc-status", "--instance", "x"],
+            vec!["add", "https://example.test", "--proxy", "system", "--no-proxy"],
+            vec!["add", "https://example.test", "--proxy", "other"],
+            vec!["tasks", "--no-proxy"],
+        ] {
+            assert!(parse_args(&args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn discovery_flags_cannot_fall_back_to_the_desktop_launcher() {

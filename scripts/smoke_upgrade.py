@@ -157,13 +157,16 @@ def main():
     otherData = root / "other data"
     agentLocal = root / "agent-local"
     agentData = agentLocal / "GhostDownloaderRS" / "Agent"
+    repairAgentData = agentData / "instances" / "profile-repair"
     oldData.mkdir()
     otherData.mkdir()
-    old = other = agent = None
+    old = other = agent = repairAgent = None
     otherPipe = rf"\\.\pipe\GhostDownloaderRS.UpgradeSmoke.{uuid.uuid4().hex}"
     user = os.environ.get("USERNAME", os.environ.get("USER", "user"))
     tag = "".join(c if c.isascii() and c.isalnum() else "_" for c in user)[:32] or "user"
     defaultPipe = rf"\\.\pipe\GhostDownloaderRS.Ipc.{tag}"
+    agentPipe = defaultPipe + ".Agent"
+    repairAgentPipe = agentPipe + ".Instance.repair"
     try:
         runInstaller(previous, "/S", f"/D={install}")
         record = registration()
@@ -204,7 +207,7 @@ def main():
                         (folder / name).write_bytes(content)
                 agent = subprocess.Popen([str(install / EXE), "--agent-daemon"],
                                          env=dict(os.environ, LOCALAPPDATA=str(agentLocal)))
-                waitPipe(defaultPipe + ".Agent", agent)
+                waitPipe(agentPipe, agent)
             old = subprocess.Popen([str(install / EXE), "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
             upgradeWithOpenWindow(setup, install, agent)
@@ -229,18 +232,41 @@ def main():
 
         (install / "app" / "assets" / "logo.ico").unlink()
         if args.old_version == "0.2.3":
+            repairAgentData.mkdir(parents=True, exist_ok=True)
+            repairFolders = (oldData, agentData, repairAgentData, otherData)
+            for folder in repairFolders:
+                for name, content in markers.items():
+                    (folder / name).write_bytes(content)
+
             old = subprocess.Popen([str(install / EXE), "--silent", "--no-tray", "--no-auto-exit",
                                     "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
-            agent = subprocess.Popen([str(install / EXE), "--agent-daemon"],
-                                     env=dict(os.environ, LOCALAPPDATA=str(agentLocal)))
-            waitPipe(defaultPipe + ".Agent", agent)
+            agentEnv = dict(os.environ, LOCALAPPDATA=str(agentLocal))
+            agent = subprocess.Popen([str(install / EXE), "--agent-daemon"], env=agentEnv)
+            waitPipe(agentPipe, agent)
+            repairAgent = subprocess.Popen([str(install / EXE), "--agent-daemon", "--instance", "repair"],
+                                           env=agentEnv)
+            waitPipe(repairAgentPipe, repairAgent)
+            # Keep both Agents alive beyond the installer timeout so an idle exit cannot pass the repair check.
+            for instanceArgs in ((), ("--instance", "repair")):
+                subprocess.run([str(install / EXE), "tasks", "--no-start",
+                                "--agent-keepalive", "300", *instanceArgs],
+                               env=dict(agentEnv, GHOSTDL_MODE="agent"), timeout=15, check=True)
+            repairProcesses = (("desktop daemon", old), ("default Agent", agent),
+                               ("named Agent repair", repairAgent))
+            for label, process in repairProcesses:
+                require(process.poll() is None, f"{label} exited before repair")
         runInstaller(setup, "/S")
-        if agent is not None:
-            require(agent.wait(timeout=10) == 0 and old.wait(timeout=10) == 0,
-                    "repair did not shut both daemons down gracefully")
-            print("PASS repair gracefully closed both installed desktop and Agent processes", flush=True)
+        if repairAgent is not None:
+            for label, process in repairProcesses:
+                require(process.wait(timeout=10) == 0, f"{label} did not exit normally during repair")
+            for folder in repairFolders:
+                for name, content in markers.items():
+                    require((folder / name).read_bytes() == content,
+                            f"repair changed user file: {folder / name}")
+            print("PASS repair gracefully closed desktop and both Agents; data retained", flush=True)
         require(other.poll() is None, "reinstall stopped the unrelated daemon")
+        waitPipe(otherPipe, other)
         checkPayload(stage, install)
         checkRegistration(install, args.version)
         for name, content in markers.items():
@@ -255,7 +281,8 @@ def main():
               "repair and uninstall retained user files", flush=True)
     finally:
         for process, executable, pipe, data in ((old, install / EXE, defaultPipe, oldData),
-                                                 (agent, install / EXE, defaultPipe + ".Agent", agentData),
+                                                 (agent, install / EXE, agentPipe, agentData),
+                                                 (repairAgent, install / EXE, repairAgentPipe, repairAgentData),
                                                  (other, stage / EXE, otherPipe, otherData)):
             if process is not None and process.poll() is None:
                 try:

@@ -75,7 +75,7 @@ pub enum ProxyMode {
 
 impl Default for ProxyMode {
     fn default() -> Self {
-        Self::Direct
+        Self::System
     }
 }
 
@@ -94,7 +94,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            mode: ProxyMode::Direct,
+            mode: ProxyMode::default(),
             custom_url: None,
             bypass_proxy_for_mirrors: true,
         }
@@ -596,6 +596,24 @@ mod tests {
         #[cfg(windows)]
         if let Some(known) = windows_known_downloads_folder() {
             assert_eq!(folder, known);
+        }
+    }
+
+    #[test]
+    fn new_profiles_follow_the_system_and_old_explicit_routes_survive() {
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.proxy.mode, ProxyMode::System);
+        assert!(fresh.proxy.bypass_proxy_for_mirrors);
+        for raw in ["{}", r#"{"proxy":{}}"#] {
+            let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+            assert_eq!(cfg.proxy, fresh.proxy);
+        }
+        for mode in ["direct", "custom", "system"] {
+            let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+                "proxy": {"mode": mode, "customUrl": "http://127.0.0.1:18181", "bypassProxyForMirrors": false}
+            })).unwrap();
+            assert_eq!(serde_json::to_value(&cfg.proxy.mode).unwrap(), mode);
+            assert!(!cfg.proxy.bypass_proxy_for_mirrors);
         }
     }
 

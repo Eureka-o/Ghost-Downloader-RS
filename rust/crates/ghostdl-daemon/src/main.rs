@@ -55,6 +55,7 @@ use win32::{SingleInstanceGuard, TrayHandle};
 const LAUNCHER_RETRY_INTERVAL: Duration = Duration::from_millis(120);
 const DESKTOP_HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Default)]
 struct CliArgs {
     silent: bool,
     no_tray: bool,
@@ -144,6 +145,18 @@ fn parse_cli_args(arguments: Vec<String>) -> Option<CliArgs> {
 #[cfg(test)]
 mod launcher_tests {
     use super::*;
+
+    #[test]
+    fn agent_daemon_accepts_only_its_internal_argument_forms() {
+        let parse = |args: &[&str]| {
+            parse_agent_daemon(&args.iter().copied().map(std::ffi::OsString::from).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&["--agent-daemon"]), Ok(None));
+        assert_eq!(parse(&["--agent-daemon", "--instance", "RePaIr"]), Ok(Some("repair".into())));
+        assert!(parse(&["--agent-daemon", "--instance"]).is_err());
+        assert!(parse(&["--agent-daemon", "--instance", "../repair"]).is_err());
+        assert!(parse(&["--agent-daemon", "--instance", "repair", "--shutdown"]).is_err());
+    }
 
     #[test]
     fn extension_wake_is_silent_and_launch_opens_the_window() {
@@ -370,12 +383,31 @@ async fn acquire_desktop_instance<G>(
     }
 }
 
+fn parse_agent_daemon(args: &[std::ffi::OsString]) -> Result<Option<String>, ()> {
+    match args {
+        [mode] if mode == "--agent-daemon" => Ok(None),
+        [mode, flag, name] if mode == "--agent-daemon" && flag == "--instance" => {
+            name.to_str().and_then(agent::instance_name).map(Some).ok_or(())
+        }
+        _ => Err(()),
+    }
+}
+
 fn main() {
     use associations::AssociationInvocation;
     let raw=std::env::args_os().skip(1).collect::<Vec<_>>();
-    let agent_mode = raw.len() == 1 && raw[0] == "--agent-daemon";
-    let associated=associations::parse_invocation(&raw);
+    let agent_mode = raw.first().is_some_and(|arg| arg == "--agent-daemon");
+    let instance = if agent_mode {
+        match parse_agent_daemon(&raw) {
+            Ok(instance) => instance,
+            Err(()) => std::process::exit(2),
+        }
+    } else {
+        None
+    };
+    let associated = if agent_mode { None } else { associations::parse_invocation(&raw) };
     let cli=match &associated{
+        None if agent_mode => CliArgs::default(),
         Some(Err(_))=>return,
         Some(Ok(source))=>{
             let urls=if let AssociationInvocation::Open(source)=source{vec![source.as_str().to_string()]}else{Vec::new()};
@@ -384,6 +416,9 @@ fn main() {
         None=>{
             let Ok(args)=raw.into_iter().map(|s|s.into_string()).collect::<Result<Vec<_>,_>>() else{return};
             if let Some(code)=cli::dispatch(&args){std::process::exit(code);}
+            if args.iter().any(|arg| arg == "--agent-daemon") {
+                std::process::exit(2);
+            }
             let Some(args)=parse_cli_args(args)else{return};
             args
         }
@@ -396,7 +431,12 @@ fn main() {
     };
     let idle_exit_override = cli.idle_exit_secs.map(Duration::from_secs);
     let (pipe_name, data_dir) = if agent_mode {
-        (ghostdl_core::ipc::agent_ipc_pipe_name(), storage::Storage::default_data_dir().join("Agent"))
+        let mut data_dir = storage::Storage::default_data_dir().join("Agent");
+        if let Some(name) = &instance {
+            data_dir.push("instances");
+            data_dir.push(format!("profile-{name}"));
+        }
+        (agent::pipe_name(instance.as_deref()), data_dir)
     } else {
         (cli.pipe_name.unwrap_or_else(default_ipc_pipe_name),
          cli.data_dir.unwrap_or_else(storage::Storage::default_data_dir))
@@ -410,7 +450,7 @@ fn main() {
     }
 
     let _instance_guard = if !isolated_mode {
-        match SingleInstanceGuard::acquire(agent_mode) {
+        match SingleInstanceGuard::acquire(agent_mode, instance.as_deref()) {
             Ok(Some(g)) => Some(g),
             Ok(None) if agent_mode || (cli.silent && cli.urls.is_empty()) => return,
             Ok(None) => {
@@ -423,7 +463,7 @@ fn main() {
                     return;
                 };
                 let Some(guard) = rt.block_on(acquire_desktop_instance(
-                    || SingleInstanceGuard::acquire(false),
+                    || SingleInstanceGuard::acquire(false, None),
                     &pipe_name,
                     command,
                 )) else {

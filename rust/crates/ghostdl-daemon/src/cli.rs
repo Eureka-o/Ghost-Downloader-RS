@@ -2,6 +2,7 @@
 
 mod client;
 mod commands;
+mod mcp;
 mod parse;
 
 use serde_json::{Value, json};
@@ -53,16 +54,34 @@ impl Output {
 /// Call before any GUI initialization or launcher argument parsing.
 /// A non-command invocation is left to the existing launcher.
 pub fn dispatch(args: &[String]) -> Option<i32> {
+    if args == ["mcp"] {
+        attach_parent_if_needed();
+        return Some(mcp::run());
+    }
+    let output = run_once(args, false)?;
+    attach_parent_if_needed();
+    let mut stdout = io::stdout().lock();
+    if stdout
+        .write_all(&output.bytes)
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        return Some(1);
+    }
+    Some(output.code)
+}
+
+fn run_once(args: &[String], force_agent: bool) -> Option<Output> {
     let parsed = parse::parse(args)?.and_then(|invocation| match invocation {
         parse::Invocation::Request(mut request) => {
+            request.endpoint.force_agent = force_agent;
             commands::validate_request(&request)?;
             request.read_login()?;
             Ok(parse::Invocation::Request(request))
         }
         text => Ok(text),
     });
-    attach_parent_if_needed();
-    let output = match parsed {
+    Some(match parsed {
         Ok(parse::Invocation::Text(text)) => Output::line(text, 0),
         Ok(parse::Invocation::Request(request)) => {
             let result = tokio::runtime::Builder::new_current_thread()
@@ -73,9 +92,13 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                     runtime.block_on(async {
                         match client::Client::connect(&request.endpoint, request.verb).await? {
                             client::Connection::Status(status) => {
-                                let agent = crate::agent::use_agent(Some(status.host_detected));
+                                let agent = request.endpoint.forces_agent()
+                                    || crate::agent::use_agent(Some(status.host_detected));
                                 let mut result = json!(status);
                                 result["defaultMode"] = json!(if agent { "agent" } else { "desktop" });
+                                if let Some(instance) = &request.endpoint.instance {
+                                    result["instance"] = json!(instance);
+                                }
                                 Ok(Output::result(result, 0))
                             }
                             client::Connection::Service(mut client) => commands::execute(&mut client, request).await,
@@ -85,16 +108,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             result.unwrap_or_else(Output::error)
         }
         Err(err) => Output::error(err),
-    };
-    let mut stdout = io::stdout().lock();
-    if stdout
-        .write_all(&output.bytes)
-        .and_then(|()| stdout.flush())
-        .is_err()
-    {
-        return Some(1);
-    }
-    Some(output.code)
+    })
 }
 
 fn attach_parent_if_needed() {

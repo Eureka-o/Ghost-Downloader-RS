@@ -29,7 +29,7 @@ use crate::win32::{self, TrayCommand, TrayHandle};
 use ghostdl_core::browser::{
     BrowserPayload, BrowserServerMsg, BrowserTaskSummary, CreateTaskResultStatus,
 };
-use ghostdl_core::config::{AppConfig, ConflictPolicy, GITHUB_SITES};
+use ghostdl_core::config::{AppConfig, ConflictPolicy, GITHUB_SITES, ProxyConfig, ProxyMode};
 use ghostdl_core::filename::{
     extract_url_basename, preserve_title_suffix, sanitize_windows_filename, unique_filename,
 };
@@ -107,6 +107,12 @@ impl UiLaunchState {
     }
 }
 
+#[derive(Default)]
+struct LauncherState {
+    proxy: Option<ProxyConfig>,
+    probe: Option<ProbeHandoff>,
+}
+
 // CLI add first inspects the URL, then submits on the same connection.
 // The client cannot supply the result. Keep only the last daemon probe,
 // briefly, and consume it once for an immediately scheduled direct transfer.
@@ -122,12 +128,13 @@ impl ProbeHandoff {
 
     fn take(mut self, config: &AppConfig, task: &TaskRecord) -> Option<HttpProbe> {
         if self.expired(Instant::now()) || task.provider != ProviderKind::Direct
-            || task.options.proxy.is_some() || !task.headers.is_empty()
+            || !task.headers.is_empty()
         {
             return None;
         }
         let (previous, probe) = self.result.try_recv().ok()?;
-        (previous.proxy == config.proxy && previous.network == config.network
+        (&previous.proxy == task.options.proxy.as_ref().unwrap_or(&config.proxy)
+            && previous.network == config.network
             && probe.info.provider == ProviderKind::Direct
             && probe.info.original_url == task.source_url
             && parse_http_url(&task.source_url).is_ok_and(|url| url.as_str() == probe.info.final_url))
@@ -311,6 +318,8 @@ pub struct DaemonCoordinator {
     config_revision: u64,
     state_revision: Arc<AtomicU64>,
     clients: Option<HttpClients>,
+    // Keep one alternate pool so repeated direct mirror calls share connections.
+    alternate_clients: Option<(ProxyConfig, HttpClients)>,
     hf_token: Option<String>,
     limiter: Arc<GlobalLimiter>,
     worker_budget: Arc<ConnectionPool>,
@@ -344,7 +353,7 @@ pub struct DaemonCoordinator {
     idle_optimized: bool,
     keep_awake: bool,
     auto_exit_override: Option<bool>,
-    launchers: BTreeMap<u64, Option<ProbeHandoff>>,
+    launchers: BTreeMap<u64, LauncherState>,
     agent_lifetimes: Option<crate::agent::Lifetimes>,
     idle_exit_override: Option<Duration>,
     idle_exit_since: Option<Instant>,
@@ -456,6 +465,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         config_revision: 1,
         state_revision: Arc::new(AtomicU64::new(1)),
         clients,
+        alternate_clients: None,
         hf_token,
         limiter,
         worker_budget,
@@ -1142,9 +1152,9 @@ impl DaemonCoordinator {
     fn on_tick(&mut self) {
         self.poll_ui_launch_state();
         let now = Instant::now();
-        for pending in self.launchers.values_mut() {
-            if pending.as_ref().is_some_and(|p| p.expired(now)) {
-                *pending = None;
+        for launcher in self.launchers.values_mut() {
+            if launcher.probe.as_ref().is_some_and(|p| p.expired(now)) {
+                launcher.probe = None;
             }
         }
         if self.snapshot_dirty && self.last_snapshot_at.elapsed() >= SNAPSHOT_THROTTLE {
@@ -1158,6 +1168,7 @@ impl DaemonCoordinator {
         {
             // Drop idle pooled sockets and their buffers before trimming resident pages.
             self.clients = None;
+            self.alternate_clients = None;
             if self.config.efficiency_mode {
                 win32::set_efficiency_mode(true);
             }
@@ -1200,10 +1211,13 @@ impl DaemonCoordinator {
                 continue;
             }
             let mut config=self.config.clone();
-            let pool=if let Some(proxy)=&entry.record.options.proxy{
-                config.proxy=proxy.clone();
-                HttpClients::acquire_with_connection(&mut None,proxy,&self.config.network.connection)
-            }else{HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection)};
+            if let Some(proxy) = &entry.record.options.proxy {
+                config.proxy = proxy.clone();
+            }
+            let pool = HttpClients::for_route(
+                &mut self.clients, &mut self.alternate_clients, &self.config.proxy,
+                &config.proxy, &config.network.connection,
+            );
             let clients = match pool {
                 Ok(clients) => clients,
                 Err(error) => {
@@ -1795,7 +1809,7 @@ impl DaemonCoordinator {
                 if self.shutting_down_sent || self.shutdown_token.is_cancelled() {
                     return;
                 }
-                self.launchers.insert(conn_id, None);
+                self.launchers.insert(conn_id, LauncherState::default());
                 if ready.send(()).is_err() {
                     self.launchers.remove(&conn_id);
                 }
@@ -1848,6 +1862,20 @@ impl DaemonCoordinator {
             }
             IpcCommand::Request { conn_id, command, reply } => {
                 match command {
+                    IpcClientMsg::LauncherProxy { direct } => {
+                        let message = if let Some(launcher) = self.launchers.get_mut(&conn_id) {
+                            launcher.probe = None;
+                            launcher.proxy = Some(ProxyConfig {
+                                mode: if direct { ProxyMode::Direct } else { ProxyMode::System },
+                                custom_url: None,
+                                bypass_proxy_for_mirrors: self.config.proxy.bypass_proxy_for_mirrors,
+                            });
+                            IpcServerMsg::Ack
+                        } else {
+                            IpcServerMsg::Error(TaskError::permanent("launcher_only", "Requires a command-line client.", None))
+                        };
+                        let _ = reply.send((self.cur_state_rev(), message));
+                    }
                     IpcClientMsg::AgentHello { .. } => {
                         let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(
                             TaskError::permanent("agent_only", "Use the Agent pipe handshake.", None),
@@ -1921,8 +1949,13 @@ impl DaemonCoordinator {
                         let msg = self.handle_ipc_create_task(spec);
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
-                    IpcClientMsg::CreateTransfer { spec, options }=>{
-                        let pending = self.launchers.get_mut(&conn_id).and_then(Option::take);
+                    IpcClientMsg::CreateTransfer { spec, mut options }=>{
+                        let pending = self.launchers.get_mut(&conn_id).and_then(|launcher| {
+                            if let Some(proxy) = &launcher.proxy {
+                                options.proxy = Some(proxy.clone());
+                            }
+                            launcher.probe.take()
+                        });
                         let msg=self.create_transfer(spec,options,pending);
                         if let Some(agent) = &mut self.agent_lifetimes
                             && matches!(msg, IpcServerMsg::Created { drafted: false, .. })
@@ -1931,12 +1964,12 @@ impl DaemonCoordinator {
                         }
                         let _=reply.send((self.cur_state_rev(),msg));
                     }
-                    IpcClientMsg::ListFiles {url,ftp_login}=>self.inspect_transfer(url,ftp_login,false,None,false,reply),
-                    IpcClientMsg::ListTorrent{url}=>self.inspect_transfer(url,None,false,None,true,reply),
+                    IpcClientMsg::ListFiles {url,ftp_login}=>self.inspect_transfer(conn_id,url,ftp_login,false,None,false,reply),
+                    IpcClientMsg::ListTorrent{url}=>self.inspect_transfer(conn_id,url,None,false,None,true,reply),
                     IpcClientMsg::ListArchive{url,headers}=>{
                         if let Err(error)=parse_http_url(&url){
                             let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(error)));
-                        }else{self.inspect_transfer(url,None,false,Some(headers),false,reply);}
+                        }else{self.inspect_transfer(conn_id,url,None,false,Some(headers),false,reply);}
                     }
                     IpcClientMsg::Schedule{action,path,delay_seconds}=>{
                         let result=self.set_completion(&action,path,delay_seconds);
@@ -1990,16 +2023,16 @@ impl DaemonCoordinator {
                             }
                         });
                     }
-                    IpcClientMsg::ProbeFtp {url,ftp_login}=>self.inspect_transfer(url,ftp_login,true,None,false,reply),
+                    IpcClientMsg::ProbeFtp {url,ftp_login}=>self.inspect_transfer(conn_id,url,ftp_login,true,None,false,reply),
                     IpcClientMsg::ProbeUrl { url, mut headers } => {
-                        let handoff = self.launchers.get_mut(&conn_id).map(|pending| {
+                        let handoff = self.launchers.get_mut(&conn_id).map(|launcher| {
                             let (tx, result) = oneshot::channel();
                             let until = Arc::new(OnceLock::new());
-                            *pending = Some(ProbeHandoff { until: until.clone(), result });
+                            launcher.probe = Some(ProbeHandoff { until: until.clone(), result });
                             (tx, until)
                         });
                         if transfers::is_ftp(&url){
-                            self.inspect_transfer(url,None,true,None,false,reply);
+                            self.inspect_transfer(conn_id,url,None,true,None,false,reply);
                             return;
                         }
                         let (url,hint)=match self.translate(&url,&mut headers){
@@ -2007,7 +2040,7 @@ impl DaemonCoordinator {
                             Err(err)=>{let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(err)));return;}
                         };
                         if transfers::implicit_torrent(&url){
-                            self.inspect_transfer(url,None,false,None,true,reply);
+                            self.inspect_transfer(conn_id,url,None,false,None,true,reply);
                             return;
                         }
                         if transfers::is_ed2k(&url){
@@ -2015,15 +2048,14 @@ impl DaemonCoordinator {
                             let _=reply.send((self.cur_state_rev(),result));
                             return;
                         }
-                        if transfers::is_ftp(&url){self.inspect_transfer(url,None,true,None,false,reply);return;}
-                        let clients = match HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection) {
-                            Ok(clients) => clients,
+                        if transfers::is_ftp(&url){self.inspect_transfer(conn_id,url,None,true,None,false,reply);return;}
+                        let (cfg, clients) = match self.inspection_network(conn_id) {
+                            Ok(network) => network,
                             Err(error) => {
                                 let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(error)));
                                 return;
                             }
                         };
-                        let cfg = self.config.clone();
                         let tok = self.hf_token.clone();
                         let rev_ref = self.state_revision.clone();
                         tokio::spawn(async move {
@@ -2619,6 +2651,7 @@ impl DaemonCoordinator {
 
         if proxy_changed || self.config.network.connection!=next.network.connection {
             self.clients = None;
+            self.alternate_clients = None;
         }
         let ws_changed = next.browser.enabled != self.config.browser.enabled
             || next.browser.port != self.config.browser.port
@@ -3236,6 +3269,8 @@ mod view_tests {
         changed.proxy.bypass_proxy_for_mirrors = !changed.proxy.bypass_proxy_for_mirrors;
         assert!(handoff().take(&changed, &task).is_none());
         task.options.proxy = Some(cfg.proxy.clone());
+        assert!(handoff().take(&cfg, &task).is_some());
+        task.options.proxy.as_mut().unwrap().mode = ProxyMode::Direct;
         assert!(handoff().take(&cfg, &task).is_none());
         task.options.proxy = None;
         task.headers.insert("x-test".into(), "custom".into());

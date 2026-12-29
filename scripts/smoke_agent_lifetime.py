@@ -193,17 +193,24 @@ class Client:
         self.process.stdin.write(json.dumps([[str(self.exe), *map(str, args)], env or {}]) + "\n")
         self.process.stdin.flush()
 
-    def invoke(self, deadline, *args, env=None):
+    def invoke(self, deadline, *args, env=None, usageError=False):
         self.send(*args, env=env)
+        return self.receive(deadline, *args, usageError=usageError)
+
+    def receive(self, deadline, *args, usageError=False):
         try:
             line = self.replies.get(timeout=remaining(deadline))
         except queue.Empty as error:
             raise RuntimeError(f"CLI timed out: {args}") from error
         require(line is not None, f"CLI worker exited while handling {args}")
         code, out, err = json.loads(line)
-        require(code == 0 and len(out.splitlines()) == 1,
+        require(code == (2 if usageError else 0) and len(out.splitlines()) == 1,
                 f"{args}: exit {code}, stdout={out!r}, stderr={err!r}")
-        return json.loads(out)["result"]
+        reply = json.loads(out)
+        if usageError:
+            require(reply["error"]["code"] == "usage", f"{args}: {reply}")
+            return
+        return reply["result"]
 
     def close(self, deadline):
         self.process.stdin.close()
@@ -370,6 +377,124 @@ def checkPolicies(exe, root, env, host, windows, streams, processes, pipe, url, 
     second.close(deadline)
 
 
+def checkInstances(first, second, deadline, windows, processes, agentPipe, agentData, folder, origin, exe, env):
+    firstName = "A"
+    secondName = "B" + "2" * 28 + "-Z_"
+    firstEndpoint = ("--instance", firstName)
+    secondEndpoint = ("--instance", secondName)
+    firstPipe = agentPipe + ".Instance." + firstName.lower()
+    secondPipe = agentPipe + ".Instance." + secondName.lower()
+
+    for name in ("", "-leading", "_leading", "A" * 33, "é", "../escape", r"a\b", "a.b", "a b"):
+        first.invoke(deadline, "agent-status", "--instance", name, usageError=True)
+    for option, value in (("--pipe", firstPipe), ("--data-dir", agentData)):
+        first.invoke(deadline, "tasks", "--no-start", *firstEndpoint, option, value, usageError=True)
+    first.invoke(deadline, "wait", "unused", "--no-start", *firstEndpoint, "--no-proxy",
+                 usageError=True)
+
+    shared = folder / "instances"
+    shared.mkdir()
+    config = (agentData / "config.json").read_bytes()
+    profiles = [agentData / "instances" / f"profile-{name.lower()}" for name in (firstName, secondName)]
+    for profile in profiles:
+        profile.mkdir(parents=True)
+        (profile / "config.json").write_bytes(config)
+    # Only the second add requests direct routing. Any accidental use of its
+    # configured HTTP proxy during inspection or download will fail.
+    blocked = {"mode": "custom", "customUrl": "http://127.0.0.1:1"}
+    (profiles[1] / "config.json").write_text(json.dumps({**json.loads(config), "proxy": blocked}),
+                                            encoding="utf-8")
+
+    base = f"http://127.0.0.1:{origin.server_port}"
+    add = ("-o", shared, "--name", "same.bin", "--conflict", "keep", "--agent-keepalive", "120")
+    firstAdd = ("add", base + "/resume.bin", *add, *firstEndpoint)
+    secondAdd = ("add", base + "/archive.zip", *add, *secondEndpoint, "--no-proxy")
+    require(windows.pipePid(firstPipe) is None and windows.pipePid(secondPipe) is None,
+            "Expected both named Agent pipes to be cold")
+    origin.resume.clear()
+    try:
+        first.send(*firstAdd)
+        second.send(*secondAdd)
+        firstTask, = first.receive(deadline, *firstAdd)
+        secondTask, = second.receive(deadline, *secondAdd)
+    finally:
+        origin.resume.set()
+    firstId, secondId = firstTask["taskId"], secondTask["taskId"]
+    require(firstId != secondId, f"Named Agents share task ID {firstId}")
+    firstPid, firstAgent = windows.openServer(firstPipe, deadline, processes)
+    secondPid, secondAgent = windows.openServer(secondPipe, deadline, processes)
+    require(firstPid != secondPid and windows.pipePid(agentPipe) is None,
+            f"Named Agents did not start independently: {firstPid}, {secondPid}")
+
+    targets = []
+    for client, name, pipe, pid, taskId, content in (
+        (first, firstName, firstPipe, firstPid, firstId, origin.content),
+        (second, secondName, secondPipe, secondPid, secondId, origin.zipContent),
+    ):
+        for spelling in (name, name.lower()):
+            endpoint = ("--instance", spelling)
+            status = client.invoke(deadline, "agent-status", *endpoint)
+            require(status["running"] is True and status["instance"] == name.lower()
+                    and status["defaultMode"] == "agent", f"Unexpected named Agent status: {status}")
+            checkTasks(client, deadline, {taskId}, *endpoint)
+            require(windows.pipePid(pipe) == pid, f"Instance {spelling} stopped using PID {pid}")
+        done, = client.invoke(deadline, "wait", taskId, "--timeout", "12", "--no-start",
+                              "--instance", name)
+        target = Path(done["outputFolder"]) / done["name"]
+        require(done["taskId"] == taskId and done["status"] == "completed" and not done["error"],
+                f"Unexpected named Agent completion: {done}")
+        targets.append((target, content))
+    names = {target.name for target, _ in targets}
+    actual = {path.name for path in shared.iterdir()}
+    require(len(names) == 2 and "same.bin" in names and actual == names,
+            f"Concurrent keep downloads did not leave two separate files: {actual}")
+    for target, content in targets:
+        require(target.parent.samefile(shared) and target.read_bytes() == content,
+                f"Wrong output for named Agent: {target}")
+
+    # Reuse the same task and processes to exercise the packaged MCP entry.
+    calls = [
+        ("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "workflow", "version": "1"}}),
+        ("notifications/initialized", {}), ("tools/list", {}),
+        ("tools/call", {"name": "ghost_agent_status", "arguments": {}}),
+        ("tools/call", {"name": "ghost_wait", "arguments": {"instance": firstName, "task_id": firstId}}),
+    ]
+    messages = [dict(jsonrpc="2.0", method=method, params=params, **({} if i == 1 else {"id": i}))
+                for i, (method, params) in enumerate(calls)]
+    reply = subprocess.run([exe, "mcp"], env=env, check=True, capture_output=True, encoding="utf-8",
+                           input="".join(json.dumps(msg) + "\n" for msg in messages),
+                           timeout=min(12, remaining(deadline)))
+    hello, tools, cold, warm = [json.loads(line)["result"] for line in reply.stdout.splitlines()]
+    require(hello["protocolVersion"] == "2025-06-18" and len(tools["tools"]) == 6
+            and not cold["structuredContent"]["result"]["running"] and windows.pipePid(agentPipe) is None
+            and warm["structuredContent"]["result"][0]["taskId"] == firstId
+            and windows.pipePid(firstPipe) == firstPid, "MCP did not reuse the CLI queue")
+    require(json.loads((profiles[1] / "config.json").read_bytes())["proxy"]["mode"] == "custom",
+            "A per-transfer direct override changed the saved proxy")
+    print("PASS MCP stdio discovery, cold status, CLI queue reuse and per-transfer direct routing", flush=True)
+
+    done, = first.invoke(deadline, "wait", firstId, "--timeout", "5", "--no-start",
+                         "--agent-keepalive", "exit", *firstEndpoint)
+    require(done["taskId"] == firstId and done["status"] == "completed" and not done["error"],
+            f"Unexpected final wait: {done}")
+    require(windows.hasExited(firstAgent, min(6, remaining(deadline)))
+            and windows.api.GetExitCodeProcess(firstAgent) == 0 and windows.pipePid(firstPipe) is None,
+            f"Final wait did not stop named Agent PID {firstPid}")
+    checkTasks(second, deadline, {secondId}, *secondEndpoint)
+    require(not windows.hasExited(secondAgent) and windows.pipePid(secondPipe) == secondPid,
+            f"Final wait interrupted the other named Agent PID {secondPid}")
+
+    second.invoke(deadline, "agent-release", *secondEndpoint)
+    require(windows.hasExited(secondAgent, min(6, remaining(deadline)))
+            and windows.api.GetExitCodeProcess(secondAgent) == 0 and windows.pipePid(secondPipe) is None,
+            f"Release did not stop named Agent PID {secondPid}")
+    for profile, taskId in zip(profiles, (firstId, secondId)):
+        records = {path.stem for path in (profile / "tasks").glob("*.json")}
+        require(records == {taskId}, f"Unexpected persisted tasks in {profile}: {records}")
+    print(f"PASS named Agent PIDs {firstPid} and {secondPid}: isolated queues, files and exit", flush=True)
+
+
 def checkLifetime(exe, root, origin, started):
     url = f"http://127.0.0.1:{origin.server_port}/agent.bin"
     content = origin.content
@@ -508,8 +633,12 @@ def checkLifetime(exe, root, origin, started):
         print(f"PASS Agent exited normally after {elapsed:.1f}s; desktop still serves tasks",
               flush=True)
 
+        deadline = started + 235
         checkPolicies(exe, root, env, host, windows, streams, processes, agentPipe, url,
-                      folder, origin, started + 235)
+                      folder, origin, deadline)
+        peer = Client(windows, streams, exe, env, root)
+        checkInstances(ordinary, peer, deadline, windows, processes, agentPipe, agentData, folder, origin, exe, env)
+        peer.close(deadline)
 
 
 def main():

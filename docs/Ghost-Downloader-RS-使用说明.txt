@@ -61,6 +61,16 @@ if ($LASTEXITCODE -ne 0 -or $done.result[0].status -ne "completed") { throw "请
 $file = Join-Path $done.result[0].outputFolder $done.result[0].name
 Get-Item -LiteralPath $file -ErrorAction Stop
 
+让 Agent 使用内置 MCP
+
+• 在客户端添加 stdio 服务 ghost-downloader。命令使用安装目录中 Ghost-Downloader-RS.exe 的完整路径，参数单独填 mcp。无需添加开机启动项。使用 Magpie 时，按前文取得 $exe，根据需要选择客户端，执行以下命令即可。
+magpie library mcp add ghost-downloader "$exe" mcp 'agents=codex,opencode,dsh,gemini,antigravity' idle=90 call-timeout=120 --local
+• 新会话调用 ghost_agent_status 检查连接。列出工具和查看状态不会启动下载后台。首次 ghost_add 按需启动后台，后续下载共用队列。关闭标准输入时 MCP 退出，已提交的下载继续。
+• ghost_add 传 url、绝对目录 folder，按需传 name。保存 result[0].taskId，作为 task_id 传给 ghost_wait。默认等待 20 秒，超时后继续等待同一任务。检查 isError、完成状态和实际文件。最后一次等待可传 keepalive="exit"。
+• ghost_task 可查已有任务，ghost_probe 可在后台运行时探测链接，ghost_agent_release 可释放保留请求。空闲退出后，可在同一 Agent 队列用 CLI 的 task ID 读取已保存记录。
+• 新配置默认跟随系统代理。国内镜像可传 no_proxy=true，或给 CLI 的 add 和 probe 加 --no-proxy。显式指定系统代理用 --proxy system。仅影响本次探测或任务及后续重试、断点续传。带凭据和签名的链接使用原站。
+• 并行下载优先共用默认队列。需要独立进程、配置和队列时，每次 CLI 调用均加 --instance build1，MCP 每次传 instance="build1"。不同名称可同时运行。名称限 1～32 个英文字母、数字、下划线或连字符，以字母或数字开头，不区分大小写。
+
 Agent 如何选择后台保留时间
 
 • 调用前先运行 & $exe agent-status | ConvertFrom-Json，检查 result.defaultMode。若为 agent，可直接使用 add 和 wait。若为 desktop，自动化脚本可先在自身进程中设置 $env:GHOSTDL_MODE = "agent"，后续查询也使用同一环境。

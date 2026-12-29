@@ -475,7 +475,8 @@ async fn handle_pipe_client(
 
         // An agent process has no desktop, browser bridge or configurable RPC listener.
         if agent_mode && !matches!(frame.command,
-            IpcClientMsg::GetState | IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeFtp { .. }
+            IpcClientMsg::GetState | IpcClientMsg::LauncherProxy { .. }
+            | IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeFtp { .. }
             | IpcClientMsg::ListArchive { .. } | IpcClientMsg::ListFiles { .. }
             | IpcClientMsg::ListTorrent { .. } | IpcClientMsg::CreateTransfer { .. }
             | IpcClientMsg::BatchAction { .. } | IpcClientMsg::RpcStatus | IpcClientMsg::ShutdownDaemon

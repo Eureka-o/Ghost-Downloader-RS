@@ -166,6 +166,12 @@ async fn state(client: &mut Client) -> Result<AppState> {
 }
 
 pub(super) async fn execute(client: &mut Client, request: Request) -> Result<Output> {
+    if let Some(direct) = request.transfer.direct {
+        // Require acknowledgement before any URL or credential is sent.
+        if !matches!(client.request(IpcClientMsg::LauncherProxy { direct }).await?, IpcServerMsg::Ack) {
+            return Err(CliError::new("proxy_mode", "The service did not accept the requested proxy mode."));
+        }
+    }
     match request.verb {
         Verb::AgentStatus | Verb::AgentRelease => unreachable!("handled during the Agent handshake"),
         Verb::Add => add(client, &request).await,

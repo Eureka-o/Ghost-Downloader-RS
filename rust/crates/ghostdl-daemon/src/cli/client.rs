@@ -3,7 +3,7 @@ use super::{CliError, Result};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
     AgentKeepAlive, AgentStatus, ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame,
-    agent_ipc_pipe_name, default_ipc_pipe_name, encode_ipc_frame, validate_ipc_frame_len,
+    default_ipc_pipe_name, encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -28,11 +28,15 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(100);
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Endpoint {
+    pub(super) fn forces_agent(&self) -> bool {
+        self.force_agent || self.instance.is_some()
+    }
+
     fn agent_hello(&self, verb: Verb) -> Result<Option<IpcClientMsg>> {
         if verb == Verb::RpcStatus || self.pipe.is_some() || self.data_dir.is_some() {
             return Ok(None);
         }
-        if !verb.is_agent_control() && !crate::agent::use_agent(None) {
+        if !self.forces_agent() && !verb.is_agent_control() && !crate::agent::use_agent(None) {
             if self.keep_alive.is_some() {
                 return Err(CliError::usage(
                     "Set GHOSTDL_MODE=agent for all commands in this script.",
@@ -79,7 +83,7 @@ impl Endpoint {
             dir.hash(&mut key);
             format!(r"\\.\pipe\GhostDownloaderRS.Cli.{:016x}", key.finish())
         } else if agent {
-            agent_ipc_pipe_name()
+            crate::agent::pipe_name(self.instance.as_deref())
         } else {
             default_ipc_pipe_name()
         }
@@ -90,6 +94,9 @@ impl Endpoint {
         let exe = std::env::current_exe().map_err(|_| error())?;
         let mut child = Command::new(exe);
         child.arg(if agent { "--agent-daemon" } else { "--silent" });
+        if let Some(instance) = &self.instance {
+            child.args(["--instance", instance.as_str()]);
+        }
         if let Some(dir) = &self.data_dir {
             child
                 .arg("--no-tray")

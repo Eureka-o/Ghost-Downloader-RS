@@ -36,6 +36,30 @@ impl HttpClients {
         Self::custom_proxy(proxy).map(|_| ())
     }
 
+    /// Reuse the matching pool from inspection through transfer. Never share a
+    /// pool across routes or retain credentials from a per-task custom proxy.
+    pub fn for_route(
+        primary: &mut Option<Self>,
+        alternate: &mut Option<(ProxyConfig, Self)>,
+        default: &ProxyConfig,
+        route: &ProxyConfig,
+        connection: &ConnectionSettings,
+    ) -> Result<Self, TaskError> {
+        if default == route {
+            return Self::acquire_with_connection(primary, route, connection);
+        }
+        if let Some((key, clients)) = alternate.as_ref()
+            && key == route
+        {
+            return Ok(clients.clone());
+        }
+        let clients = Self::acquire_with_connection(&mut None, route, connection)?;
+        if route.mode != ProxyMode::Custom && route.custom_url.is_none() {
+            *alternate = Some((route.clone(), clients.clone()));
+        }
+        Ok(clients)
+    }
+
     /// Invalidate the cache when either the proxy or the connection settings change.
     pub fn acquire_with_connection(
         cache: &mut Option<Self>,

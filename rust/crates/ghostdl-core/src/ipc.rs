@@ -216,6 +216,8 @@ pub enum IpcClientMsg {
         submitting: bool,
     },
     GetState,
+    /// Only changes inspections and transfers on this launcher connection.
+    LauncherProxy { direct: bool },
     StorageStatus,
     SwitchStorage{portable:bool,migrate:bool},
     Panel(PanelAction),

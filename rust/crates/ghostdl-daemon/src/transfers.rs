@@ -59,7 +59,19 @@ pub(super) fn validate_options(spec:&CreateTaskSpec,options:&TransferOptions)->R
     Ok(())
 }
 impl DaemonCoordinator{
-    pub(super) fn inspect_transfer(&mut self,url:String,login:Option<FtpLogin>,probe:bool,archive:Option<BTreeMap<String,String>>,torrent:bool,
+    pub(super) fn inspection_network(&mut self, conn_id: u64) -> Result<(AppConfig, HttpClients), TaskError> {
+        let mut cfg = self.config.clone();
+        if let Some(proxy) = self.launchers.get(&conn_id).and_then(|s| s.proxy.as_ref()) {
+            cfg.proxy = proxy.clone();
+        }
+        let clients = HttpClients::for_route(
+            &mut self.clients, &mut self.alternate_clients, &self.config.proxy,
+            &cfg.proxy, &cfg.network.connection,
+        )?;
+        Ok((cfg, clients))
+    }
+
+    pub(super) fn inspect_transfer(&mut self,conn_id:u64,url:String,login:Option<FtpLogin>,probe:bool,archive:Option<BTreeMap<String,String>>,torrent:bool,
         reply:oneshot::Sender<(u64,IpcServerMsg)>){
         let ftp=is_ftp(&url);
         if torrent && !self.config.torrent_enabled{
@@ -76,10 +88,9 @@ impl DaemonCoordinator{
             return;
         }
         if ftp&&let Err(e)=validate_source(&url){let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(e)));return;}
-        let clients=if ftp{None}else{match HttpClients::acquire_with_connection(&mut self.clients,&self.config.proxy,&self.config.network.connection){
-            Ok(v)=>Some(v),Err(err)=>{let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(err)));return;}
+        let (cfg,clients)=if ftp{(self.config.clone(),None)}else{match self.inspection_network(conn_id){
+            Ok((cfg,v))=>(cfg,Some(v)),Err(err)=>{let _=reply.send((self.cur_state_rev(),IpcServerMsg::Error(err)));return;}
         }};
-        let cfg=self.config.clone();
         let token=self.hf_token.clone();
         let tools = if torrent && crate::torrent_pack::needs_runtime_for_preview(&url) {
             Some(self.tools().clone())

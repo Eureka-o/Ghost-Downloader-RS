@@ -253,7 +253,7 @@ class Config(QConfig):
         "GeneralDownload", "SpeedLimitation", 4194304, RangeValidator(1024, 104857600)
     )
     shouldVerifySsl = ConfigItem("GeneralDownload", "shouldVerifySsl", False, BoolValidator(), restart=True)
-    proxyServer = ConfigItem("GeneralDownload", "ProxyServer", "Off", ProxyValidator())
+    proxyServer = ConfigItem("GeneralDownload", "ProxyServer", "Auto", ProxyValidator())
     recentCustomProxy = ConfigItem("GeneralDownload", "RecentCustomProxy", "", RecentCustomProxyValidator())
     preBlockNum = RangeConfigItem("GeneralDownload", "PreBlockNum", 8, RangeValidator(1, 32))
     autoSpeedUp = ConfigItem("GeneralDownload", "AutoSpeedUp", True, BoolValidator())

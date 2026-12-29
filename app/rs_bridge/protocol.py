@@ -191,8 +191,8 @@ def proxyToRust(value: str) -> dict[str, Any]:
 
 def proxyToUi(raw: dict[str, Any] | None) -> str:
     if not isinstance(raw, dict):
-        return "Off"
-    mode = raw.get("mode", "direct")
+        return "Auto"
+    mode = raw.get("mode", "system")
     if mode == "system":
         return "Auto"
     if mode == "custom":

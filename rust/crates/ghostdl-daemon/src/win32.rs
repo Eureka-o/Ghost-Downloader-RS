@@ -88,11 +88,11 @@ unsafe impl Sync for SingleInstanceGuard {}
 impl SingleInstanceGuard {
     /// Returns `Ok(Some(guard))` if this process acquired the daemon mutex,
     /// or `Ok(None)` if another daemon instance already holds it.
-    pub fn acquire(agent: bool) -> Result<Option<Self>, String> {
-        let name = if agent {
-            to_wide(&format!("{DAEMON_MUTEX_NAME}.Agent"))
-        } else {
-            to_wide(DAEMON_MUTEX_NAME)
+    pub fn acquire(agent: bool, instance: Option<&str>) -> Result<Option<Self>, String> {
+        let name = match (agent, instance) {
+            (true, Some(name)) => to_wide(&format!("{DAEMON_MUTEX_NAME}.Agent.Instance.{name}")),
+            (true, None) => to_wide(&format!("{DAEMON_MUTEX_NAME}.Agent")),
+            (false, _) => to_wide(DAEMON_MUTEX_NAME),
         };
         unsafe {
             let handle = CreateMutexW(null(), 0, name.as_ptr());

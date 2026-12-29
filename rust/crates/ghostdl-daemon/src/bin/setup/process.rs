@@ -1,8 +1,10 @@
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
     ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, agent_ipc_pipe_name, default_ipc_pipe_name,
     encode_ipc_frame, validate_ipc_frame_len,
 };
+use std::collections::HashSet;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -14,7 +16,10 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FindClose, FindFirstFileW, FindNextFileW, SECURITY_IDENTIFICATION, SYNCHRONIZE,
+    WIN32_FIND_DATAW,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -64,12 +69,7 @@ pub fn stop(root: &Path) -> Result<(), String> {
         runtime.block_on(async {
             // The verified pipe may be unreachable or unresponsive. Always allow the
             // processes time to exit before falling back to their retained handles.
-            let _ = tokio::time::timeout(IPC_TIMEOUT, async {
-                tokio::join!(
-                    request_shutdown(&processes, default_ipc_pipe_name()),
-                    request_shutdown(&processes, agent_ipc_pipe_name()),
-                )
-            }).await;
+            let _ = tokio::time::timeout(IPC_TIMEOUT, request_shutdowns(&processes)).await;
         });
     }
 
@@ -224,16 +224,82 @@ fn open_target(pid: u32, root: &Path, targets: &[PathBuf; 2]) -> Result<Option<P
     Ok(Some(process))
 }
 
+async fn request_shutdowns(processes: &[Process]) {
+    let mut pipes = HashSet::from([default_ipc_pipe_name(), agent_ipc_pipe_name()]);
+    let mut requests: FuturesUnordered<_> = pipes
+        .iter()
+        .cloned()
+        .map(|pipe| request_shutdown(processes, pipe))
+        .collect();
+    let mut scan = tokio::time::interval(Duration::from_millis(120));
+    loop {
+        tokio::select! {
+            _ = scan.tick() => {
+                if processes.iter().filter(|p| p.is_daemon).all(|p| p.wait(Duration::ZERO) == Ok(true)) {
+                    return;
+                }
+                // A named daemon in the process snapshot may still be opening its pipe.
+                for pipe in named_agent_pipes() {
+                    if pipes.insert(pipe.clone()) {
+                        requests.push(request_shutdown(processes, pipe));
+                    }
+                }
+            }
+            _ = requests.next(), if !requests.is_empty() => {}
+        }
+    }
+}
+
+fn named_agent_pipes() -> Vec<String> {
+    let pattern: Vec<_> = r"\\.\pipe\GhostDownloaderRS.Ipc.*.Agent.Instance.*"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut entry = WIN32_FIND_DATAW::default();
+    let search = unsafe { FindFirstFileW(pattern.as_ptr(), &mut entry) };
+    if search == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut pipes = Vec::new();
+    loop {
+        let end = entry.cFileName.iter().position(|&c| c == 0).unwrap_or(entry.cFileName.len());
+        if let Ok(name) = String::from_utf16(&entry.cFileName[..end]) {
+            let name = name.to_ascii_lowercase();
+            if is_named_agent_pipe(&name) {
+                pipes.push(format!(r"\\.\pipe\{name}"));
+            }
+        }
+        if unsafe { FindNextFileW(search, &mut entry) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(search) };
+    pipes
+}
+
+fn is_named_agent_pipe(name: &str) -> bool {
+    let Some((user, instance)) = name
+        .strip_prefix("ghostdownloaderrs.ipc.")
+        .and_then(|suffix| suffix.split_once(".agent.instance."))
+    else {
+        return false;
+    };
+    (1..=32).contains(&user.len())
+        && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && instance.len() <= 32
+        && instance.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && instance.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 async fn request_shutdown(processes: &[Process], pipe_name: String) -> Option<()> {
     let mut pipe = loop {
-        match ClientOptions::new().open(&pipe_name) {
+        match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&pipe_name) {
             Ok(pipe) => break pipe,
             Err(err)
                 if matches!(err.raw_os_error(), Some(code)
                     if code == ERROR_PIPE_BUSY as i32 || code == ERROR_FILE_NOT_FOUND as i32) =>
             {
-                // A cold daemon may still be loading its task records. Give both
-                // listeners the full IPC deadline unless all matching processes exited.
+                // A cold daemon may still be loading its task records.
                 if processes.iter().filter(|p| p.is_daemon).all(|p| p.wait(Duration::ZERO) == Ok(true)) {
                     return None;
                 }
@@ -285,4 +351,24 @@ async fn read_reply(pipe: &mut NamedPipeClient) -> Option<ServerFrame> {
     let mut payload = vec![0; len];
     pipe.read_exact(&mut payload).await.ok()?;
     serde_json::from_slice(&payload).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_named_agent_pipe;
+
+    #[test]
+    fn recognizes_only_named_agent_pipes() {
+        assert!(is_named_agent_pipe("ghostdownloaderrs.ipc.some_user.agent.instance.repair-2"));
+        for name in [
+            "ghostdownloaderrs.ipc.some_user.agent",
+            "ghostdownloaderrs.ipc.some_user.agent.instance.",
+            "ghostdownloaderrs.ipc.some_user.agent.instance._repair",
+            "ghostdownloaderrs.ipc.some_user.agent.instance.repair.extra",
+            "ghostdownloaderrs.ipc.some_user.agent.instance.repair\\extra",
+            "other.ipc.some_user.agent.instance.repair",
+        ] {
+            assert!(!is_named_agent_pipe(name), "{name}");
+        }
+    }
 }
