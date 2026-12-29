@@ -51,8 +51,9 @@ def value(record, name):
 def waitFor(predicate, description, timeout=60):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if predicate():
-            return
+        result = predicate()
+        if result:
+            return result
         time.sleep(0.2)
     raise RuntimeError(f"timed out waiting for {description}")
 
@@ -71,6 +72,41 @@ def runInstaller(executable, *arguments, expected=0):
     command = subprocess.list2cmdline([str(executable)]) + " " + " ".join(arguments)
     result = subprocess.run(command, executable=str(executable), timeout=80, check=False)
     require(result.returncode == expected, f"{executable.name} returned {result.returncode}, expected {expected}")
+
+
+def upgradeWithOpenWindow(setup, install):
+    # Keep a handle to the exact old UI process throughout the upgrade.
+    import win32api
+    import win32con
+    import win32event
+    import win32gui
+    import win32process
+
+    def findWindow():
+        pids = set()
+
+        def collect(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == "Ghost Downloader RS":
+                pids.add(win32process.GetWindowThreadProcessId(hwnd)[1])
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        for pid in pids:
+            handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION |
+                                          win32con.PROCESS_VM_READ | win32con.SYNCHRONIZE, False, pid)
+            if Path(win32process.GetModuleFileNameEx(handle, 0)).resolve() == install / "Ghost-Downloader-UI.exe":
+                return handle
+            handle.Close()
+        return None
+
+    handle = waitFor(findWindow, "installed UI window", timeout=40)
+    try:
+        runInstaller(setup, "/S")
+        require(win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0,
+                "old UI process is still running")
+    finally:
+        handle.Close()
+    print("PASS installer closed the open window of the previous installation", flush=True)
 
 
 def checkPayload(stage, install):
@@ -156,9 +192,9 @@ def main():
             from smoke_recovery import runRecovery
             runRecovery(install / EXE, defaultPipe, upgrade=lambda: runInstaller(setup, "/S"))
         else:
-            old = subprocess.Popen([str(install / EXE), "--silent", "--no-tray", "--data-dir", str(oldData)])
+            old = subprocess.Popen([str(install / EXE), "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
-            runInstaller(setup, "/S")
+            upgradeWithOpenWindow(setup, install)
             require(old.wait(timeout=60) == 0, "old daemon did not exit normally")
         require(other.poll() is None, "upgrade stopped the unrelated daemon")
         waitPipe(otherPipe, other)

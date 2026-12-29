@@ -174,7 +174,19 @@ def smokeRecovery(exe, origin, profile, output, pipeName, upgrade):
         if restored["receivedBytes"] != offset:
             raise RuntimeError(f"Expected restored offset {offset}: {restored}")
         try:
-            call(client, "TaskAction", {"taskId": taskId, "action": "resume"})
+            if upgrade is None:
+                call(client, "TaskAction", {"taskId": taskId, "action": "resume"})
+            else:
+                # The same task ID must still be usable by an unattended caller.
+                for command in (["start", taskId], ["wait", taskId, "--timeout", "15"]):
+                    result = subprocess.run([exe, *command, "--no-start", "--pipe", pipeName],
+                                            capture_output=True, encoding="utf-8", timeout=25, check=True)
+                    task, = json.loads(result.stdout)["result"]
+                    if task["taskId"] != taskId:
+                        raise RuntimeError(f"CLI returned a different task: {task}")
+                if task["status"] != "completed" or Path(task["outputFolder"]) / task["name"] != target:
+                    raise RuntimeError(f"CLI could not finish the restored download: {task}")
+                print("PASS CLI resumed the original task ID after an in-place upgrade", flush=True)
             waitTask(client, taskId, "completed")
         finally:
             requests = origin.snapshot()
