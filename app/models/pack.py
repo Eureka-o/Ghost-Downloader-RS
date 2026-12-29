@@ -12,6 +12,7 @@ from loguru import logger
 
 from app.config.cfg import cfg, ConfigItem
 from app.install import deleteInstalled
+from app.models.file_type import FileType as FileType
 from app.platform.filesystem import findExecutable
 
 if TYPE_CHECKING:
@@ -28,14 +29,6 @@ if TYPE_CHECKING:
     from app.view.components.setting_card_group import CollapsibleSettingCardGroup
     from app.view.components.setting_cards import RuntimeCard
     from app.view.dialogs.task_drawer import DetailCard, DetailTab
-
-
-@dataclass(frozen=True)
-class FileType:
-    extensions: tuple[str, ...]
-    displayName: str
-    mimeType: str
-    icon: str
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlsplit
 
+from app.models.file_type import FileType
 from app.models.task import TaskError, TaskOptions, TaskStatus
 from app.rs_bridge.acceleration import RsGithubConfig, RsHuggingFaceConfig, RsVirtualPack
 from app.rs_bridge.cards import RsTaskCard
@@ -163,8 +164,7 @@ class RsFeatureService:
             return cls(self._ipc, self._coroutineRunner, parent)
         raise ValueError(f"Unsupported RS page: {cls!r}")
 
-    def fileTypes(self) -> list:
-        from app.models.pack import FileType
+    def fileTypes(self) -> list[FileType]:
         return [FileType((".torrent",), "BitTorrent 种子文件", "application/x-bittorrent", "torrent")]
 
     def uriSchemes(self) -> list:
