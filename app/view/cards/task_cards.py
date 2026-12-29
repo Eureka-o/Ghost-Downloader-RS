@@ -325,7 +325,7 @@ class TaskCard(CardWidget):
             transitionText = {
                 "probing": self.tr("正在探测..."),
                 "pausing": self.tr("正在暂停..."),
-                "finalizing": self.tr("正在合并..."),
+                "finalizing": self.tr("正在校验或保存"),
                 "canceling": self.tr("正在取消..."),
             }.get(rawStatus)
             if transitionText:

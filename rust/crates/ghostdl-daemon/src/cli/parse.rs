@@ -172,14 +172,14 @@ fn decode_login(bytes: &[u8]) -> Result<FtpLogin> {
 pub(super) fn parse(args: &[String]) -> Option<Result<Invocation>> {
     let (first, tail) = args.split_first()?;
     match first.as_str() {
-        "help" => Some(match tail {
+        "help" | "--help" | "-h" => Some(match tail {
             [] => Ok(Invocation::Text(help(None))),
             [verb] => Verb::parse(verb)
                 .map(|verb| Invocation::Text(help(Some(verb))))
                 .ok_or_else(|| CliError::usage("Unknown help topic. Run Ghost-Downloader-RS.exe help.")),
             _ => Err(CliError::usage("Use Ghost-Downloader-RS.exe help [COMMAND].")),
         }),
-        "version" => Some(if tail.is_empty() {
+        "version" | "--version" => Some(if tail.is_empty() {
             Ok(Invocation::Text(format!(
                 "Ghost Downloader RS {}",
                 ghostdl_core::APP_VERSION
@@ -467,6 +467,16 @@ fn help(verb: Option<Verb>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_flags_cannot_fall_back_to_the_desktop_launcher() {
+        for arg in ["--help", "-h", "--version"] {
+            assert!(matches!(parse(&[arg.into()]), Some(Ok(Invocation::Text(_)))));
+        }
+        assert!(matches!(parse(&["--version".into(), "extra".into()]), Some(Err(_))));
+        assert!(parse(&["--silent".into()]).is_none());
+        assert!(parse(&["ghostdownloader://wake".into()]).is_none());
+    }
 
     #[test]
     fn agent_policy_options_are_bounded_and_unambiguous() {

@@ -110,7 +110,7 @@ pub struct BrowserConfig {
     pub port: u16,
     #[serde(default = "default_true")]
     pub auto_select_port: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub should_draft_taken_download: bool,
     #[serde(default)]
     pub pair_token: String,
@@ -122,7 +122,7 @@ impl Default for BrowserConfig {
             enabled: true,
             port: 14370,
             auto_select_port: true,
-            should_draft_taken_download: false,
+            should_draft_taken_download: true,
             pair_token: String::new(),
         }
     }
@@ -268,6 +268,8 @@ pub struct AppConfig {
     pub auto_start: bool,
     #[serde(default = "default_true")]
     pub auto_exit_idle: bool,
+    #[serde(default = "default_idle_exit_secs")]
+    pub idle_exit_secs: u64,
     #[serde(default="default_close_action")]
     pub close_action:String,
     #[serde(default)]
@@ -322,6 +324,9 @@ pub struct Ed2kConfig {
     pub node_lists:Vec<PathBuf>,
 }
 
+fn default_idle_exit_secs() -> u64 {
+    15
+}
 fn default_close_action()->String{"background".to_string()}
 fn default_notice_mode()->String{"system".into()}
 fn default_language()->String{"auto".to_string()}
@@ -358,6 +363,7 @@ impl Default for AppConfig {
             start_in_tray: true,
             auto_start: false,
             auto_exit_idle: true,
+            idle_exit_secs: default_idle_exit_secs(),
             close_action:default_close_action(),
             download_panel:false,
             notify_complete: false,
@@ -409,6 +415,7 @@ impl AppConfig {
     }
 
     pub fn normalize(&mut self) {
+        self.idle_exit_secs = self.idle_exit_secs.clamp(1, 3600);
         self.clipboard_ignore.retain(|k|matches!(k.as_str(),"http"|"github"|"huggingface"|"media"|"torrent"));
         self.clipboard_ignore.sort();self.clipboard_ignore.dedup();
         for keys in [&mut self.settings_order,&mut self.settings_collapsed]{
@@ -598,17 +605,19 @@ mod tests {
         assert!(cfg.auto_exit_idle);
         let value = serde_json::to_value(&cfg).unwrap();
         assert_eq!(value["autoExitIdle"], true);
+        assert_eq!(value["idleExitSecs"], 15);
         assert!(serde_json::from_str::<AppConfig>("{}").unwrap().auto_exit_idle);
         assert!(!serde_json::from_str::<AppConfig>(r#"{"autoExitIdle":false}"#).unwrap().auto_exit_idle);
         assert_eq!(value["hideTrayIcon"], false);
         assert_eq!(value["browser"]["port"], 14370);
         assert_eq!(value["browser"]["autoSelectPort"], true);
         assert_eq!(value["browser"]["pairToken"], "");
-        assert_eq!(cfg.browser.should_draft_taken_download, false);
+        assert!(cfg.browser.should_draft_taken_download);
         assert_eq!(cfg.initial_workers, 8);
         assert_eq!(cfg.min_segment_bytes, 512 * 1024);
         let parsed: AppConfig = serde_json::from_str("{}").unwrap();
-        assert!(!parsed.browser.should_draft_taken_download);
+        assert!(parsed.browser.should_draft_taken_download);
+        assert_eq!(parsed.idle_exit_secs, 15);
         let mut lowered = AppConfig {
             initial_workers: 8,
             max_workers: 3,
@@ -619,6 +628,24 @@ mod tests {
         assert_eq!(lowered.max_workers, 3);
         assert_eq!(lowered.initial_workers, 3);
         assert_eq!(lowered.max_global_workers, 3);
+    }
+
+    #[test]
+    fn desktop_idle_delay_and_browser_preferences_survive_upgrades() {
+        let mut cfg: AppConfig = serde_json::from_str(
+            r#"{"autoExitIdle":false,"browser":{"shouldDraftTakenDownload":false}}"#,
+        ).unwrap();
+        cfg.normalize();
+        assert!(!cfg.auto_exit_idle);
+        assert_eq!(cfg.idle_exit_secs, 15);
+        assert!(!cfg.browser.should_draft_taken_download);
+        for (value, expected) in [(0, 1), (47, 47), (3601, 3600)] {
+            cfg.idle_exit_secs = value;
+            cfg.normalize();
+            assert_eq!(cfg.idle_exit_secs, expected);
+        }
+        let partial: AppConfig = serde_json::from_str(r#"{"browser":{"port":14370}}"#).unwrap();
+        assert!(partial.browser.should_draft_taken_download);
     }
 
     #[test]

@@ -394,6 +394,7 @@ def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_p
                 downloadFolder=str(tmp_path),
                 hideTrayIcon=True,
                 autoExitIdle=True,
+                idleExitSecs=23,
                 closeAction="background",
                 noticeMode="system",
                 notifyComplete=True,
@@ -430,6 +431,14 @@ def test_remote_setting_page_parity_and_session_extra_fields(qapp, qtTrap, tmp_p
         assert hasattr(page, "aria2TokenCard")
         assert hasattr(page, "migrateCard")
         assert hasattr(page, "clipboardAskCard")
+        assert page.idleExitSpin.value() == 23 and page.idleExitSpin.isEnabled()
+        assert (page.idleExitSpin.minimum(), page.idleExitSpin.maximum()) == (1, 3600)
+        cfg.set(cfg.shouldAutoExitIdle, False, save=False)
+        assert not page.idleExitSpin.isEnabled()
+        cfg.set(cfg.shouldAutoExitIdle, True, save=False)
+        assert page.idleExitSpin.isEnabled() and page.idleExitSpin.value() == 23
+        page.idleExitSpin.setValue(31)
+        assert cfg.idleExitSecs.value == 31
         trSetting = lambda s: QCoreApplication.translate("SettingPage", s)
         titles = {card.titleLabel.text() for card in page.findChildren(SettingCard)}
         assert trSetting("保留文件修改时间") in titles

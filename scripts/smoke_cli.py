@@ -119,7 +119,12 @@ def checkCli(exe, root, origin):
             time.sleep(0.1)
         raise RuntimeError("CLI daemon did not shut down")
 
+    for flag, expectedText in (("--version", "Ghost Downloader RS "), ("--help", "agent-status"), ("-h", "add")):
+        probe = subprocess.run([exe, flag], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                               encoding="utf-8", timeout=6, check=True)
+        require(expectedText in probe.stdout, f"Missing CLI discovery output for {flag}")
     invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
+    print("PASS CLI --version, --help and -h exit without launching the desktop", flush=True)
     invoke("wait", "missing", "--timeout", "0", code=2, error="usage")
     invoke("add", url, "--name", "../unsafe.bin", code=2, error="usage")
     invoke("tasks", "--no-start", code=1, error="daemon_unavailable")
@@ -159,6 +164,12 @@ def checkCli(exe, root, origin):
                 "Clients do not share one queue")
         print("PASS CLI concurrent cold start, multi-task wait, Unicode, query string and SHA-256", flush=True)
         measureCli(invoke, origin, folder)
+        longName = "资料🎉" * 100 + ".tar.gz"
+        item, = invoke("add", url, "--folder", folder, "--name", longName, "--conflict", "keep")
+        shortened = completed(item["taskId"])
+        require(shortened.name.endswith(".tar.gz") and len(shortened.name.encode("utf-16-le")) <= 360,
+                f"Invalid long download name: {shortened.name}")
+        print("PASS CLI long Unicode filename preserved .tar.gz and file bytes", flush=True)
 
         # Check the same PowerShell piping pattern that a Windows agent uses.
         script = r"""

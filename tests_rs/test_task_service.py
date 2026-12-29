@@ -123,6 +123,9 @@ def test_task_service_identity_signals_and_actions(qapp):
 
         # Complete -> tasksAllCompleted
         svc.applySnapshot([_summary("t1", "running", 90, 500, 900, 1000)], [], 500, 1)
+        svc.applySnapshot([_summary("t1", "finalizing", 99.9, 0, 1000, 1000)], [], 0, 1)
+        assert svc.overallProgress() == 99.9
+        assert ("completed", "t1") not in events
         svc.applySnapshot([_summary("t1", "completed", 100, 0, 1000, 1000)], [], 0, 0)
         assert ("completed", "t1") in events
         assert ("allCompleted",) in events

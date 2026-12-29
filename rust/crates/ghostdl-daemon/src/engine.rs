@@ -1603,6 +1603,79 @@ fn merge_completed_slots(slots: &mut Vec<SegmentSlot>) {
     }
 }
 
+#[cfg(test)]
+mod tail_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn split_prefers_longest_eta_without_crossing_a_write_lease() {
+        let mut slots = vec![
+            SegmentSlot {
+                id: 1,
+                state: SegmentState::new(0, 200),
+                active_worker: Some(1),
+                retire: Some(CancellationToken::new()),
+                reserved_until: 0,
+                speed_bps: 100,
+            },
+            SegmentSlot {
+                id: 2,
+                state: SegmentState::new(200, 320),
+                active_worker: Some(2),
+                retire: Some(CancellationToken::new()),
+                reserved_until: 260,
+                speed_bps: 10,
+            },
+        ];
+        let mut next_id = 3;
+
+        assert_eq!(split_slowest_slot(&mut slots, &mut next_id, 30), Some(2));
+        assert_eq!(slots[0].state.end, 200);
+        assert_eq!(slots[1].state.pos, 200);
+        assert_eq!(slots[1].reserved_until, 260);
+        assert_eq!(slots[1].state.end, 290);
+        assert_eq!(slots[2].state.start, 290);
+        assert_eq!(slots[2].state.pos, 290);
+        assert_eq!(slots[2].state.end, 320);
+        assert_eq!(slots[2].active_worker, None);
+    }
+
+    #[test]
+    fn merge_waits_for_the_completed_tail_worker_to_exit() {
+        let mut slots = vec![
+            SegmentSlot {
+                id: 1,
+                state: SegmentState { start: 0, pos: 100, end: 100 },
+                active_worker: None,
+                retire: None,
+                reserved_until: 100,
+                speed_bps: 0,
+            },
+            SegmentSlot {
+                id: 2,
+                state: SegmentState { start: 100, pos: 120, end: 120 },
+                active_worker: Some(2),
+                retire: Some(CancellationToken::new()),
+                reserved_until: 120,
+                speed_bps: 0,
+            },
+        ];
+
+        merge_completed_slots(&mut slots);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[1].active_worker, Some(2));
+
+        slots[1].active_worker = None;
+        slots[1].retire = None;
+        merge_completed_slots(&mut slots);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].state.start, 0);
+        assert_eq!(slots[0].state.end, 120);
+        assert_eq!(slots[0].state.pos, 120);
+        assert_eq!(slots[0].reserved_until, 120);
+    }
+}
+
 fn persist_transfer(ctx: &TaskRunContext) -> Result<(), TaskError> {
     ctx.save_record(&ctx.record).map_err(|err| TaskError::permanent(
         "task_save", format!("保存下载任务状态失败: {err}"), None,

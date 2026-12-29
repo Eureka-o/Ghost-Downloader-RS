@@ -20,7 +20,11 @@ Git、包管理器和 API 请求沿用各自工具。
 
 **验证接入。** 让 Agent 下载一个可以公开访问的小文件，检查它返回的任务 ID 和实际保存路径。`agent-status` 只查询状态，`result.defaultMode` 为 `agent` 表示下一条下载命令会走独立队列。`running` 为 `false` 表示当前没有后台，首次提交时会自动启动。进程识别只对已经调用 RS 的命令生效。需要强制执行时，请在宿主的下载工具中指定 RS，远程 Agent 还需能访问安装了 RS 的 Windows 执行环境。
 
-详见 [RS 命令示例](README.md#command-line)、[空闲退出策略](README.md#agent-lifetime)和[中文使用说明](docs/Ghost-Downloader-RS-使用说明.txt)。
+**桌面后台。** v0.2.6 起，可在「设置 → 应用 → 后台自动退出」开启或关闭自动退出，并设置 1～3600 秒。新配置默认 15 秒。窗口打开或最小化时不计时。关闭窗口并且下载、校验和保存全部完成后才开始计时。重新打开窗口或开始新任务会取消倒计时。升级保留旧设置。启用剪贴板监听或运行 RPC 服务时，后台会继续运行。
+
+**Agent 后台。** 与桌面队列独立。连续下载可使用默认 `auto`，已知下一次下载时间可用 `--agent-keepalive 90` 保留 90 秒。最后一次 `wait` 可指定 `--agent-keepalive exit`，仅释放本次会话。用 `--version` 或 `--help` 可检查程序，无需启动后台。
+
+详见 [RS 命令示例](README.md#command-line)、[空闲退出策略](README.md#agent-lifetime)、[中文使用说明](docs/Ghost-Downloader-RS-使用说明.txt)和 [v0.2.6 更新说明](docs/releases/v0.2.6.md)。
 
 ---
 

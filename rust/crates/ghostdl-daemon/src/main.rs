@@ -252,7 +252,7 @@ fn main() {
     } else {
         cli.auto_exit_override.or(isolated_mode.then_some(false))
     };
-    let idle_exit_delay = Duration::from_secs(if agent_mode { 60 } else { cli.idle_exit_secs.unwrap_or(15) });
+    let idle_exit_override = cli.idle_exit_secs.map(Duration::from_secs);
     let (pipe_name, data_dir) = if agent_mode {
         (ghostdl_core::ipc::agent_ipc_pipe_name(), storage::Storage::default_data_dir().join("Agent"))
     } else {
@@ -325,7 +325,7 @@ fn main() {
             enable_autostart_sync: !isolated_mode && !agent_mode,
             agent_mode,
             auto_exit_override,
-            idle_exit_delay,
+            idle_exit_override,
             ws_port_override: None,
             startup_route,
             startup_urls,
@@ -357,7 +357,7 @@ fn main() {
             enable_autostart_sync: !isolated_mode,
             agent_mode: false,
             auto_exit_override,
-            idle_exit_delay,
+            idle_exit_override,
             ws_port_override: None,
             startup_route,
             startup_urls,

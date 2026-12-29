@@ -724,7 +724,7 @@ async fn daemon_ipc_and_browser_ws_v2_full_protocol_suite() {
         enable_autostart_sync: false,
         agent_mode: false,
         auto_exit_override: Some(false),
-        idle_exit_delay: Duration::from_secs(15),
+        idle_exit_override: None,
         ws_port_override: Some(0),
         startup_route: None,
         startup_urls: Vec::new(),
@@ -1391,7 +1391,7 @@ async fn start_test_daemon(
         enable_autostart_sync: false,
         agent_mode: false,
         auto_exit_override: Some(false),
-        idle_exit_delay: Duration::from_secs(15),
+        idle_exit_override: None,
         ws_port_override: Some(0),
         startup_route: None,
         startup_urls: Vec::new(),
@@ -2137,6 +2137,15 @@ async fn start_auto_exit_test_daemon(
     dl_dir: std::path::PathBuf,
     configure: impl FnOnce(&mut ghostdl_core::config::AppConfig),
 ) -> (String, CancellationToken, tokio::task::JoinHandle<Result<Option<u16>, String>>) {
+    start_desktop_test_daemon(data_dir, dl_dir, Some(Duration::from_millis(80)), configure).await
+}
+
+async fn start_desktop_test_daemon(
+    data_dir: std::path::PathBuf,
+    dl_dir: std::path::PathBuf,
+    idle_exit_override: Option<Duration>,
+    configure: impl FnOnce(&mut AppConfig),
+) -> (String, CancellationToken, tokio::task::JoinHandle<Result<Option<u16>, String>>) {
     let storage = Storage::open(data_dir.clone()).unwrap();
     let mut cfg = storage.load_or_init_config().unwrap();
     cfg.download_folder = dl_dir;
@@ -2154,7 +2163,7 @@ async fn start_auto_exit_test_daemon(
         enable_autostart_sync: false,
         agent_mode: false,
         auto_exit_override: None,
-        idle_exit_delay: Duration::from_millis(80),
+        idle_exit_override,
         ws_port_override: Some(0),
         startup_route: None,
         startup_urls: Vec::new(),

@@ -293,6 +293,8 @@ class ConfigBridge(QObject):
             ("shouldAutoSelectBrowserPort", c.shouldAutoSelectBrowserPort),
             ("shouldDraftTakenDownload", c.shouldDraftTakenDownload),
             ("shouldRunAtLogin", c.shouldRunAtLogin),
+            ("autoExitIdle", c.shouldAutoExitIdle),
+            ("idleExitSecs", c.idleExitSecs),
             ("closeMode", c.closeMode),
             ("noticeStyle", c.noticeStyle),
             ("isNoticeSoundEnabled", c.isNoticeSoundEnabled),
@@ -373,6 +375,9 @@ class ConfigBridge(QObject):
                 c.set(c.proxyServer, proxyToUi(config.get("proxy")), save=False)
             if "autoStart" in config:
                 c.set(c.shouldRunAtLogin, bool(config["autoStart"]), save=False)
+            c.set(c.shouldAutoExitIdle, bool(config.get("autoExitIdle", True)), save=False)
+            delay = _clamp(config.get("idleExitSecs", c.idleExitSecs.defaultValue), *c.idleExitSecs.range)
+            c.set(c.idleExitSecs, delay, save=False)
             if "hideTrayIcon" in config and hasattr(c, "shouldShowTrayIcon"):
                 c.set(c.shouldShowTrayIcon, not bool(config["hideTrayIcon"]), save=False)
             if "closeAction" in config:
@@ -536,6 +541,10 @@ class ConfigBridge(QObject):
                 _setNested(merged, ("browser", "shouldDraftTakenDownload"), bool(value))
             elif field == "shouldRunAtLogin":
                 merged["autoStart"] = bool(value)
+            elif field == "autoExitIdle":
+                merged["autoExitIdle"] = bool(value)
+            elif field == "idleExitSecs":
+                merged["idleExitSecs"] = _clamp(int(value), *self._cfg.idleExitSecs.range)
             elif field == "shouldShowTrayIcon":
                 merged["hideTrayIcon"] = not bool(value)
             elif field == "closeMode":

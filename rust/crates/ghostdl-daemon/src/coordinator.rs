@@ -52,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 const IDLE_OPTIMIZE_DELAY: Duration = Duration::from_secs(15);
 const SNAPSHOT_THROTTLE: Duration = Duration::from_millis(200);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
+const HANDOFF_GRACE: Duration = Duration::from_secs(30);
 const TASK_SCHEMA_VERSION: u32 = 1;
 
 pub struct CoordinatorOptions {
@@ -61,7 +62,7 @@ pub struct CoordinatorOptions {
     pub enable_autostart_sync: bool,
     pub agent_mode: bool,
     pub auto_exit_override: Option<bool>,
-    pub idle_exit_delay: Duration,
+    pub idle_exit_override: Option<Duration>,
     pub ws_port_override: Option<u16>,
     pub startup_route: Option<UiRoute>,
     pub startup_urls: Vec<String>,
@@ -132,12 +133,15 @@ impl TaskEntry {
     }
 
     fn progress(&self) -> f64 {
+        if self.record.status == TaskStatus::Completed {
+            return 100.0;
+        }
+        // The last byte can arrive before validation and the final rename.
+        // CLI consumers round to one decimal place.
         match self.record.file_size {
-            Some(0) if self.record.status == TaskStatus::Completed => 100.0,
             Some(total) if total > 0 => {
-                ((self.record.received_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                (self.record.received_bytes as f64 / total as f64 * 100.0).min(99.9)
             }
-            _ if self.record.status == TaskStatus::Completed => 100.0,
             _ => 0.0,
         }
     }
@@ -293,7 +297,7 @@ pub struct DaemonCoordinator {
     auto_exit_override: Option<bool>,
     launchers: BTreeSet<u64>,
     agent_lifetimes: Option<crate::agent::Lifetimes>,
-    idle_exit_delay: Duration,
+    idle_exit_override: Option<Duration>,
     idle_exit_since: Option<Instant>,
     daemon_idle_since: Option<Instant>,
     last_rpc_running: bool,
@@ -433,9 +437,9 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         auto_exit_override: opts.auto_exit_override,
         launchers: BTreeSet::new(),
         agent_lifetimes: opts.agent_mode.then(|| {
-            crate::agent::Lifetimes::starting(Instant::now() + opts.idle_exit_delay)
+            crate::agent::Lifetimes::starting(Instant::now() + Duration::from_secs(60))
         }),
-        idle_exit_delay: opts.idle_exit_delay,
+        idle_exit_override: opts.idle_exit_override,
         idle_exit_since: None,
         daemon_idle_since: None,
         last_rpc_running: false,
@@ -955,6 +959,36 @@ impl DaemonCoordinator {
         Ok((link.url,link.filename))
     }
 
+    fn save_link_draft(
+        &mut self,
+        url: &str,
+        name: Option<String>,
+        source: &str,
+    ) -> Result<(DraftId, TaskId), String> {
+        let task_id = win32::generate_id("tsk");
+        let draft_id = win32::generate_id("drf");
+        let suggested_name = name.or_else(|| extract_url_basename(url))
+            .map(|s| sanitize_windows_filename(&s, &task_id))
+            .unwrap_or_else(|| format!("download_{task_id}"));
+        self.save_draft(DraftSummary {
+            pinned: false,
+            draft_id: draft_id.clone(),
+            task_id: task_id.clone(),
+            url: url.to_string(),
+            output_folder: self.config.categories.output(&self.config.download_folder, &suggested_name),
+            suggested_name,
+            file_size: None,
+            supports_range: false,
+            workers: self.config.initial_workers,
+            provider: detect_provider(url, &self.config.huggingface),
+            source: source.to_string(),
+            headers: BTreeMap::new(),
+            reason: None,
+            created_at: now_unix_secs(),
+        })?;
+        Ok((draft_id, task_id))
+    }
+
     fn open_urls(&mut self, urls: Vec<String>) -> Result<(), String> {
         let mut first_draft_id: Option<DraftId> = None;
         let mut first_error = None;
@@ -976,29 +1010,8 @@ impl DaemonCoordinator {
             if trimmed.is_empty() || transfers::validate_source(trimmed).is_err() {
                 continue;
             }
-            let task_id = win32::generate_id("tsk");
-            let draft_id = win32::generate_id("drf");
-            let suggested_name = name.or_else(||extract_url_basename(trimmed))
-                .map(|s| sanitize_windows_filename(&s, &task_id))
-                .unwrap_or_else(|| format!("download_{task_id}"));
-            let draft = DraftSummary {
-                pinned:false,
-                draft_id: draft_id.clone(),
-                task_id,
-                url: trimmed.to_string(),
-                output_folder: self.config.categories.output(&self.config.download_folder,&suggested_name),
-                suggested_name,
-                file_size: None,
-                supports_range: false,
-                workers: self.config.initial_workers,
-                provider: detect_provider(trimmed, &self.config.huggingface),
-                source: "cli".to_string(),
-                headers: BTreeMap::new(),
-                reason: None,
-                created_at: now_unix_secs(),
-            };
-            match self.save_draft(draft) {
-                Ok(()) => {
+            match self.save_link_draft(trimmed, name, "cli") {
+                Ok((draft_id, _)) => {
                     first_draft_id.get_or_insert(draft_id);
                 }
                 Err(err) => {
@@ -1033,15 +1046,20 @@ impl DaemonCoordinator {
         } else {
             self.daemon_idle_since = None;
         }
-        let idle = self.auto_exit_override.unwrap_or(self.config.auto_exit_idle)
-            && daemon_idle && self.ws_sessions.connected_count() == 0;
+        let idle = self.auto_exit_override.unwrap_or(self.config.auto_exit_idle) && daemon_idle;
         if let Some(agent) = &mut self.agent_lifetimes {
             let now = Instant::now();
             agent.sync(idle, now);
             return if idle && self.launchers.is_empty() { agent.deadline(now) } else { None };
         }
         if idle && self.launchers.is_empty() {
-            Some(*self.idle_exit_since.get_or_insert_with(Instant::now) + self.idle_exit_delay)
+            let delay = self.idle_exit_override
+                .unwrap_or_else(|| Duration::from_secs(self.config.idle_exit_secs));
+            let deadline = *self.idle_exit_since.get_or_insert_with(Instant::now) + delay;
+            // Passive extension subscriptions can wake us later. Protect an
+            // actual handoff until the browser has had time to confirm it.
+            let handoff = self.tasks.values().filter_map(|task| task.handoff_at).max();
+            Some(handoff.map_or(deadline, |at| deadline.max(at + HANDOFF_GRACE)))
         } else {
             self.idle_exit_since = None;
             None
@@ -1365,7 +1383,7 @@ impl DaemonCoordinator {
             .tasks
             .values()
             .filter(|t| matches!(t.record.status, TaskStatus::Paused | TaskStatus::Failed)
-                && t.handoff_at.is_none_or(|at| at.elapsed() > Duration::from_secs(30)))
+                && t.handoff_at.is_none_or(|at| at.elapsed() > HANDOFF_GRACE))
             .map(|t| t.record.task_id.clone())
             .collect();
         for id in ids {
@@ -2693,6 +2711,7 @@ impl DaemonCoordinator {
                     });
                     return;
                 }
+                self.idle_exit_since = None;
                 let (result_msg, post_action) =
                     self.handle_ws_create_task(request_id, &source, title.as_deref(), draft, payload);
                 // CRITICAL ordering: enqueue CreateTaskResult into the session's direct outbox
@@ -2734,6 +2753,7 @@ impl DaemonCoordinator {
                     });
                     return;
                 }
+                self.idle_exit_since = None;
                 let msg = match self.execute_task_action(&task_id, action, true) {
                     Ok(()) => BrowserServerMsg::TaskActionResult {
                         request_id,
@@ -2802,6 +2822,47 @@ impl DaemonCoordinator {
         let Some(url) = raw_url else {
             return reject("缺少有效的下载链接".to_string());
         };
+        // GD4B 3.0.3 sends context-menu links as resources. Only accept
+        // remote peer URIs, without browser credentials or an output path.
+        // Even an explicit draft=false must not start a peer download.
+        use crate::associations::{AssociationKind, validate_invocation};
+        let peer = if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("magnet:?")) {
+            Some(AssociationKind::Magnet)
+        } else if transfers::is_ed2k(url) {
+            Some(AssociationKind::Ed2k)
+        } else {
+            None
+        };
+        if let Some(kind) = peer {
+            if source != "resource" || payload.path.is_some() || payload.media.is_some()
+                || single_res.is_some()
+            {
+                return reject("点对点链接须单独发送并在桌面端确认。".into());
+            }
+            if let Err(err) = validate_invocation(kind, url.as_ref()) {
+                return reject(err.message);
+            }
+            let (url, name) = match kind {
+                AssociationKind::Ed2k => match crate::ed2k_pack::preview(url) {
+                    Ok(link) => (link.final_url, Some(link.filename)),
+                    Err(err) => return reject(err.message),
+                },
+                _ => (url.to_string(), None),
+            };
+            let (draft, task) = match self.save_link_draft(&url, name, source) {
+                Ok(ids) => ids,
+                Err(message) => return reject(message),
+            };
+            return (
+                BrowserServerMsg::CreateTaskResult {
+                    request_id,
+                    status: CreateTaskResultStatus::Drafted,
+                    task_id: Some(task),
+                    message: None,
+                },
+                WsCreatePostAction::BroadcastDraft(draft),
+            );
+        }
         let mut headers=payload.headers.or_else(||single_res.and_then(|r|r.headers.clone())).unwrap_or_default();
         let (translated,link_filename)=match self.translate(url,&mut headers){
             Ok(value)=>value,Err(e)=>return reject(e.message),
@@ -2851,8 +2912,7 @@ impl DaemonCoordinator {
             }
             if let Err(e)=crate::runtimes::check_media(&self.storage,url,options){return reject(e.message);}
             let ext=if options.format.is_empty(){"mp4"}else{options.format.as_str()};
-            let base=Path::new(&final_name).file_stem().and_then(|v|v.to_str()).unwrap_or("media");
-            final_name=sanitize_windows_filename(&format!("{base}.{ext}"),"media");
+            final_name = browser_media_name(&final_name, ext);
         }
 
         let workers = payload
@@ -3046,6 +3106,19 @@ impl Drop for DaemonCoordinator {
     }
 }
 
+fn browser_media_name(name: &str, format: &str) -> String {
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("media");
+    let stem = if browser_manifest_suffix(name).is_some() &&
+        (browser_manifest_suffix(stem).is_some() || Path::new(stem).extension().and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(format)))
+    {
+        Path::new(stem).file_stem().and_then(|s| s.to_str()).unwrap_or(stem)
+    } else {
+        stem
+    };
+    sanitize_windows_filename(&format!("{stem}.{format}"), "media")
+}
+
 fn browser_manifest_suffix(filename: &str) -> Option<&str> {
     Path::new(filename)
         .extension()
@@ -3060,6 +3133,34 @@ fn browser_manifest_suffix(filename: &str) -> Option<&str> {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[test]
+    fn browser_export_uses_one_output_suffix_after_renaming_a_playlist() {
+        for name in ["Clip.m3u8", "Clip.MP4.m3u8", "Clip.m3u8.mpd", "Clip.mp4"] {
+            assert_eq!(browser_media_name(name, "mp4"), "Clip.mp4");
+        }
+        assert_eq!(browser_media_name("Episode.02.MPD", "mkv"), "Episode.02.mkv");
+    }
+
+    #[test]
+    fn only_published_files_reach_one_hundred_percent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entry = TaskEntry::from_record(crate::tests::make_test_record(
+            tmp.path(), "https://example.invalid/data".into(), "data", 1,
+        ));
+        entry.record.file_size = Some(100_000);
+        for status in [TaskStatus::Running, TaskStatus::Finalizing, TaskStatus::Failed] {
+            entry.record.status = status;
+            for bytes in [99_999, 100_000] {
+                entry.record.received_bytes = bytes;
+                assert_eq!(entry.to_summary().progress, 99.9);
+                assert_eq!(entry.to_browser_summary().progress, 99.9);
+                assert_eq!(entry.to_summary().received_bytes, bytes);
+            }
+        }
+        entry.record.status = TaskStatus::Completed;
+        assert_eq!(entry.progress(), 100.0);
+    }
 
     #[test]
     fn panel_snapshot_matches_the_desktop_without_private_fields() {

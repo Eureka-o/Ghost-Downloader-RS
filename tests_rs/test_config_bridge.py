@@ -149,6 +149,29 @@ def test_config_bridge_conflict_reloads_and_reapplies_pending(qapp):
     qapp.processEvents()
 
 
+def test_desktop_idle_delay_round_trip_and_legacy_profile(qapp):
+    ipc = FakeConfigIpc()
+    bridge = ConfigBridge(ipc, cfg)
+    remote = defaultAppConfig(autoExitIdle=False, closeAction="background")
+    del remote["idleExitSecs"]
+    remote["browser"]["shouldDraftTakenDownload"] = False
+    bridge.applyRemote(remote, 4)
+    assert cfg.shouldAutoExitIdle.value is False
+    assert cfg.idleExitSecs.value == 15
+    assert not cfg.shouldDraftTakenDownload.value
+    assert ipc.calls == []
+    cfg.set(cfg.shouldAutoExitIdle, True, save=False)
+    cfg.set(cfg.idleExitSecs, 47, save=False)
+    bridge.flush()
+    assert len(ipc.calls) == 1
+    cmd, payload, future = ipc.calls[0]
+    assert cmd == "SaveConfig" and payload["expectedRevision"] == 4
+    assert payload["config"] == dict(remote, autoExitIdle=True, idleExitSecs=47)
+    future.set_result({"type": "Ack", "data": None})
+    qapp.processEvents()
+    bridge.close()
+
+
 def test_config_bridge_parity_fields_and_preserves_unknown_keys(qapp):
     ipc = FakeConfigIpc()
     bridge = ConfigBridge(ipc, cfg)

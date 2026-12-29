@@ -91,6 +91,31 @@ enum Endpoint {
 struct Remote {
     url: Url,
     client: Client,
+    hls_queries: Mutex<Vec<String>>,
+}
+
+fn with_hls_query(mut target: Url, source_query: &str) -> Option<Url> {
+    // Compare decoded keys but preserve the original encoding of signed values.
+    let mut query = target.query().unwrap_or_default().to_owned();
+    let mut changed = false;
+    for part in source_query.split('&').filter(|part| !part.is_empty()) {
+        let key = url::form_urlencoded::parse(part.as_bytes())
+            .next()
+            .map(|(key, _)| key)
+            .unwrap_or_default();
+        if target.query_pairs().any(|(existing, _)| existing == key) {
+            continue;
+        }
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(part);
+        changed = true;
+    }
+    changed.then(|| {
+        target.set_query(Some(&query));
+        target
+    })
 }
 
 impl Remote {
@@ -107,21 +132,47 @@ impl Remote {
             .resolve_to_addrs(host, &ips)
             .build()
             .map_err(|_| network())?;
-        Ok(Self { url, client })
+        Ok(Self {
+            url,
+            client,
+            hls_queries: Mutex::new(Vec::new()),
+        })
     }
 
     async fn request(
         &self,
         target: &str,
+        hls_query: Option<&str>,
         method: Method,
         range: Option<&str>,
         retry_missing: bool,
     ) -> Result<Response, TaskError> {
-        let mut url = self.target(target)?;
+        let url = self.target(target)?;
+        let response = self
+            .follow(url.clone(), &method, range, retry_missing)
+            .await?;
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            if let Some(retry) = hls_query.and_then(|query| with_hls_query(url, query)) {
+                let retry = self.check_origin(retry)?;
+                drop(response);
+                return self.follow(retry, &method, range, retry_missing).await;
+            }
+        }
+        Ok(response)
+    }
+
+    async fn follow(
+        &self,
+        mut url: Url,
+        method: &Method,
+        range: Option<&str>,
+        retry_missing: bool,
+    ) -> Result<Response, TaskError> {
         for _ in 0..5 {
-            let response = self
-                .request_one(&url, &method, range, retry_missing)
-                .await?;
+            let response = self.request_one(&url, method, range, retry_missing).await?;
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -178,6 +229,23 @@ impl Remote {
             return Err(blocked());
         }
         Ok(url)
+    }
+
+    fn hls_query_id(&self, source: &Url) -> Result<Option<usize>, TaskError> {
+        let Some(query) = source.query().filter(|query| !query.is_empty()) else {
+            return Ok(None);
+        };
+        let mut queries = self.hls_queries.lock().map_err(|_| blocked())?;
+        if let Some(id) = queries.iter().position(|known| known == query) {
+            return Ok(Some(id));
+        }
+        // Bound state across live refreshes while keeping issued route IDs valid.
+        if queries.len() >= 128 {
+            return Ok(None);
+        }
+        let id = queries.len();
+        queries.push(query.to_owned());
+        Ok(Some(id))
     }
 }
 
@@ -437,6 +505,9 @@ impl State {
             if token != self.token {
                 return Err(blocked());
             }
+            let (index, query_id) = index
+                .split_once('-')
+                .map_or((index, None), |(index, id)| (index, Some(id)));
             let index = index
                 .parse::<usize>()
                 .ok()
@@ -448,17 +519,30 @@ impl State {
             };
             match &self.endpoints[index] {
                 Endpoint::Remote(endpoint) => {
+                    let hls_query = query_id
+                        .map(|id| {
+                            let id = id.parse::<usize>().map_err(|_| blocked())?;
+                            endpoint
+                                .hls_queries
+                                .lock()
+                                .map_err(|_| blocked())?
+                                .get(id)
+                                .cloned()
+                                .ok_or_else(blocked)
+                        })
+                        .transpose()?;
                     self.respond(
                         &mut reply,
                         index,
                         endpoint,
                         &format!("/{target}"),
+                        hls_query.as_deref(),
                         request.method,
                         request.range.as_deref(),
                     )
                     .await
                 }
-                Endpoint::Local(dir) => {
+                Endpoint::Local(dir) if query_id.is_none() => {
                     self.respond_local(
                         &mut reply,
                         Arc::clone(dir),
@@ -468,6 +552,7 @@ impl State {
                     )
                     .await
                 }
+                Endpoint::Local(_) => Err(blocked()),
             }
         }
         .await;
@@ -510,6 +595,7 @@ impl State {
         index: usize,
         endpoint: &Remote,
         target: &str,
+        hls_query: Option<&str>,
         method: Method,
         range: Option<&str>,
     ) -> Result<(), TaskError> {
@@ -519,6 +605,7 @@ impl State {
         let mut response = endpoint
             .request(
                 target,
+                hls_query,
                 method.clone(),
                 if is_manifest { None } else { range },
                 retry_missing,
@@ -545,7 +632,9 @@ impl State {
             .unwrap_or("");
         if let Some(kind) = manifest::kind(response.url().path(), content_type, &first) {
             let mut data = if response.status() == StatusCode::PARTIAL_CONTENT {
-                response = endpoint.request(target, Method::GET, None, false).await?;
+                response = endpoint
+                    .request(target, hls_query, Method::GET, None, false)
+                    .await?;
                 Vec::new()
             } else {
                 first.to_vec()
@@ -574,8 +663,12 @@ impl State {
             }
             let data = if kind == manifest::Manifest::Hls {
                 let source = response.url();
+                let route = match endpoint.hls_query_id(source)? {
+                    Some(id) => format!("{index}-{id}"),
+                    None => index.to_string(),
+                };
                 manifest::rewrite_hls(&data, |reference| {
-                    self.hls_reference(endpoint, source, index, reference)
+                    self.hls_reference(endpoint, source, &route, reference)
                 })?
             } else {
                 manifest::validate(kind, &data)?;
@@ -644,20 +737,26 @@ impl State {
         &self,
         endpoint: &Remote,
         source: &Url,
-        index: usize,
+        route: &str,
         reference: &str,
     ) -> Option<String> {
         let url = if reference.contains("://") {
             policy::url(reference).ok()?
         } else {
             let path = reference.strip_prefix('/').unwrap_or(reference);
-            if path.starts_with('/') || !manifest::relative(path) {
+            // Ampersands separate URL parameters in HLS. Keep path and
+            // local-manifest validation unchanged.
+            let (relative, query) = path.split_once('?').unwrap_or((path, ""));
+            if path.len() > 2048 || !manifest::relative(relative)
+                || query.contains(['\\', '#', '<', '>', '"', '\''])
+                || query.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+            {
                 return None;
             }
             source.join(reference).ok()?
         };
         let remote = endpoint.check_origin(url).ok()?;
-        let mut routed = format!("{}/{}/{}{}", self.proxy, self.token, index, remote.path());
+        let mut routed = format!("{}/{}/{}{}", self.proxy, self.token, route, remote.path());
         if let Some(query) = remote.query() {
             routed.push('?');
             routed.push_str(query);
@@ -878,4 +977,98 @@ async fn tunnel(mut local: TcpStream, page: policy::Page) -> Result<(), TaskErro
         .await
         .map_err(|_| network())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extensionless_hls_retries_only_denied_children_on_the_same_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let master = policy::url(&format!(
+            "http://{}/master?sig=abc%2B123&quality=low", listener.local_addr().unwrap()
+        )).unwrap();
+        let server = tokio::spawn(async move {
+            for (path, status, body) in [
+                ("/master?sig=abc%2B123&quality=low", "200 OK",
+                 "#EXTM3U\n#EXTINF:2,\npart.ts?quality=high&n=1\n#EXTINF:2,\nopen.ts\n#EXT-X-ENDLIST\n"),
+                ("/part.ts?quality=high&n=1", "403 Forbidden", ""),
+                ("/part.ts?quality=high&n=1&sig=abc%2B123", "200 OK", "first"),
+                ("/open.ts", "200 OK", "second"),
+            ] {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let request = headers(&mut client).await.unwrap();
+                assert_eq!(http_request(&request).unwrap().target, path);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                );
+                client.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let gateway = Gateway::open(vec![master], None, CancellationToken::new()).await.unwrap();
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let response = client.get(&gateway.inputs[0]).send().await.unwrap();
+        let playlist = String::from_utf8(response.bytes().await.unwrap().to_vec()).unwrap();
+        assert!(!playlist.contains("sig="));
+        let parts: Vec<_> = playlist.lines().filter(|line| line.starts_with("http://")).collect();
+        assert_eq!(parts.len(), 2);
+        for (part, expected) in parts.into_iter().zip(["first", "second"]) {
+            let response = client.get(part).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.bytes().await.unwrap().as_ref(), expected.as_bytes());
+        }
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert!(gateway.error().is_none());
+    }
+
+    #[test]
+    fn hls_query_retry_keeps_child_keys_and_parent_encoding() {
+        let target = Url::parse("https://example.com/variant?%74oken=child").unwrap();
+        let retry = with_hls_query(target.clone(), "sig=a%2Bb&sig=c+d&flag&token=parent").unwrap();
+        assert_eq!(
+            retry.as_str(),
+            "https://example.com/variant?%74oken=child&sig=a%2Bb&sig=c+d&flag"
+        );
+        assert!(with_hls_query(target, "token=parent").is_none());
+    }
+
+    #[test]
+    fn extensionless_hls_routes_keep_parent_queries_separate_and_block_other_origins() {
+        let master = policy::url("https://example.com/hls/master?token=first").unwrap();
+        let other = policy::url("https://example.com/hls/other?token=second").unwrap();
+        let state = State {
+            endpoints: vec![Endpoint::Remote(Remote {
+                url: master.clone(),
+                client: Client::new(),
+                hls_queries: Mutex::new(Vec::new()),
+            })],
+            token: "test".into(),
+            proxy: "http://127.0.0.1:1234".into(),
+            error: Mutex::new(None),
+            live: vec![AtomicBool::new(false)],
+            limiter: None,
+            cancel: CancellationToken::new(),
+        };
+        let Endpoint::Remote(remote) = &state.endpoints[0] else {
+            unreachable!()
+        };
+        assert_eq!(remote.hls_query_id(&master).unwrap(), Some(0));
+        assert_eq!(remote.hls_query_id(&other).unwrap(), Some(1));
+        assert_eq!(remote.hls_query_id(&master).unwrap(), Some(0));
+        assert_eq!(
+            state.hls_reference(remote, &master, "0-0", "variant?quality=high"),
+            Some("http://127.0.0.1:1234/test/0-0/hls/variant?quality=high".into())
+        );
+        assert!(
+            state
+                .hls_reference(remote, &master, "0-0", "https://other.example/variant")
+                .is_none()
+        );
+        assert!(
+            state
+                .hls_reference(remote, &master, "0-0", "http://example.com/variant")
+                .is_none()
+        );
+    }
 }

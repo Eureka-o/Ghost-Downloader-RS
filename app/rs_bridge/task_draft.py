@@ -19,7 +19,11 @@ from app.signal import Signal
 
 
 def isAssociatedTorrent(task: RsTask) -> bool:
-    return bool(task.draftId and task.source == "cli" and sourceKind(task.url) == "torrent")
+    if not task.draftId:
+        return False
+    if task.source == "resource":
+        return task.url.lower().startswith("magnet:?")
+    return task.source == "cli" and sourceKind(task.url) == "torrent"
 
 
 @dataclass(kw_only=True)

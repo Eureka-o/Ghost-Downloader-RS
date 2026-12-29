@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QStackedLayout, QVBoxLa
 from qfluentwidgets import (
     ComboBoxSettingCard, FluentIcon, HyperlinkCard, HyperlinkButton, InfoBar,
     InfoBarPosition, MessageBox, PrimaryPushSettingCard, ProgressRing, PushButton, PushSettingCard,
-    RangeSettingCard, SettingCard, SwitchSettingCard, ToolButton, ToolTipFilter,
+    RangeSettingCard, SettingCard, SpinBox, SwitchSettingCard, ToolButton, ToolTipFilter,
 )
 
 from app.view.components.scroll_area import FastScrollArea, PAGE_MARGIN
@@ -533,6 +533,24 @@ class SettingPage(QWidget):
             SwitchSettingCard(FluentIcon.VOLUME, self.tr("下载完成提示音"),
                               self.tr("下载完成时播放提示音，关闭通知方式时同样生效"), cfg.isNoticeSoundEnabled),
         ]
+        if self._isRemote:
+            self.autoExitCard = SwitchSettingCard(
+                FluentIcon.STOP_WATCH, self.tr("后台自动退出"),
+                self.tr("关闭窗口且下载和校验结束后，等待指定时间再退出。"),
+                cfg.shouldAutoExitIdle,
+            )
+            self.idleExitSpin = SpinBox(self.autoExitCard)
+            self.idleExitSpin.setAccessibleName(self.tr("后台退出等待时间（秒）"))
+            self.idleExitSpin.setRange(*cfg.idleExitSecs.range)
+            self.idleExitSpin.setSuffix(self.tr(" 秒"))
+            self.idleExitSpin.setValue(cfg.idleExitSecs.value)
+            self.idleExitSpin.setEnabled(cfg.shouldAutoExitIdle.value)
+            self.idleExitSpin.setToolTip(self.tr("默认 15 秒。启用剪贴板监听或运行 Aria2 RPC 服务时后台会保持运行。"))
+            addCardWidget(self.autoExitCard, self.idleExitSpin, before=self.autoExitCard.switchButton, spacing=16)
+            cfg.shouldAutoExitIdle.valueChanged.connect(self.idleExitSpin.setEnabled)
+            cfg.idleExitSecs.valueChanged.connect(self.idleExitSpin.setValue)
+            self.idleExitSpin.valueChanged.connect(self._onIdleExitChanged)
+            softwareCards.insert(2, self.autoExitCard)
         if not self._isRemote and NoticeStyle.POPUP in cfg.noticeStyle.options:
             self.taskPopupCard = ComboBoxSettingCard(
                 cfg.taskPopupPlace, FluentIcon.SPEED_HIGH, self.tr("新建任务的下载进度"),
@@ -638,6 +656,10 @@ class SettingPage(QWidget):
             self._refreshAria2Status()
         restoreGroupOrder(self.vBoxLayout, self.aboutGroup.objectName())
         self.groupNav.refresh()
+
+    @Slot(int)
+    def _onIdleExitChanged(self, seconds: int) -> None:
+        cfg.set(cfg.idleExitSecs, seconds, save=False)
 
     def _bind(self) -> None:
         cfg.appRestartSig.connect(self._showRestartTooltip)

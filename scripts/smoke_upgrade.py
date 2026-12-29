@@ -196,7 +196,7 @@ def main():
             from smoke_recovery import runRecovery
             runRecovery(install / EXE, defaultPipe, upgrade=lambda: runInstaller(setup, "/S"))
         else:
-            if args.old_version == "0.2.4":
+            if args.old_version in {"0.2.4", "0.2.5"}:
                 agentData.mkdir(parents=True)
                 (agentData / "config.json").write_text('{"autoExitIdle":false}', encoding="utf-8")
                 for folder in (oldData, agentData):

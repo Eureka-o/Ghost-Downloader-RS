@@ -183,22 +183,38 @@ pub fn preserve_title_suffix(title: &str, existing_name: &str, fallback_id: &str
     if trimmed.is_empty() {
         return sanitize_windows_filename(existing_name, fallback_id);
     }
-    let clean_title = sanitize_windows_filename(trimmed, fallback_id);
+    let clean_title = clean_windows_filename(trimmed, fallback_id);
     let suffix = Path::new(existing_name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| format!(".{e}"));
 
-    match suffix {
+    let name = match suffix {
         Some(ext) if !clean_title.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) => {
-            sanitize_windows_filename(&format!("{clean_title}{ext}"), fallback_id)
+            format!("{clean_title}{ext}")
         }
         _ => clean_title,
-    }
+    };
+    sanitize_windows_filename(&name, fallback_id)
 }
 
 /// Sanitize a raw filename safely for Windows NTFS.
 pub fn sanitize_windows_filename(raw: &str, fallback_id: &str) -> String {
+    let cleaned = clean_windows_filename(raw, fallback_id);
+    let mut name = truncate_utf16_preserving_ext(&cleaned, 180);
+    if name.is_empty() {
+        name = truncate_utf16_preserving_ext(&format!("download_{fallback_id}"), 180);
+    }
+
+    // Shortening can expose a reserved stem that was absent from the input.
+    let stem = name.split('.').next().unwrap_or(&name).to_ascii_uppercase();
+    if WINDOWS_RESERVED.contains(&stem.as_str()) {
+        return truncate_utf16_preserving_ext(&format!("_{name}"), 180);
+    }
+    name
+}
+
+fn clean_windows_filename(raw: &str, fallback_id: &str) -> String {
     // Strip any path components separated by '/' or '\'.
     let base = raw
         .rsplit(|c| c == '/' || c == '\\')
@@ -215,19 +231,11 @@ pub fn sanitize_windows_filename(raw: &str, fallback_id: &str) -> String {
     }
 
     let trimmed = cleaned.trim().trim_end_matches(|c| c == '.' || c == ' ');
-    let mut name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty() {
         format!("download_{fallback_id}")
     } else {
         trimmed.to_string()
-    };
-
-    // Guard Windows reserved device names (including with extensions like `CON.txt`).
-    let stem = name.split('.').next().unwrap_or(&name).to_ascii_uppercase();
-    if WINDOWS_RESERVED.contains(&stem.as_str()) {
-        name = format!("_{name}");
     }
-
-    truncate_utf16_preserving_ext(&name, 180)
 }
 
 fn truncate_utf16_preserving_ext(name: &str, max_units: usize) -> String {
@@ -235,7 +243,23 @@ fn truncate_utf16_preserving_ext(name: &str, max_units: usize) -> String {
         return name.to_string();
     }
     let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 && name.len() - dot <= 16 => (&name[..dot], &name[dot..]),
+        Some(dot) if dot > 0 && name.len() - dot <= 16 => {
+            let mut start = dot;
+            if matches!(
+                name[dot + 1..].to_ascii_lowercase().as_str(),
+                "bz" | "bz2" | "gz" | "lzma" | "lzo" | "xz" | "z" | "zst"
+            ) {
+                if let Some(prev) = name[..dot].rfind('.') {
+                    let middle = &name[prev + 1..dot];
+                    if prev > 0 && (1..=4).contains(&middle.len())
+                        && middle.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    {
+                        start = prev;
+                    }
+                }
+            }
+            (&name[..start], &name[start..])
+        }
         _ => (name, ""),
     };
     let ext_units = ext.encode_utf16().count();
@@ -250,8 +274,11 @@ fn truncate_utf16_preserving_ext(name: &str, max_units: usize) -> String {
         out.push(ch);
         used += len;
     }
-    out.push_str(ext);
-    out
+    let kept = out.trim_end_matches(['.', ' ']);
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!("{kept}{ext}")
 }
 
 /// Return a non-colliding filename in `folder` by appending ` (1)`, ` (2)`, etc.
@@ -289,6 +316,37 @@ mod tests {
     fn preserves_title_suffix_case_insensitively() {
         assert_eq!(preserve_title_suffix("Clip", "v.mp4", "1"), "Clip.mp4");
         assert_eq!(preserve_title_suffix("Clip.MP4", "v.mp4", "1"), "Clip.MP4");
+        assert_eq!(preserve_title_suffix("Clip.M3U8. ", "v.m3u8", "1"), "Clip.M3U8");
+    }
+
+    #[test]
+    fn preserves_title_suffix_when_the_title_needs_shortening() {
+        let stem = "a".repeat(175);
+        let title = format!("{stem}.something");
+        assert_eq!(
+            preserve_title_suffix(&title, "v.zip", "1"),
+            format!("{stem}.zip")
+        );
+    }
+
+    #[test]
+    fn shortens_names_at_utf16_boundaries_preserving_suffixes() {
+        let exact = format!("{}.zip", "🎉".repeat(88));
+        assert_eq!(sanitize_windows_filename(&exact, "1"), exact);
+        let archive = format!("{}.TAR.Gz", "🎉".repeat(90));
+        let name = sanitize_windows_filename(&archive, "1");
+        assert_eq!(name, format!("{}.TAR.Gz", "🎉".repeat(86)));
+        assert_eq!(name.encode_utf16().count(), 179);
+    }
+
+    #[test]
+    fn shortening_keeps_the_result_safe_to_sanitize_again() {
+        let raw = format!("{} .tail{}", "a".repeat(179), "b".repeat(20));
+        let name = sanitize_windows_filename(&raw, "1");
+        assert_eq!(name, "a".repeat(179));
+        assert_eq!(sanitize_windows_filename(&name, "1"), name);
+        let reserved = format!("CON{}extra", " ".repeat(177));
+        assert_eq!(sanitize_windows_filename(&reserved, "1"), "_CON");
     }
 
     #[test]

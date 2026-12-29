@@ -93,10 +93,12 @@ def rawDraft(url, folder, *, draftId="drf_original", source="cli"):
     }
 
 
-@pytest.mark.parametrize("url", [MAGNET, r"C:\Downloads\demo.torrent"])
-def test_associated_draft_lists_files_and_confirms_original_id(desktop, tmp_path, url):
+@pytest.mark.parametrize(("source", "url"), [
+    ("cli", MAGNET), ("cli", r"C:\Downloads\demo.torrent"), ("resource", MAGNET),
+])
+def test_associated_draft_lists_files_and_confirms_original_id(desktop, tmp_path, source, url):
     draft, features, runner, ipc = desktop
-    task = RsTask.fromDraft(rawDraft(url, tmp_path))
+    task = RsTask.fromDraft(rawDraft(url, tmp_path, source=source))
     task.category = ""
     draft.setBaseOptions({"outputFolder": tmp_path / "other", "category": "cat_other"})
     assert draft.addParsedTasks([task, task]) == [url]
@@ -121,11 +123,12 @@ def test_associated_draft_lists_files_and_confirms_original_id(desktop, tmp_path
     assert not payload["autoStart"]
 
 
+@pytest.mark.parametrize("source", ["cli", "resource"])
 @pytest.mark.parametrize("failure", [TimeoutError("metadata timed out"), {"type": "FileCatalog", "data": []}])
-def test_associated_draft_requires_consent_and_can_dismiss_failed_lookup(desktop, tmp_path, failure):
+def test_associated_draft_requires_consent_and_can_dismiss_failed_lookup(desktop, tmp_path, failure, source):
     draft, _, runner, ipc = desktop
     cfg.set(cfg.torrentEnabled, False, save=False)
-    draft.addParsedTasks([RsTask.fromDraft(rawDraft(MAGNET, tmp_path))])
+    draft.addParsedTasks([RsTask.fromDraft(rawDraft(MAGNET, tmp_path, source=source))])
     runner.finish("1")
     assert draft.failCount() == 1 and not draft.canConfirm()
     ipc.request.assert_not_called()

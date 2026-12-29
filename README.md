@@ -24,9 +24,9 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 └── MSFluentWindow, TaskPage, TaskCard, TaskDraftDialog, TaskDrawer, SettingPage
 ```
 
-## Features (v0.2.5)
+## Features (v0.2.6)
 
-Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.5.md).
+Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.6.md).
 
 - **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
@@ -41,7 +41,9 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 - **GitHub & HuggingFace acceleration**: 21 built-in GitHub mirrors, Auto/Custom `{url}` template, latency probing, HuggingFace mirror routing, and DPAPI-protected Bearer token storage.
 - **Official Browser Extension compatibility (WS v2, v3.0.3)**: pairing confirmation, token copy/regeneration, draft vs immediate takeover, non-activating standalone dialogs, and default-enabled `ghostdownloader://` wake association.
 - **Settings** include tray icon visibility, browser wake association, notifications, clipboard suggestions, User/Portable storage migration and Aria2 RPC configuration.
-- **Low-memory background residency**: closing the main window in background mode terminates the Python UI process, leaving `Ghost-Downloader-RS.exe` in the tray; idle auto-exit stops the daemon when no tasks, UI, or connections remain.
+- **Desktop auto-exit.** Closing the window in background mode lets active downloads finish. Choose the idle delay in Settings → Application → Background auto-exit (`后台自动退出`). The default is 15 seconds. Reopening the window or starting work cancels the countdown.
+- **Browser downloads.** New profiles ask for confirmation by default. Magnet and eD2k links from the extension always go through desktop confirmation and the existing peer permissions. HTTP(S) CLI downloads still start with `add`.
+- **Download completion.** The CLI and task summaries reserve 100% for completed files. Windows shortens long file names while preserving common compound extensions. For HLS child requests denied with HTTP 401 or 403, RS can retry once with missing query parameters from the same-origin parent playlist.
 - **Windows x64 NSIS installer**: `scripts/Ghost-Downloader-RS.nsi` installs to `%LOCALAPPDATA%\Programs\Ghost Downloader RS` with default-enabled protocol wake registration, optional `/PORTABLE` extraction, and safe association rollback on uninstall.
 
 ## Install on Windows
@@ -133,7 +135,9 @@ Get-Item -LiteralPath $file -ErrorAction Stop
 
 ### Which process handles a command?
 
-Ordinary terminal downloads share the desktop queue. On a new profile, the desktop process exits after 15 seconds without active work, windows or clients. Saved `autoExitIdle` preferences survive upgrades. To override the preference when starting a stopped desktop instance, use `--auto-exit` or `--no-auto-exit`. The optional `--idle-exit-secs` sets the delay from 1 to 3600 seconds. Active downloads, verification, open windows, pending drafts, clipboard monitoring, browser connections and a running RPC listener prevent idle exit.
+Ordinary terminal downloads share the desktop queue. Background auto-exit is enabled on new profiles. Under Settings → Application you can turn it off or set the delay from 1 to 3600 seconds. The default is 15 seconds. The timer starts after the last window closes and all queued transfers, verification and file writes finish. A minimized window, an active CLI client, pending drafts, clipboard monitoring and a running RPC listener keep the desktop process alive. An idle browser extension can reconnect after a wake-up.
+
+Upgrades preserve `autoExitIdle` and `idleExitSecs`. To override them for one desktop launch, use `--auto-exit` or `--no-auto-exit` and optionally `--idle-exit-secs 30` when starting a stopped instance. Choosing **Quit** explicitly exits the application. The desktop timer does not affect the Agent queue. Use `--version`, `--help` or `-h` to inspect the executable without starting the desktop.
 
 For default CLI endpoints the downloader checks the Windows caller chain, including common PowerShell, Python and command shell wrappers. It recognizes `codex.exe`, `codex-app-server.exe`, `claude.exe`, `gemini.exe`, `agy.exe` and `opencode.exe`. Agent tasks share a separate process and queue under `%LOCALAPPDATA%\GhostDownloaderRS\Agent`. This process has no tray, browser extension listener or RPC listener. The default `rpc-status` command always queries the desktop.
 

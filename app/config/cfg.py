@@ -276,7 +276,7 @@ class Config(QConfig):
     shouldAutoSelectBrowserPort = ConfigItem("Browser", "AutoSelectPort", True, BoolValidator())
     browserExtensionPort = RangeConfigItem("Browser", "Port", 14370, RangeValidator(1024, 65535))
     shouldDraftTakenDownload = OptionsConfigItem(
-        "Browser", "EnableRaiseWindowWhenReceiveMsg", False, OptionsValidator([False, True])
+        "Browser", "EnableRaiseWindowWhenReceiveMsg", True, OptionsValidator([False, True])
     )
     isUrlSchemeRegistered = ConfigItem("Browser", "UrlSchemeRegistered", True, BoolValidator())
 
@@ -313,6 +313,8 @@ class Config(QConfig):
     # 软件
     shouldCheckUpdateAtStartup = ConfigItem("Software", "CheckUpdateAtStartUp", False, BoolValidator())
     shouldRunAtLogin = ConfigItem("Software", "AutoRun", False, BoolValidator())
+    shouldAutoExitIdle = ConfigItem("Software", "AutoExitIdle", True, BoolValidator())
+    idleExitSecs = RangeConfigItem("Software", "IdleExitSecs", 15, RangeValidator(1, 3600))
     closeMode = OptionsConfigItem(
         "Software", "CloseMode", CloseMode.ASK,
         OptionsValidator(CloseMode), EnumSerializer(CloseMode),

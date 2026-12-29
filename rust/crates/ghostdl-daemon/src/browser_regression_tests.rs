@@ -42,7 +42,7 @@ mod browser_regression {
             "type": "hello",
             "protocolVersion": 2,
             "token": state.config.browser.pair_token,
-            "extensionVersion": "3.0.2",
+            "extensionVersion": "3.0.3",
             "clientKind": "chromium",
             "installType": "normal"
         });
@@ -72,6 +72,69 @@ mod browser_regression {
     }
 
     #[tokio::test]
+    async fn desktop_delay_is_saved_and_reopening_resets_it_even_with_an_idle_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let (pipe, _shutdown, daemon) =
+            start_desktop_test_daemon(data.clone(), tmp.path().join("dl"), None, |_| {}).await;
+        let mut ipc = connect_ui(&pipe).await;
+        let initial = state(&mut ipc, 2).await;
+        assert_eq!(initial.config.idle_exit_secs, 15);
+        let _extension = connect_extension(&initial).await;
+        let mut config = initial.config;
+        config.idle_exit_secs = 1;
+        ipc_send(&mut ipc, 3, IpcClientMsg::SaveConfig {
+            expected_revision: initial.config_revision,
+            config,
+        }).await;
+        assert!(matches!(ipc_recv_reply(&mut ipc, 3).await.message, IpcServerMsg::Ack));
+        drop(ipc);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut reopened = connect_ui(&pipe).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!daemon.is_finished());
+        assert_eq!(state(&mut reopened, 2).await.config.idle_exit_secs, 1);
+        let closed = std::time::Instant::now();
+        drop(reopened);
+        tokio::time::timeout(Duration::from_secs(4), daemon)
+            .await.expect("extension held the idle desktop open").unwrap().unwrap();
+        assert!(closed.elapsed() >= Duration::from_millis(950));
+        assert_eq!(Storage::open(data).unwrap().load_or_init_config().unwrap().idle_exit_secs, 1);
+    }
+
+    #[tokio::test]
+    async fn closing_desktop_does_not_start_countdown_until_transfer_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl = tmp.path().join("dl");
+        let (pipe, _shutdown, daemon) =
+            start_desktop_test_daemon(tmp.path().join("data"), dl.clone(), None, |cfg| {
+                cfg.idle_exit_secs = 1;
+                cfg.initial_workers = 1;
+            }).await;
+        let mut ipc = connect_ui(&pipe).await;
+        let mut ws = connect_extension(&state(&mut ipc, 2).await).await;
+        let throttle = Arc::new(AtomicBool::new(true));
+        let data = Arc::new(make_payload(1024 * 1024));
+        let (addr, cancel) = start_mock_http_server(
+            data.clone(), false, Some(Duration::from_millis(100)), throttle.clone(),
+        ).await;
+        let reply = request(&mut ws, json!({
+            "type": "create_task", "requestId": "slow", "draft": false,
+            "payload": {"url": format!("http://{addr}/slow.bin"), "filename": "slow.bin"}
+        }), "create_task_result").await;
+        assert_eq!(reply["status"], "created");
+        drop(ipc);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!daemon.is_finished(), "desktop stopped an active transfer");
+        let released = std::time::Instant::now();
+        throttle.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(6), daemon).await.unwrap().unwrap().unwrap();
+        cancel.cancel();
+        assert!(released.elapsed() >= Duration::from_millis(950));
+        assert_eq!(std::fs::read(dl.join("slow.bin")).unwrap(), *data);
+    }
+
+    #[tokio::test]
     async fn draft_override_write_failures_and_manifest_recovery() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
@@ -80,13 +143,12 @@ mod browser_regression {
         let storage = Storage::open(data_dir.clone()).unwrap();
         let mut ipc = connect_ui(&pipe).await;
         let initial = state(&mut ipc, 2).await;
-        assert!(!initial.config.browser.should_draft_taken_download);
+        assert!(initial.config.browser.should_draft_taken_download);
         let mut ws = connect_extension(&initial).await;
 
         let mut create = json!({
             "type": "create_task",
-            "requestId": "explicit-draft",
-            "draft": true,
+            "requestId": "default-draft",
             "title": "New Name",
             "payload": {
                 "url": "https://example.invalid/file.ZIP?token=mock",
@@ -221,12 +283,12 @@ mod browser_regression {
         shutdown.cancel();
         daemon.await.unwrap().unwrap();
         let mut config = storage.load_or_init_config().unwrap();
-        config.browser.should_draft_taken_download = true;
+        config.browser.should_draft_taken_download = false;
         storage.save_config(&config).unwrap();
         let (pipe, shutdown, daemon) = start_test_daemon(data_dir, dl_dir, 1).await;
         let mut ipc = connect_ui(&pipe).await;
         let recovered = state(&mut ipc, 2).await;
-        assert!(recovered.config.browser.should_draft_taken_download);
+        assert!(!recovered.config.browser.should_draft_taken_download);
         assert_eq!(recovered.tasks.len(), 1);
         assert_eq!(recovered.tasks[0].task_id, saved.task_id);
         assert_eq!(recovered.drafts.len(), 2);
@@ -240,14 +302,55 @@ mod browser_regression {
         }
         let mut ws = connect_extension(&recovered).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/configured-draft.bin", listener.local_addr().unwrap());
+        let url = format!("http://{}/configured-direct.bin", listener.local_addr().unwrap());
         let reply = request(
             &mut ws,
-            json!({"type": "create_task", "requestId": "configured-draft", "payload": {"url": url}}),
+            json!({"type": "create_task", "requestId": "configured-direct", "payload": {"url": url}}),
             "create_task_result",
         )
         .await;
-        assert_eq!(reply["status"], "drafted");
+        assert_eq!(reply["status"], "created");
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_menu_peer_links_are_validated_and_only_create_clean_drafts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pipe, shutdown, daemon) =
+            start_test_daemon(tmp.path().join("data"), tmp.path().join("dl"), 1).await;
+        let mut ipc = connect_ui(&pipe).await;
+        let mut ws = connect_extension(&state(&mut ipc, 2).await).await;
+        let magnet = format!("magnet:?xt=urn:btih:{}", "c".repeat(40));
+        let ed2k = format!("ed2k://|file|demo.iso|1234|{}|/", "A".repeat(32));
+        let forbidden = tmp.path().join("untrusted");
+        for payload in [
+            json!({"url":"magnet:?xt=invalid"}),
+            json!({"url":"file:///C:/private.torrent"}),
+            json!({"url":"ed2k://|server|invalid|/"}),
+            json!({"url":magnet, "path":forbidden}),
+        ] {
+            let reply = request(&mut ws, json!({
+                "type":"create_task", "source":"resource", "requestId":"reject", "payload":payload
+            }), "create_task_result").await;
+            assert_eq!(reply["status"], "rejected");
+        }
+        assert!(!forbidden.exists());
+        for (id, url) in [("magnet", &magnet), ("ed2k", &ed2k)] {
+            let reply = request(&mut ws, json!({
+                "type":"create_task", "source":"resource", "requestId":id, "draft":false,
+                "payload":{"url":url, "headers":{"Referer":"https://example.invalid/source"}}
+            }), "create_task_result").await;
+            assert_eq!(reply["status"], "drafted");
+            assert!(reply["taskId"].is_string());
+        }
+        let current = state(&mut ipc, 3).await;
+        assert!(current.tasks.is_empty() && current.waiting_order.is_empty());
+        assert_eq!(current.active_count, 0);
+        assert_eq!(current.drafts.len(), 2);
+        assert!(current.drafts.iter().all(|d| d.headers.is_empty() && d.source == "resource"));
+        assert!(current.drafts.iter().any(|d| d.url == magnet && d.provider == ProviderKind::Torrent));
+        assert!(current.drafts.iter().any(|d| d.url == ed2k && d.suggested_name == "demo.iso"));
         shutdown.cancel();
         daemon.await.unwrap().unwrap();
     }
@@ -263,7 +366,7 @@ mod browser_regression {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/download.zip?sig=private", listener.local_addr().unwrap());
         let reply = request(&mut ws, json!({
-            "type": "create_task", "requestId":"reserve", "source":"handoff",
+            "type": "create_task", "requestId":"reserve", "source":"handoff", "draft":false,
             "payload": { "url": url, "filename":"download.zip" }
         }), "create_task_result").await;
         assert_eq!(reply["status"], "created");

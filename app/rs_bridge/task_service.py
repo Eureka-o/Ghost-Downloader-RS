@@ -122,7 +122,7 @@ class RsTaskService:
             received += task.currentSnapshot()[2]
         if total <= 0:
             return None
-        return max(0.0, min(100.0, received * 100.0 / total))
+        return max(0.0, min(99.9, received * 100.0 / total))
 
     def waitingOrder(self) -> list[str]:
         return list(self._waitingOrder)
