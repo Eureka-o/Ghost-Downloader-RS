@@ -3,6 +3,13 @@ use crate::tests::make_test_record;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+#[test]
+fn account_for_delayed_and_short_speed_samples() {
+    assert_eq!(bytes_per_second(1500, Duration::from_millis(1500)), 1000);
+    assert_eq!(bytes_per_second(500, Duration::from_millis(500)), 1000);
+    assert_eq!(bytes_per_second(1000, Duration::ZERO), 0);
+}
+
 async fn download(root: &Path, responses: Vec<String>, expected: Option<String>) -> TaskRecord {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/payload.bin", listener.local_addr().unwrap());

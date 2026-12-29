@@ -888,6 +888,13 @@ pub(crate) fn fail_task(ctx: &TaskRunContext, err: TaskError) {
     });
 }
 
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    if elapsed.is_zero() {
+        return 0;
+    }
+    (bytes as f64 / elapsed.as_secs_f64()) as u64
+}
+
 enum TransferOutcome {
     Completed,
     Switch(Box<ProbeResult>),
@@ -1128,7 +1135,10 @@ async fn run_ranged_transfer(
 
     let mut progress_tick = tokio::time::interval(PROGRESS_EMIT_INTERVAL);
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sec_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_sample = Instant::now();
+    let mut sec_tick = tokio::time::interval_at(
+        (last_sample + Duration::from_secs(1)).into(), Duration::from_secs(1),
+    );
     sec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut dirty = false;
@@ -1343,10 +1353,11 @@ async fn run_ranged_transfer(
                 }
             }
             _ = sec_tick.tick(), if !draining => {
-                current_speed_bps = bytes_this_sec;
-                bytes_this_sec = 0;
-                let left = slots.iter().map(|s| s.state.remaining()).sum::<u64>();
                 let now = Instant::now();
+                let sample_bytes = std::mem::take(&mut bytes_this_sec);
+                current_speed_bps = bytes_per_second(sample_bytes, now.duration_since(last_sample));
+                last_sample = now;
+                let left = slots.iter().map(|s| s.state.remaining()).sum::<u64>();
                 if cand.is_mirror && alternate.is_some() && started.elapsed()>=Duration::from_millis(900)
                     && (probe.strong_etag.is_some() || probe.expected_sha256.is_some())
                     && speed_check.sample(current_speed_bps,ctx.config.mirror_min_bps,left,
@@ -1356,7 +1367,7 @@ async fn run_ranged_transfer(
                 let before = plan.target();
                 plan.observe(
                     now,
-                    current_speed_bps,
+                    sample_bytes,
                     active_workers,
                     left,
                     ctx.limiter.is_limited(),
@@ -2069,10 +2080,11 @@ async fn run_sequential_transfer(
             last_saved = progress.received;
             checkpoint = Instant::now();
         }
-        if last_sec.elapsed() >= Duration::from_secs(1) {
-            speed_bps = bytes_this_sec;
+        let now = Instant::now();
+        if now.duration_since(last_sec) >= Duration::from_secs(1) {
+            speed_bps = bytes_per_second(bytes_this_sec, now.duration_since(last_sec));
             bytes_this_sec = 0;
-            last_sec = Instant::now();
+            last_sec = now;
         }
         if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
             let _ = ctx.events_tx.send(EngineEvent::Progress {
