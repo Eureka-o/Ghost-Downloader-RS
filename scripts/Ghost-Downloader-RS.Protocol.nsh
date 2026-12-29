@@ -139,6 +139,7 @@ Function un.RestoreProtocol
     StrCmp $0 0 0 failed
     StrCmp $1 1 0 done
     StrCmpS $2 '${URI_COMMAND}' 0 done
+    StrCpy $ProtocolChoice 1
     ClearErrors
     ReadRegDWORD $R0 HKCU "${APP_KEY}" "PreviousType"
     IfErrors failed

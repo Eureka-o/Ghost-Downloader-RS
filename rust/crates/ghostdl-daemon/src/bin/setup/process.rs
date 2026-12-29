@@ -25,9 +25,12 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject,
+    EVENT_MODIFY_STATE, OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForSingleObject,
 };
+
+#[path = "../../mcp_exit_event.rs"]
+mod mcp_exit_event;
 
 const DAEMON: &str = "Ghost-Downloader-RS.exe";
 const UI: &str = "Ghost-Downloader-UI.exe";
@@ -225,6 +228,7 @@ fn open_target(pid: u32, root: &Path, targets: &[PathBuf; 2]) -> Result<Option<P
 }
 
 async fn request_shutdowns(processes: &[Process]) {
+    let mut pending_mcp: Vec<_> = processes.iter().filter(|p| p.is_daemon).collect();
     let mut pipes = HashSet::from([default_ipc_pipe_name(), agent_ipc_pipe_name()]);
     let mut requests: FuturesUnordered<_> = pipes
         .iter()
@@ -238,6 +242,8 @@ async fn request_shutdowns(processes: &[Process]) {
                 if processes.iter().filter(|p| p.is_daemon).all(|p| p.wait(Duration::ZERO) == Ok(true)) {
                     return;
                 }
+                // MCP may still be starting. Retry only inside the existing IPC window.
+                pending_mcp.retain(|process| !request_mcp_exit(process));
                 // A named daemon in the process snapshot may still be opening its pipe.
                 for pipe in named_agent_pipes() {
                     if pipes.insert(pipe.clone()) {
@@ -248,6 +254,17 @@ async fn request_shutdowns(processes: &[Process]) {
             _ = requests.next(), if !requests.is_empty() => {}
         }
     }
+}
+
+fn request_mcp_exit(process: &Process) -> bool {
+    let name = mcp_exit_event::name(process.pid);
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if event.is_null() {
+        return false;
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    // The event is only a hint. The verified process handle still governs shutdown.
+    process.wait(Duration::ZERO) == Ok(false) && unsafe { SetEvent(event.as_raw_handle()) != 0 }
 }
 
 fn named_agent_pipes() -> Vec<String> {

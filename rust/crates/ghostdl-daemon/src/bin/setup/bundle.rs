@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{self, ErrorKind},
+    io::{self, BufReader, ErrorKind},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -40,13 +40,13 @@ pub fn digest(path: &Path) -> io::Result<Option<String>> {
     if !check_entry(path, false)? {
         return Ok(None);
     }
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
+    io::copy(&mut BufReader::with_capacity(256 * 1024, file), &mut hash)?;
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
@@ -90,13 +90,17 @@ impl Bundle {
         format!("{:x}", Sha256::digest(content.as_bytes()))
     }
 
-    pub fn verify(&self, root: &Path, expected: &str) -> io::Result<()> {
-        require(self.id() == expected, "setup manifest mismatch")?;
+    pub fn verify_stage(&self, root: &Path, installed: &BTreeMap<String, String>) -> io::Result<()> {
         for folder in &self.folders {
             require(check_folder(&root.join(folder))?, "missing staged directory")?;
         }
         for (name, hash) in &self.files {
-            require(digest(&root.join(name))?.as_ref() == Some(hash), "staged file mismatch")?;
+            // Only a verified, identical installed file can stand in for a staged copy.
+            if let Some(staged) = digest(&root.join(name))? {
+                require(&staged == hash, "staged file mismatch")?;
+            } else {
+                require(installed.get(name) == Some(hash), "missing replacement file")?;
+            }
         }
         Ok(())
     }
@@ -139,6 +143,24 @@ impl Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_extraction_requires_an_identical_verified_file() {
+        let stage = tempfile::tempdir().unwrap();
+        let name = "app.dll".to_owned();
+        let hash = format!("{:x}", Sha256::digest(b"new"));
+        let bundle = Bundle { folders: vec![], files: vec![(name.clone(), hash.clone())] };
+        let mut old = BTreeMap::new();
+        assert!(bundle.verify_stage(stage.path(), &old).is_err());
+        old.insert(name.clone(), format!("{:x}", Sha256::digest(b"old")));
+        assert!(bundle.verify_stage(stage.path(), &old).is_err());
+        old.insert(name.clone(), hash);
+        bundle.verify_stage(stage.path(), &old).unwrap();
+        fs::write(stage.path().join(&name), b"changed").unwrap();
+        assert!(bundle.verify_stage(stage.path(), &old).is_err());
+        fs::write(stage.path().join(&name), b"new").unwrap();
+        bundle.verify_stage(stage.path(), &BTreeMap::new()).unwrap();
+    }
 
     #[test]
     fn legacy_inventory_keeps_the_two_distinct_python_layouts() {

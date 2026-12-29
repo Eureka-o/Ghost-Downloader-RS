@@ -1,9 +1,9 @@
-Ghost Downloader RS v0.2.6 使用说明
+Ghost Downloader RS v0.2.7 使用说明
 Windows x64 · 支持 Windows 10 或 11
 
 安装与目录
 
-1. 运行 Ghost-Downloader-RS-v0.2.6-Windows-x64-Setup.exe。已安装旧版 RS 时，保留自动选中的原安装目录即可覆盖升级，无需先卸载。首次安装的默认目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。
+1. 运行 Ghost-Downloader-RS-v0.2.7-Windows-x64-Setup.exe。首次安装的默认目录为 %LOCALAPPDATA%\Programs\Ghost Downloader RS。升级时直接运行新版安装包，程序沿用原目录、快捷方式和浏览器关联，跳过内容未变的文件。保留同一 Windows 用户下的 RS 下载目录、代理、镜像、退出时间和任务记录。桌面与 Agent 各自沿用原配置。
 2. 安装器会核对程序文件，通知原目录中的下载器保存任务并退出，再替换程序文件。若程序长时间无响应，安装器会结束该目录中的残留进程。未保存的进度可能需要重传。请保留下载文件、断点和用户数据。若先前仅解压使用，请将新版解压到新的空目录。
 3. 安装组件默认勾选“允许浏览器扩展唤醒 Ghost Downloader RS”，注册 ghostdownloader:// 协议关联，便于浏览器扩展在后台退出后重新唤醒本程序。若仅需免安装解压，可勾选“仅解压程序（不建快捷方式、不改协议关联）”，或使用命令行参数 /PORTABLE。
 4. 默认下载保存路径自动读取 Windows 系统“下载”文件夹（含自定义迁移目录），默认用户数据目录为 %LOCALAPPDATA%\GhostDownloaderRS。
@@ -103,3 +103,4 @@ Agent 如何选择后台保留时间
 • 通过 Windows“已安装的应用”或安装目录内的 Uninstall.exe 卸载。
 • 卸载时会移除未修改的快捷方式与开机启动项；若 ghostdownloader:// 关联仍指向本程序，会尝试恢复安装前的关联设置。
 • 卸载默认保留已下载文件以及 %LOCALAPPDATA%\GhostDownloaderRS 下的任务和配置。
+• 从 v0.2.7 起，卸载会为当前用户记住安装目录、桌面快捷方式和浏览器唤醒选择。下次交互安装会自动预填，可自行更改。若原目录还留有个人文件，请选择空目录。全新静默安装和 /PORTABLE 解压不会套用这些预填项。

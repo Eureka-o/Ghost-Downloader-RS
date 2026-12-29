@@ -24,11 +24,11 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 └── MSFluentWindow, TaskPage, TaskCard, TaskDraftDialog, TaskDrawer, SettingPage
 ```
 
-## Features (v0.2.6)
+## Features (v0.2.7)
 
-Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.6.md).
+Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.7.md).
 
-- **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
+- **In-place upgrades.** Run Setup again to reuse the installation directory and existing settings. Setup skips extraction of unchanged files, verifies the installed and replacement files, then asks that installation's desktop and Agent processes to save and exit. For file-only extraction, use a new empty folder.
 - **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. The feature market opens the built-in file selection, media and tool pages. Third-party Python packs are unavailable. New Task loads torrent metadata without importing the legacy Python installer.
 - **Agent downloads.** The [built-in MCP server](#mcp-and-magpie) and CLI share a headless queue separate from the desktop. Recent demand determines the default idle time of 15, 120 or 300 seconds. Agents can [choose when to exit](#agent-lifetime) or use an isolated queue.
 
@@ -50,7 +50,9 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 
 ## Install on Windows
 
-On Windows 10 or 11 x64, download the `Windows-x64-Setup.exe` asset from the [latest stable release](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). Check its SHA-256 against `SHA256SUMS.txt`, then run Setup. Keep the existing directory when upgrading. Setup closes the old desktop and Agent processes in that directory. A new installation defaults to `%LOCALAPPDATA%\Programs\Ghost Downloader RS`.
+On Windows 10 or 11 x64, download the `Windows-x64-Setup.exe` asset from the [latest stable release](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). Check its SHA-256 against `SHA256SUMS.txt`, then run Setup. A new installation defaults to `%LOCALAPPDATA%\Programs\Ghost Downloader RS`.
+
+For an upgrade, run Setup directly. It keeps the registered directory, existing shortcuts and browser association. Each Windows user keeps their RS desktop and Agent profiles, including download folders, proxy choices, mirrors and idle timeouts. If you uninstall v0.2.7 or later, the next interactive installation suggests the previous location, desktop shortcut and browser wake-up choices. Silent fresh installs and `/PORTABLE` extraction ignore those suggestions. A fresh installation still requires an empty or new folder.
 
 ### Unattended installation
 

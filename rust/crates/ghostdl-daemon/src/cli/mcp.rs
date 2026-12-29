@@ -2,8 +2,14 @@
 
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use url::Url;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+
+#[path = "../mcp_exit_event.rs"]
+mod mcp_exit_event;
 
 const MAX_LINE: usize = 64 * 1024;
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -294,6 +300,33 @@ fn respond(line: &[u8], version: &mut Option<&'static str>) -> Option<Value> {
 }
 
 pub(super) fn run() -> i32 {
+    let name = mcp_exit_event::name(std::process::id());
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if event.is_null() {
+        return run_stdio();
+    }
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    // A preexisting object may have been created and signaled by another process.
+    if already_exists {
+        drop(event);
+        return run_stdio();
+    }
+    let Ok(stdio) = std::thread::Builder::new().spawn(run_stdio) else {
+        drop(event);
+        return run_stdio();
+    };
+    // The stdio worker can block even while the client is idle. Main can exit
+    // independently, and the separate agent handles queue persistence.
+    let handles = [stdio.as_raw_handle(), event.as_raw_handle()];
+    match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) } {
+        WAIT_OBJECT_0 => stdio.join().unwrap_or(1),
+        result if result == WAIT_OBJECT_0 + 1 => 0,
+        _ => 1,
+    }
+}
+
+fn run_stdio() -> i32 {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();

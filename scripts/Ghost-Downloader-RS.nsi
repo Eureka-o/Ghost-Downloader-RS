@@ -6,8 +6,8 @@
 Unicode true
 RequestExecutionLevel user
 ManifestDPIAware true
-SetCompressor /SOLID lzma
-SetCompressorDictSize 64
+; Independent blocks let an upgrade skip unchanged Qt/Python files entirely.
+SetCompressor zlib
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "Integration.nsh"
@@ -15,10 +15,10 @@ SetCompressorDictSize 64
 
 !define PRODUCT "Ghost Downloader RS"
 !ifndef VERSION
-    !define VERSION "0.2.6"
+    !define VERSION "0.2.7"
 !endif
 !ifndef VI_VERSION
-    !define VI_VERSION "0.2.6.0"
+    !define VI_VERSION "0.2.7.0"
 !endif
 !define EXE "Ghost-Downloader-RS.exe"
 !ifndef PYTHON_EXE
@@ -37,6 +37,7 @@ SetCompressorDictSize 64
     InstallDir "${TEST_ROOT}\Ghost Downloader RS"
     !define STARTUP_KEY "Software\GhostDownloaderRS.Test\Run"
     !define APP_KEY "Software\GhostDownloaderRS.Test\Uninstall\GhostDownloaderRS"
+    !define PREFS_KEY "Software\GhostDownloaderRS.Test\Setup"
     !define SCHEME "ghostdownloader-rs-test"
     !define PROTOCOL_KEY "Software\GhostDownloaderRS.Test\Classes\${SCHEME}"
     !define MENU_LINK "${TEST_ROOT}\Menu.lnk"
@@ -48,6 +49,7 @@ SetCompressorDictSize 64
     !define STARTUP_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
     InstallDir "$LOCALAPPDATA\Programs\Ghost Downloader RS"
     !define APP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GhostDownloaderRS"
+    !define PREFS_KEY "Software\GhostDownloaderRS\Setup"
     !define SCHEME "ghostdownloader"
     !define PROTOCOL_KEY "Software\Classes\${SCHEME}"
     !define MENU_LINK "$SMPROGRAMS\${PRODUCT}.lnk"
@@ -66,6 +68,7 @@ VIAddVersionKey "LegalCopyright" "Ghost Downloader RS contributors"
 !define MUI_UNICON "..\app\assets\installer_logo.ico"
 !define MUI_COMPONENTSPAGE_NODESC
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPre
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -83,6 +86,9 @@ Var ExtractOnly
 Var ReservedKey
 Var NewUninstallerHash
 Var OriginalInstall
+Var RegisteredDir
+Var DesktopChoice
+Var ProtocolChoice
 !include "Ghost-Downloader-RS.Files.nsh"
 !include "Ghost-Downloader-RS.Protocol.nsh"
 
@@ -109,6 +115,9 @@ Var OriginalInstall
         StrCpy $0 "${path}"
         Call un.HashFile
         ${If} $1 == $R0
+            !if "${id}" == "Desktop"
+                StrCpy $DesktopChoice 1
+            !endif
             Delete "$0"
         ${EndIf}
     ${EndIf}
@@ -305,7 +314,9 @@ Section "${PRODUCT} (x64)" Main
     ${EndIf}
     registered:
     IfSilent done
-    !insertmacro AddLink "${MENU_LINK}" Menu
+    ${If} $IsRepair = 0
+        !insertmacro AddLink "${MENU_LINK}" Menu
+    ${EndIf}
     Goto done
     upgradeFailed:
         StrCpy $R0 ""
@@ -370,15 +381,25 @@ SectionEnd
 Function .onSelChange
     SectionGetFlags ${Extract} $0
     IntOp $ExtractOnly $0 & ${SF_SELECTED}
+    SectionGetFlags ${Desktop} $0
     ${If} $ExtractOnly = 1
+        ${If} $0 != ${SF_RO}
+            StrCpy $DesktopChoice $0
+            SectionGetFlags ${Protocol} $ProtocolChoice
+        ${EndIf}
         SectionSetFlags ${Desktop} ${SF_RO}
         SectionSetFlags ${Protocol} ${SF_RO}
-    ${Else}
-        SectionGetFlags ${Desktop} $0
-        ${If} $0 = ${SF_RO}
-            SectionSetFlags ${Desktop} 0
-            SectionSetFlags ${Protocol} ${SF_SELECTED}
-        ${EndIf}
+    ${ElseIf} $0 = ${SF_RO}
+        SectionSetFlags ${Desktop} $DesktopChoice
+        SectionSetFlags ${Protocol} $ProtocolChoice
+    ${EndIf}
+FunctionEnd
+
+Function DirectoryPre
+    ${If} $RegisteredDir != ""
+    ${AndIf} $INSTDIR == $RegisteredDir
+    ${AndIf} $ExtractOnly = 0
+        Abort ; An upgrade can only target the registered location.
     ${EndIf}
 FunctionEnd
 
@@ -422,13 +443,54 @@ Function .onInit
         Call .onSelChange
         Return
     ${EndIf}
-    ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
-    ${If} $0 != ""
-        SectionSetText ${Protocol} ""
+    ReadRegStr $RegisteredDir HKCU "${APP_KEY}" "InstallLocation"
+    ${If} $RegisteredDir != ""
         ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Ghost Downloader RS"
-            StrCpy $INSTDIR $0
+            StrCpy $INSTDIR $RegisteredDir
+        ${EndIf}
+        SectionSetText ${Main} "原位更新并保留设置  ($RegisteredDir)"
+        ; The association may now belong to a different application.
+        SectionSetText ${Protocol} ""
+        ReadRegStr $R0 HKCU "${APP_KEY}" "DesktopSHA256"
+        ${If} $R0 != ""
+        ${AndIf} $R0 != "missing"
+            StrCpy $0 "${DESKTOP_LINK}"
+            Call HashFile
+            ${If} $1 == $R0
+                IntOp $0 ${SF_SELECTED} | ${SF_RO}
+                SectionSetFlags ${Desktop} $0
+                SectionSetText ${Desktop} "保留桌面快捷方式"
+            ${EndIf}
+        ${EndIf}
+        Return
+    ${EndIf}
+
+    ; Previous choices are suggestions for interactive reinstalls only.
+    ; They never authorize an upgrade, silent install or file replacement.
+    IfSilent done
+    ReadRegStr $0 HKCU "${PREFS_KEY}" "InstallLocation"
+    ${If} $0 != ""
+    ${AndIf} $INSTDIR == "$LOCALAPPDATA\Programs\Ghost Downloader RS"
+        StrCpy $1 $0 2 1
+        ${If} $1 == ":\"
+            StrCpy $1 $0 3
+            System::Call 'kernel32::GetDriveTypeW(w r1) i.r2'
+            ${If} $2 = 3
+                StrCpy $INSTDIR $0
+            ${EndIf}
         ${EndIf}
     ${EndIf}
+    ReadRegDWORD $0 HKCU "${PREFS_KEY}" "Desktop"
+    ${If} $0 == 1
+        SectionSetFlags ${Desktop} ${SF_SELECTED}
+    ${EndIf}
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${PREFS_KEY}" "Protocol"
+    ${IfNot} ${Errors}
+    ${AndIf} $0 == 0
+        SectionSetFlags ${Protocol} 0
+    ${EndIf}
+    done:
 FunctionEnd
 
 Function un.onInit
@@ -446,6 +508,8 @@ Section "Uninstall"
     StrCmp $0 0 0 failed
     System::Call 'advapi32::RegCloseKey(p r1)'
     !insertmacro Payload CheckRemoval
+    StrCpy $ProtocolChoice 0
+    StrCpy $DesktopChoice 0
     Call un.RestoreProtocol
     ReadRegStr $0 HKCU "${STARTUP_KEY}" "GhostDownloaderRS"
     ${If} $0 S== '"$INSTDIR\${EXE}" --silent'
@@ -460,6 +524,10 @@ Section "Uninstall"
     ClearErrors
     Delete "$INSTDIR\Uninstall.exe"
     IfErrors failed
+    ; Keep only the path and the choices that were still ours at uninstall.
+    WriteRegStr HKCU "${PREFS_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegDWORD HKCU "${PREFS_KEY}" "Desktop" $DesktopChoice
+    WriteRegDWORD HKCU "${PREFS_KEY}" "Protocol" $ProtocolChoice
     !insertmacro ForgetRegistration
     RMDir "$INSTDIR"
     Goto done

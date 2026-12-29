@@ -43,8 +43,9 @@ fn upgrade(root: &Path, stage: &Path, payload: &str, uninstall: &str) -> io::Res
     let old_uninstaller = key.read("UninstallerSHA256")?;
     let manifest = env::current_exe()?.with_file_name("payload.json");
     let bundle: Bundle = serde_json::from_slice(&fs::read(manifest)?)?;
-    bundle.verify(stage, payload)?;
+    require(bundle.id() == payload, "setup manifest mismatch")?;
     let mut old = bundle.installed(root, &previous, &old_id)?;
+    bundle.verify_stage(stage, &old)?;
     let mut new = bundle.files.into_iter().collect();
     for (dir, hash, files) in [(root, old_uninstaller.as_str(), &mut old), (stage, uninstall, &mut new)] {
         let actual = digest(&dir.join("Uninstall.exe"))?

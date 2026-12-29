@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -66,15 +67,29 @@ def waitPipe(pipe, process):
     waitFor(ready, f"daemon pipe {pipe}")
 
 
-def runInstaller(executable, *arguments, expected=0):
+def runInstaller(executable, *arguments, expected=0, timing=None):
     print(f"Running {executable.name} {' '.join(arguments)}", flush=True)
     # NSIS consumes the unquoted remainder after /D=, even with spaces.
     command = subprocess.list2cmdline([str(executable)]) + " " + " ".join(arguments)
-    result = subprocess.run(command, executable=str(executable), timeout=80, check=False)
-    require(result.returncode == expected, f"{executable.name} returned {result.returncode}, expected {expected}")
+    started = time.perf_counter_ns()
+    with subprocess.Popen(command, executable=str(executable)) as process:
+        try:
+            code = process.wait(timeout=80)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+        elapsedMs = (time.perf_counter_ns() - started) / 1_000_000
+        require(code == expected, f"{executable.name} returned {code}, expected {expected}")
+        if timing is not None:
+            # IO_COUNTERS covers the installer process, including temporary extraction.
+            counters = (ctypes.c_ulonglong * 6)()
+            handle = ctypes.c_void_p(int(process._handle))
+            ok = ctypes.windll.kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
+            written = counters[4] if ok else "unavailable"
+            print(f"Installer timing {timing} elapsed_ms={elapsedMs:.3f} setup_write_bytes={written}", flush=True)
 
 
-def upgradeWithOpenWindow(setup, install, agent=None):
+def upgradeWithOpenWindow(setup, install, timing, agent=None):
     # Keep a handle to the exact old UI process throughout the upgrade.
     import win32api
     import win32con
@@ -103,7 +118,7 @@ def upgradeWithOpenWindow(setup, install, agent=None):
     try:
         if agent is not None:
             require(agent.poll() is None, "old Agent exited before upgrade")
-        runInstaller(setup, "/S")
+        runInstaller(setup, "/S", timing=timing)
         require(win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0,
                 "old UI process is still running")
     finally:
@@ -118,7 +133,8 @@ def checkPayload(stage, install):
         target = install / source.relative_to(stage)
         require(target.is_file() and digest(source) == digest(target),
                 f"payload mismatch: {source.relative_to(stage)}")
-    print(f"Verified {len(files)} payload files", flush=True)
+    size = sum(path.stat().st_size for path in files)
+    print(f"Verified {len(files)} payload files, installed_bytes={size}", flush=True)
 
 
 def checkRegistration(install, version):
@@ -160,15 +176,21 @@ def main():
     repairAgentData = agentData / "instances" / "profile-repair"
     oldData.mkdir()
     otherData.mkdir()
-    old = other = agent = repairAgent = None
+    old = other = agent = repairAgent = mcp = None
     otherPipe = rf"\\.\pipe\GhostDownloaderRS.UpgradeSmoke.{uuid.uuid4().hex}"
     user = os.environ.get("USERNAME", os.environ.get("USER", "user"))
     tag = "".join(c if c.isascii() and c.isalnum() else "_" for c in user)[:32] or "user"
     defaultPipe = rf"\\.\pipe\GhostDownloaderRS.Ipc.{tag}"
     agentPipe = defaultPipe + ".Agent"
     repairAgentPipe = agentPipe + ".Instance.repair"
+    versions = f"previous_version={args.old_version} candidate_version={args.version}"
+    upgradeTiming = f"operation=upgrade {versions}"
+    repairTiming = f"operation=repair-missing-logo {versions}"
+    logo = install / "app" / "assets" / "logo.ico"
+    compare = args.old_version == "0.2.6"
     try:
-        runInstaller(previous, "/S", f"/D={install}")
+        runInstaller(previous, "/S", f"/D={install}",
+                     timing=f"operation=fresh-install installer_version={args.old_version} {versions}")
         record = registration()
         require(Path(value(record, "InstallLocation")).resolve() == install.resolve(),
                 "previous installer did not register requested path")
@@ -195,11 +217,26 @@ def main():
                                   "--data-dir", str(otherData)])
         waitPipe(otherPipe, other)
 
+        if compare:
+            originalLogo = digest(logo)
+            logo.unlink()
+            runInstaller(previous, "/S", timing=f"{repairTiming} installer_version={args.old_version}")
+            require(logo.is_file() and digest(logo) == originalLogo, "previous repair did not restore logo")
+            checkRegistration(install, value(record, "DisplayVersion"))
+            require(other.poll() is None, "previous repair stopped the unrelated daemon")
+            downloads = root / "Custom downloads"
+            downloads.mkdir()
+            (oldData / "config.json").write_text(json.dumps({
+                "downloadFolder": str(downloads), "proxy": {"mode": "direct"},
+                "idleExitSecs": 47, "github": {"enabled": False},
+            }), encoding="utf-8")
+
         if args.old_version == "0.2.3":
             from smoke_recovery import runRecovery
-            runRecovery(install / EXE, defaultPipe, upgrade=lambda: runInstaller(setup, "/S"))
+            runRecovery(install / EXE, defaultPipe,
+                        upgrade=lambda: runInstaller(setup, "/S", timing=upgradeTiming))
         else:
-            if args.old_version in {"0.2.4", "0.2.5"}:
+            if args.old_version in {"0.2.4", "0.2.5", "0.2.6"}:
                 agentData.mkdir(parents=True)
                 (agentData / "config.json").write_text('{"autoExitIdle":false}', encoding="utf-8")
                 for folder in (oldData, agentData):
@@ -210,7 +247,7 @@ def main():
                 waitPipe(agentPipe, agent)
             old = subprocess.Popen([str(install / EXE), "--data-dir", str(oldData)])
             waitPipe(defaultPipe, old)
-            upgradeWithOpenWindow(setup, install, agent)
+            upgradeWithOpenWindow(setup, install, upgradeTiming, agent)
             require(old.wait(timeout=60) == 0, "old daemon did not exit normally")
             if agent is not None:
                 require(agent.wait(timeout=60) == 0, "old Agent did not exit normally")
@@ -230,8 +267,11 @@ def main():
         for name, content in markers.items():
             require((install / name).read_bytes() == content, f"user file changed: {name}")
 
-        (install / "app" / "assets" / "logo.ico").unlink()
+        logo.unlink()
         if args.old_version == "0.2.3":
+            import _winapi
+            import msvcrt
+
             repairAgentData.mkdir(parents=True, exist_ok=True)
             repairFolders = (oldData, agentData, repairAgentData, otherData)
             for folder in repairFolders:
@@ -252,11 +292,24 @@ def main():
                 subprocess.run([str(install / EXE), "tasks", "--no-start",
                                 "--agent-keepalive", "300", *instanceArgs],
                                env=dict(agentEnv, GHOSTDL_MODE="agent"), timeout=15, check=True)
+            # Leave stdin open, as a long-lived MCP host would during an upgrade.
+            mcp = subprocess.Popen([str(install / EXE), "mcp"], env=agentEnv,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            mcp.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+            mcp.stdin.flush()
+            pipe = msvcrt.get_osfhandle(mcp.stdout.fileno())
+            waitFor(lambda: _winapi.PeekNamedPipe(pipe, 0)[0], "MCP stdio readiness", timeout=10)
             repairProcesses = (("desktop daemon", old), ("default Agent", agent),
-                               ("named Agent repair", repairAgent))
+                               ("named Agent repair", repairAgent), ("MCP", mcp))
             for label, process in repairProcesses:
                 require(process.poll() is None, f"{label} exited before repair")
-        runInstaller(setup, "/S")
+        dll = install / "PySide6" / "Qt6Core.dll"
+        beforeRepair = dll.stat()
+        runInstaller(setup, "/S", timing=f"{repairTiming} installer_version={args.version}")
+        afterRepair = dll.stat()
+        require((beforeRepair.st_ino, beforeRepair.st_mtime_ns) ==
+                (afterRepair.st_ino, afterRepair.st_mtime_ns), f"repair rewrote {dll.relative_to(install)}")
+        print(f"PASS repair preserved file identity and mtime of {dll.relative_to(install)}", flush=True)
         if repairAgent is not None:
             for label, process in repairProcesses:
                 require(process.wait(timeout=10) == 0, f"{label} did not exit normally during repair")
@@ -265,6 +318,7 @@ def main():
                     require((folder / name).read_bytes() == content,
                             f"repair changed user file: {folder / name}")
             print("PASS repair gracefully closed desktop and both Agents; data retained", flush=True)
+            print("PASS repair closed the idle MCP while its input was open", flush=True)
         require(other.poll() is None, "reinstall stopped the unrelated daemon")
         waitPipe(otherPipe, other)
         checkPayload(stage, install)
@@ -274,12 +328,39 @@ def main():
 
         runInstaller(install / "Uninstall.exe", "/S")
         waitFor(lambda: registration() is None, "uninstall registration removal")
+        if compare:
+            import winreg
+
+            data = json.loads((oldData / "config.json").read_text(encoding="utf-8"))
+            require(Path(data["downloadFolder"]) == downloads and data["proxy"]["mode"] == "direct"
+                    and data["idleExitSecs"] == 47 and not data["github"]["enabled"],
+                    "lost custom desktop settings")
+            require(not json.loads((agentData / "config.json").read_text(encoding="utf-8"))["autoExitIdle"],
+                    "lost Agent settings")
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\GhostDownloaderRS\Setup") as key:
+                require(Path(winreg.QueryValueEx(key, "InstallLocation")[0]) == install and
+                        all(winreg.QueryValueEx(key, choice)[0] == 0 for choice in ("Desktop", "Protocol")),
+                        "lost setup preferences after uninstall")
+            print("PASS retained desktop and Agent settings and remembered setup choices", flush=True)
+            fresh = root / "New Install With Spaces"
+            runInstaller(setup, "/S", f"/D={fresh}",
+                         timing=f"operation=fresh-install installer_version={args.version} {versions}")
+            checkRegistration(fresh, args.version)
+            checkPayload(stage, fresh)
+            runInstaller(fresh / "Uninstall.exe", "/S")
+            waitFor(lambda: registration() is None, "fresh uninstall registration removal")
         for name, content in markers.items():
             require((install / name).read_bytes() == content, f"uninstall changed user file: {name}")
         require(other.poll() is None, "uninstall stopped the unrelated daemon")
         print(f"PASS upgrade {args.old_version} -> {args.version}, graceful exit, second copy unaffected, "
               "repair and uninstall retained user files", flush=True)
     finally:
+        if mcp is not None:
+            mcp.stdin.close()
+            mcp.stdout.close()
+            if mcp.poll() is None:
+                mcp.kill()
+                mcp.wait(timeout=10)
         for process, executable, pipe, data in ((old, install / EXE, defaultPipe, oldData),
                                                  (agent, install / EXE, agentPipe, agentData),
                                                  (repairAgent, install / EXE, repairAgentPipe, repairAgentData),

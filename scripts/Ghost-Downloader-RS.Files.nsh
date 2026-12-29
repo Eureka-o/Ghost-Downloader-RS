@@ -139,10 +139,24 @@ FunctionEnd
 !macroend
 
 !macro InstallFile relative digest
-    File "/oname=$INSTDIR\${relative}" "${INPUT_DIR}\${relative}"
-    StrCpy $0 "$INSTDIR\${relative}"
-    Call HashFile
-    StrCmp $1 "${digest}" 0 failed
+    StrCpy $1 ""
+    ${If} $OriginalInstall != ""
+        ; A match only skips extraction. The helper independently verifies the
+        ; registered bundle and checks these files again after shutdown.
+        StrCpy $0 "$OriginalInstall\${relative}"
+        Call HashFile
+    ${EndIf}
+    ${If} $1 != "${digest}"
+        ClearErrors
+        File "/oname=$INSTDIR\${relative}" "${INPUT_DIR}\${relative}"
+        ${If} $OriginalInstall == ""
+            StrCpy $0 "$INSTDIR\${relative}"
+            Call HashFile
+            StrCmp $1 "${digest}" 0 failed
+        ${Else}
+            IfErrors failed
+        ${EndIf}
+    ${EndIf}
 !macroend
 
 ; Only use inside our empty new destination or private upgrade staging folder.
