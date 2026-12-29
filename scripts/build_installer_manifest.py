@@ -1,6 +1,7 @@
 """Generate a private NSIS include for Ghost-Downloader-RS.nsi at compile time."""
 
 import hashlib
+import json
 import os
 import stat
 import sys
@@ -25,13 +26,13 @@ def listEntries(folder: Path) -> Iterator[Path]:
             yield from listEntries(entry)
 
 
-def buildManifest(source: Path, output: Path, setupFolder: Path) -> None:
+def buildManifest(source: Path, output: Path, setupFolder: Path, index: Path | None = None) -> None:
     if not source.is_dir() or source.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError(f"Expected a distribution folder: {source}")
     source = source.resolve(strict=True)
     if not setupFolder.is_dir() or setupFolder.resolve().is_relative_to(source):
         raise ValueError("Use an existing output folder outside the distribution")
-    if output.resolve().is_relative_to(source):
+    if output.resolve().is_relative_to(source) or (index and index.resolve().is_relative_to(source)):
         raise ValueError("The build temp folder must be outside the distribution")
 
     folders = []
@@ -80,7 +81,9 @@ def buildManifest(source: Path, output: Path, setupFolder: Path) -> None:
         "!macroend",
     ]
     output.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    if index is not None:
+        index.write_text(json.dumps({"folders": folders, "files": files}), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    buildManifest(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+    buildManifest(*map(Path, sys.argv[1:]))

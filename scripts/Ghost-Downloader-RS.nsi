@@ -30,6 +30,9 @@ SetCompressorDictSize 64
 !ifndef OUTPUT_DIR
     !define OUTPUT_DIR "..\dist"
 !endif
+!ifndef UPGRADE_EXE
+    !define UPGRADE_EXE "..\rust\target\x86_64-pc-windows-msvc\release\setup-upgrade.exe"
+!endif
 !ifdef TEST_ROOT
     InstallDir "${TEST_ROOT}\Ghost Downloader RS"
     !define STARTUP_KEY "Software\GhostDownloaderRS.Test\Run"
@@ -70,7 +73,8 @@ VIAddVersionKey "LegalCopyright" "Ghost Downloader RS contributors"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 !tempfile MANIFEST
-!execute '"${PYTHON_EXE}" -I -B "build_installer_manifest.py" "${INPUT_DIR}\." "${MANIFEST}" "${OUTPUT_DIR}\."' = 0
+!tempfile UPGRADE_INDEX
+!execute '"${PYTHON_EXE}" -I -B "build_installer_manifest.py" "${INPUT_DIR}\." "${MANIFEST}" "${OUTPUT_DIR}\." "${UPGRADE_INDEX}"' = 0
 !include /CHARSET=UTF8 "${MANIFEST}"
 !delfile "${MANIFEST}"
 
@@ -78,6 +82,7 @@ Var IsRepair
 Var ExtractOnly
 Var ReservedKey
 Var NewUninstallerHash
+Var OriginalInstall
 !include "Ghost-Downloader-RS.Files.nsh"
 !include "Ghost-Downloader-RS.Protocol.nsh"
 
@@ -172,7 +177,12 @@ Function CheckDestination
         System::Call 'advapi32::RegCloseKey(p r1)'
         Call CheckOwnership
         StrCpy $IsRepair 1
-        !insertmacro Payload CheckFile
+        !ifdef TEST_ROOT
+            ; An isolated registry fixture must never call a real HKCU helper.
+            ReadRegStr $0 HKCU "${APP_KEY}" "Payload"
+            StrCmp $0 "${PAYLOAD_ID}" 0 conflict
+            !insertmacro Payload CheckFile
+        !endif
         Return
     ${EndIf}
     StrCmp $0 2 0 conflict
@@ -190,11 +200,57 @@ Function CheckDestination
     safe:
 FunctionEnd
 
+; Extract on the installation volume first. The existing program keeps running
+; while the new bundle is verified, and only owned files change names.
+Function PrepareUpgrade
+    !ifndef TEST_ROOT
+        StrCmp $IsRepair 1 0 done
+        ClearErrors
+        SetOutPath "$PLUGINSDIR"
+        File "/oname=setup-upgrade.exe" "${UPGRADE_EXE}"
+        File "/oname=payload.json" "${UPGRADE_INDEX}"
+        IfErrors failed
+        GetTempFileName $0 "$INSTDIR"
+        IfErrors failed
+        Delete "$0"
+        IfErrors failed
+        System::Call 'kernel32::CreateDirectoryW(w r0,p 0) i.r1'
+        StrCmp $1 1 0 failed
+        StrCpy $OriginalInstall $INSTDIR
+        StrCpy $INSTDIR $0
+        DetailPrint "正在准备覆盖安装，稍后将自动关闭旧版 Ghost Downloader RS。"
+        Return
+        failed:
+            MessageBox MB_ICONSTOP|MB_OK "无法在安装目录中准备升级文件。请检查权限和可用空间。" /SD IDOK
+            SetErrorLevel 2
+            Abort
+        done:
+    !endif
+FunctionEnd
+!delfile "${UPGRADE_INDEX}"
+
+Function DiscardStaging
+    SetOutPath "$PLUGINSDIR"
+    !insertmacro Payload RollbackFile
+    !insertmacro RemoveFolders
+    StrCpy $0 "$INSTDIR\Uninstall.exe"
+    Call HashFile
+    ${If} $NewUninstallerHash != ""
+    ${AndIf} $1 == $NewUninstallerHash
+        Delete "$0"
+    ${EndIf}
+    ; Never remove unknown files or retained recovery copies recursively.
+    RMDir "$INSTDIR"
+    StrCpy $INSTDIR $OriginalInstall
+    StrCpy $OriginalInstall ""
+FunctionEnd
+
 Section "${PRODUCT} (x64)" Main
     SectionIn RO
     Call CheckDestination
     Call PrepareRegistration
     InitPluginsDir
+    Call PrepareUpgrade
     ClearErrors
     SetOutPath "$INSTDIR"
     IfErrors failed
@@ -207,6 +263,7 @@ Section "${PRODUCT} (x64)" Main
         Goto done
     ${EndIf}
     ${If} $IsRepair = 0
+    ${OrIf} $OriginalInstall != ""
         ClearErrors
         WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
         IfErrors failed
@@ -222,6 +279,17 @@ Section "${PRODUCT} (x64)" Main
         StrCpy $NewUninstallerHash $R0
         Call HashFile
         StrCmp $1 $NewUninstallerHash 0 failed
+        ${If} $OriginalInstall != ""
+            SetOutPath "$PLUGINSDIR"
+            DetailPrint "正在核对旧版、关闭相关进程并替换程序文件..."
+            ClearErrors
+            ExecWait '"$PLUGINSDIR\setup-upgrade.exe" "$OriginalInstall" "$INSTDIR" "${PAYLOAD_ID}" "$NewUninstallerHash"' $0
+            IfErrors upgradeFailed
+            StrCmp $0 0 0 upgradeFailed
+            Call DiscardStaging
+            DetailPrint "已完成覆盖安装，保留原有用户数据。"
+            Goto registered
+        ${EndIf}
         ClearErrors
         WriteRegStr HKCU "${APP_KEY}" "UninstallerSHA256" "$1"
         WriteRegStr HKCU "${APP_KEY}" "Payload" "${PAYLOAD_ID}"
@@ -235,11 +303,27 @@ Section "${PRODUCT} (x64)" Main
         WriteRegDWORD HKCU "${APP_KEY}" "NoRepair" 1
         IfErrors failed
     ${EndIf}
+    registered:
     IfSilent done
     !insertmacro AddLink "${MENU_LINK}" Menu
     Goto done
+    upgradeFailed:
+        StrCpy $R0 ""
+        ClearErrors
+        FileOpen $0 "$PLUGINSDIR\upgrade-error.txt" r
+        ${IfNot} ${Errors}
+            FileRead $0 $R0
+            FileClose $0
+        ${EndIf}
+        Call DiscardStaging
+        MessageBox MB_ICONSTOP|MB_OK "无法覆盖安装。请确认程序文件未被修改且未被其他程序占用，然后重试。$\r$\n$R0" /SD IDOK
+        SetErrorLevel 2
+        Abort
     failed:
         SetOutPath "$TEMP"
+        ${If} $OriginalInstall != ""
+            Call DiscardStaging
+        ${EndIf}
         ${If} $IsRepair = 0
             ${If} $ReservedKey = 1
                 !insertmacro ForgetRegistration
@@ -328,6 +412,7 @@ Function .onInit
     ${EndIf}
     StrCpy $ReservedKey 0
     StrCpy $NewUninstallerHash ""
+    StrCpy $OriginalInstall ""
     StrCpy $ExtractOnly 0
     ${GetParameters} $0
     ClearErrors

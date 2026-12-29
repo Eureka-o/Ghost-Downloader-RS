@@ -105,7 +105,13 @@ Function ${prefix}CheckOwnership
     ReadRegStr $0 HKCU "${APP_KEY}" "InstallLocation"
     StrCmp $0 $INSTDIR 0 invalid
     ReadRegStr $0 HKCU "${APP_KEY}" "Payload"
-    StrCmp $0 "${PAYLOAD_ID}" 0 invalid
+    !if "${prefix}" == "un."
+        StrCmp $0 "${PAYLOAD_ID}" 0 invalid
+    !else
+        ; The upgrade helper will reconstruct and verify the installed payload.
+        StrLen $1 $0
+        StrCmp $1 64 0 invalid
+    !endif
     ReadRegStr $0 HKCU "${APP_KEY}" "UninstallString"
     StrCmp $0 '"$INSTDIR\Uninstall.exe"' 0 invalid
     StrCpy $0 "$INSTDIR\Uninstall.exe"
@@ -139,7 +145,7 @@ FunctionEnd
     StrCmp $1 "${digest}" 0 failed
 !macroend
 
-; Rollback is only for new installs, after a completely empty target check.
+; Only use inside our empty new destination or private upgrade staging folder.
 !macro RollbackFile relative digest
     StrCpy $0 "$INSTDIR\${relative}"
     Call HashFile

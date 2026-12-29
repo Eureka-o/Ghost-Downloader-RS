@@ -1,6 +1,7 @@
 """Smoke-test the installed Windows UI on an interactive windows-2022 Actions runner."""
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 import os
 from pathlib import Path
@@ -92,12 +93,14 @@ def waitForMain(job, process, log, uiExe):
         for hwnd, (pid, className, title) in windows.items():
             if title != "Ghost Downloader RS" or not isQtWindow(className):
                 raise RuntimeError(f"Unexpected window during startup: {windows}")
-            with win32api.OpenProcess(
-                win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid
-            ) as uiProcess:
+            uiProcess = win32api.OpenProcess(
+                win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
+            try:
                 image = Path(win32process.GetModuleFileNameEx(uiProcess, 0))
                 if image.resolve() != uiExe:
                     raise RuntimeError(f"Main window belongs to {image}, expected {uiExe}")
+            finally:
+                uiProcess.Close()
             return hwnd, pid
         time.sleep(0.1)
     raise RuntimeError("The packaged launcher did not open the main window.")
@@ -160,7 +163,9 @@ def runSmoke(stage, profile, screenshots):
         env[key] = str(folder)
 
     # Start suspended so the packaged UI and all other descendants inherit the job.
-    with win32job.CreateJobObject(None, None) as job:
+    with ExitStack() as handles:
+        job = win32job.CreateJobObject(None, f"GhostRS-UI-{uuid.uuid4().hex}")
+        handles.callback(job.Close)
         limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
@@ -170,7 +175,9 @@ def runSmoke(stage, profile, screenshots):
             win32process.STARTUPINFO(),
         )
         log = data / "logs" / "ui.log"
-        with process, thread:
+        with ExitStack() as processHandles:
+            processHandles.callback(process.Close)
+            processHandles.callback(thread.Close)
             try:
                 win32job.AssignProcessToJobObject(job, process)
             except Exception:

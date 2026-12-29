@@ -36,43 +36,10 @@ permissions:
   contents: read
 
 jobs:
-  legacy-layouts:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-2022
-    timeout-minutes: 6
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check original installer layouts on Windows
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $hashes = @{
-            "0.2.1" = "3699e922dcdc848dee1f8a52b268aa4edba1bc153f3ebeca973ce2ac656190fa"
-            "0.2.2" = "fed90277297434b86817a627a7e47238438ba47065ca4c155964e65531ad355f"
-            "0.2.3" = "24c85a3fe81d85c3365118c0abe72247bfda73b2bdbd476286f4653d67b7baba"
-          }
-          foreach ($v in $hashes.Keys) {
-            $name = "Ghost-Downloader-RS-v$v-Windows-x64-Setup"
-            if ($v -eq "0.2.2") {
-              gh run download 52343534387 -n $name
-            } else {
-              gh release download "v$v" -p "$name.exe"
-            }
-            if ($LASTEXITCODE -or (Get-FileHash "$name.exe").Hash -ne $hashes[$v]) { throw "Bad old setup" }
-            $target = Join-Path $env:RUNNER_TEMP "old-$v"
-            $p = Start-Process -FilePath ".\$name.exe" -ArgumentList "/S /PORTABLE /D=$target" -WindowStyle Hidden -Wait -PassThru
-            if ($p.ExitCode) { throw "Old installer failed: $($p.ExitCode)" }
-            python -c "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); entries=sorted(p.rglob('*')); print('LAYOUT', sys.argv[2], json.dumps([[str(x.relative_to(p)) for x in entries if x.is_dir()], [str(x.relative_to(p)) for x in entries if x.is_file()]]))" $target $v
-            if ($LASTEXITCODE) { throw "Cannot inspect distribution" }
-          }
-
   build-windows:
+    permissions:
+      contents: read
+      actions: read
     name: Build Windows x64 Setup
     runs-on: windows-2022
     timeout-minutes: 20
@@ -333,11 +300,43 @@ jobs:
           }
           Write-Host "PASS portable Setup extracted $($files.Count) files, all matching SHA-256"
 
+      - name: Upgrade real installations while a second copy is running
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $hashes = [ordered]@{
+            "0.2.3" = "24c85a3fe81d85c3365118c0abe72247bfda73b2bdbd476286f4653d67b7baba"
+            "0.2.2" = "fed90277297434b86817a627a7e47238438ba47065ca4c155964e65531ad355f"
+            "0.2.1" = "3699e922dcdc848dee1f8a52b268aa4edba1bc153f3ebeca973ce2ac656190fa"
+          }
+          $version = "${{ steps.version.outputs.version }}"
+          $setup = "dist\release\Ghost-Downloader-RS-v$version-Windows-x64-Setup.exe"
+          foreach ($old in $hashes.Keys) {
+            $name = "Ghost-Downloader-RS-v$old-Windows-x64-Setup"
+            if ($old -eq "0.2.2") {
+              gh run download 52343534387 -n $name -D $env:RUNNER_TEMP
+            } else {
+              gh release download "v$old" -p "$name.exe" -D $env:RUNNER_TEMP
+            }
+            $previous = Join-Path $env:RUNNER_TEMP "$name.exe"
+            if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $previous).Hash -ne $hashes[$old]) {
+              throw "Previous setup checksum mismatch"
+            }
+            .venv/Scripts/python.exe -B scripts/smoke_upgrade.py --setup $setup --previous $previous --old-version $old --stage "$env:RUNNER_TEMP\ghost-ui-stage" --version $version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Open New Task in the extracted packaged UI
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         shell: pwsh
         timeout-minutes: 3
         env:
           GHOST_UI_SCREENSHOTS: ${{ runner.temp }}\rs-packaged-preview
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           .venv/Scripts/python.exe -B scripts/smoke_packaged_ui.py --stage "$env:RUNNER_TEMP\rs-portable-check"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
