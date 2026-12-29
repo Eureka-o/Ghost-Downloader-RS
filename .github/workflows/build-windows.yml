@@ -14,6 +14,11 @@ on:
       - "docs/**"
   workflow_dispatch:
     inputs:
+      speed_check:
+        description: "Compare HTTP performance with v0.2.2 and upstream on this runner"
+        required: false
+        type: boolean
+        default: false
       create_release:
         description: "Publish GitHub Release for current VERSION"
         required: false
@@ -229,6 +234,47 @@ jobs:
           path: dist/release/Ghost-Downloader-RS-v${{ steps.version.outputs.version }}-Windows-x64-Setup.exe
           retention-days: 14
           if-no-files-found: error
+
+      - name: Check out the reference HTTP engine (4.7.3)
+        if: inputs.speed_check
+        uses: actions/checkout@v4
+        with:
+          repository: XiaoYouChR/Ghost-Downloader-3
+          ref: 8459b75a3f315d6ffad16a643360dd22cb879499
+          path: .bench/upstream
+          persist-credentials: false
+
+      - name: Check out the previous RS engine (0.2.2)
+        if: inputs.speed_check
+        uses: actions/checkout@v4
+        with:
+          ref: b942b7236881f92519ac2a67bae52500028fef0d
+          path: .bench/baseline
+          persist-credentials: false
+
+      - name: Compare HTTP engines on a controlled loopback server
+        if: inputs.speed_check
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $target = "x86_64-pc-windows-msvc"
+          $exe = "$target/release/Ghost-Downloader-RS.exe"
+          $candidate = Join-Path $env:RUNNER_TEMP "ghost-ui-stage/Ghost-Downloader-RS.exe"
+          uv pip install --python .venv/Scripts/python.exe "wreq>=0.12.0" certifi "winloop>=0.6.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --manifest-path .bench/baseline/rust/Cargo.toml --target-dir rust/target --release --target $target --bin Ghost-Downloader-RS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv/Scripts/python.exe scripts/benchmark_http.py --upstream .bench/upstream --baseline "rust/target/$exe" --candidate $candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload HTTP benchmark measurements
+        if: always() && inputs.speed_check && hashFiles('http-benchmark.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-benchmark
+          path: http-benchmark.json
+          retention-days: 14
 
   publish-release:
     name: Publish GitHub Release
