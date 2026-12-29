@@ -89,6 +89,8 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         assert QFontDatabase.addApplicationFont(font) >= 0
     previousTheme = qconfig.theme
     previousThemeMode = cfg.themeMode.value
+    previousLanguage = cfg.language.value
+    cfg.set(cfg.language, "zh_CN", save=False)
     loadResources(qapp)
     runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
     runner.start()
@@ -200,3 +202,4 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         runner.stop()
         setTheme(previousTheme, save=False)
         cfg.set(cfg.themeMode, previousThemeMode, save=False)
+        cfg.set(cfg.language, previousLanguage, save=False)
