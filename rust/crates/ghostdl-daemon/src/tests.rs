@@ -1269,8 +1269,12 @@ fn storage_completion_timestamp_migration_and_waiting_order_persistence() {
 
     let mut fin = make_test_record(&dl_dir, "http://example.com/b.bin".into(), "b.bin", 2);
     fin.status = TaskStatus::Finalizing;
-    std::fs::write(fin.output_path(), b"abc").unwrap();
+    fin.file_size = Some(3);
+    fin.received_bytes = 3;
+    std::fs::write(&fin.partial_path, b"abc").unwrap();
+    fin.options.output_identity = crate::outputs::identity(&fin.partial_path);
     storage.save_task(&fin).unwrap();
+    win32::move_file_no_replace(&fin.partial_path, &fin.output_path()).unwrap();
 
     let recovered = storage.load_and_recover_tasks();
     let r_done = recovered.iter().find(|t| t.task_id == done.task_id).unwrap();
@@ -1279,10 +1283,83 @@ fn storage_completion_timestamp_migration_and_waiting_order_persistence() {
     assert_eq!(r_fin.status, TaskStatus::Completed);
     assert!(r_fin.completed_at.is_some());
     assert!(r_fin.output_owned);
+    assert!(crate::outputs::still_owned(&r_fin.output_path(), r_fin.options.output_identity.as_deref()));
 
     let order = vec!["tsk_b".to_string(), "tsk_a".to_string()];
     storage.save_waiting_order(&order).unwrap();
     assert_eq!(storage.load_waiting_order(), order);
+}
+
+#[test]
+fn finalizing_recovers_verified_http_output_across_late_collisions() {
+    // Both sides of the rename, including a stream without a range map and
+    // the zero-byte case. Restart must reuse the exact file without a GET.
+    for moved in [false, true] {
+        for body in [b"".as_slice(), b"abc".as_slice()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path();
+            let storage = Storage::open(folder.join("data")).unwrap();
+            let mut record = make_test_record(folder, "https://example.com/a".into(), "a.bin", 1);
+            record.status = TaskStatus::Finalizing;
+            record.file_size = Some(body.len() as u64);
+            record.received_bytes = body.len() as u64;
+            std::fs::write(&record.partial_path, body).unwrap();
+            let stamp = crate::outputs::identity(&record.partial_path).unwrap();
+            record.options.output_identity = Some(stamp.clone());
+            let occupied = record.output_path();
+            std::fs::write(&occupied, vec![b'x'; body.len()]).unwrap();
+            if moved {
+                record.name = "a (1).bin".into();
+                std::fs::write(&record.progress_path, b"old map").unwrap();
+            }
+            storage.save_task(&record).unwrap();
+            if moved {
+                win32::move_file_no_replace(&record.partial_path, &record.output_path()).unwrap();
+            }
+            for _ in 0..2 {
+                let recovered = storage.load_and_recover_tasks().pop().unwrap();
+                assert_eq!(recovered.status, TaskStatus::Completed);
+                assert_eq!(recovered.name, "a (1).bin");
+                assert!(recovered.output_owned);
+                assert_eq!(recovered.options.output_identity.as_ref(), Some(&stamp));
+                assert!(crate::outputs::still_owned(&recovered.output_path(), Some(&stamp)));
+                assert_eq!(std::fs::read(recovered.output_path()).unwrap(), body);
+                assert_eq!(std::fs::read(&occupied).unwrap(), vec![b'x'; body.len()]);
+                assert!(!record.partial_path.exists());
+                assert!(!record.progress_path.exists());
+                assert!(!folder.join("a (2).bin").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn finalizing_never_claims_a_replacement_or_overwrites_on_startup() {
+    for (keep_partial, legacy) in [(false, false), (false, true), (true, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path();
+        let storage = Storage::open(folder.join("data")).unwrap();
+        let mut record = make_test_record(folder, "https://example.com/a".into(), "a.bin", 1);
+        record.status = TaskStatus::Finalizing;
+        record.conflict_policy = ghostdl_core::config::ConflictPolicy::Overwrite;
+        record.file_size = Some(3);
+        record.received_bytes = 3;
+        std::fs::write(&record.partial_path, b"abc").unwrap();
+        if !legacy {
+            record.options.output_identity = crate::outputs::identity(&record.partial_path);
+        }
+        storage.save_task(&record).unwrap();
+        if !keep_partial {
+            win32::move_file_no_replace(&record.partial_path, &folder.join("elsewhere.bin")).unwrap();
+        }
+        std::fs::write(record.output_path(), b"xyz").unwrap();
+        let recovered = storage.load_and_recover_tasks().pop().unwrap();
+        assert_eq!(recovered.status, TaskStatus::Paused);
+        assert!(!recovered.output_owned);
+        assert!(recovered.options.output_identity.is_none());
+        assert_eq!(std::fs::read(record.output_path()).unwrap(), b"xyz");
+        assert_eq!(record.partial_path.exists(), keep_partial);
+    }
 }
 
 async fn start_test_daemon(

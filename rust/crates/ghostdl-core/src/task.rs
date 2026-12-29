@@ -229,7 +229,8 @@ pub struct TorrentOptions {
 #[derive(Debug,Default,Clone,PartialEq,Serialize,Deserialize)]
 #[serde(default,rename_all="camelCase")]
 pub struct TransferOptions {
-    /// Written only after this task has actually published its file.
+    /// While Finalizing this identifies the synced file about to be renamed.
+    /// Only output_owned grants ownership of a published output.
     #[serde(skip_serializing_if="Option::is_none")]
     pub output_identity: Option<String>,
     #[serde(skip_serializing_if="Option::is_none")]

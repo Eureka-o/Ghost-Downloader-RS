@@ -2,7 +2,7 @@ use crate::win32;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ghostdl_core::config::AppConfig;
 use ghostdl_core::segment::{decode_and_validate_ghd, total_completed_bytes};
-use ghostdl_core::task::{DraftSummary, TaskRecord, TaskStatus};
+use ghostdl_core::task::{DraftSummary, ProviderKind, TaskRecord, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -213,6 +213,46 @@ impl Storage {
         let _ = fs::remove_file(self.task_path(task_id));
     }
 
+    // HTTP Finalizing is saved only after EOF, disk sync and any hash check.
+    // A path or a matching length alone cannot identify a completed download.
+    fn recover_http_output(&self, record: &mut TaskRecord) -> bool {
+        use crate::outputs::{is_partial, still_owned};
+        use ghostdl_core::config::ConflictPolicy;
+        use ghostdl_core::filename::{sanitize_windows_filename, unique_filename};
+
+        let Some(stamp) = record.options.output_identity.as_deref() else { return false };
+        let Some(size) = record.file_size else { return false };
+        if record.output_owned || record.received_bytes != size
+            || sanitize_windows_filename(&record.name, &record.task_id) != record.name
+            || !is_partial(&record.partial_path, &record.output_folder, &record.task_id, "part")
+        {
+            return false;
+        }
+        match record.partial_path.try_exists() {
+            Ok(true) => {
+                if !still_owned(&record.partial_path, Some(stamp))
+                    || !fs::metadata(&record.partial_path).is_ok_and(|m| m.len() == size)
+                {
+                    return false;
+                }
+                if record.conflict_policy == ConflictPolicy::Rename && record.output_path().exists() {
+                    record.name = unique_filename(&record.output_folder, &record.name);
+                    if self.save_task(record).is_err() {
+                        return false;
+                    }
+                }
+                // Never overwrite an intervening file on unattended startup.
+                if win32::move_file_no_replace(&record.partial_path, &record.output_path()).is_err() {
+                    return false;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+        let path = record.output_path();
+        still_owned(&path, Some(stamp)) && fs::metadata(path).is_ok_and(|m| m.len() == size)
+    }
+
     pub fn load_and_recover_tasks(&self) -> Vec<TaskRecord> {
         let Ok(entries) = fs::read_dir(self.tasks_dir()) else {
             return Vec::new();
@@ -232,6 +272,7 @@ impl Storage {
 
             if self.profile_paths && crate::portable::decode_task_paths(&self.root,&mut record).is_err(){continue;}
             let mut dirty = false;
+            let mut retire_progress = false;
             match record.status {
                 TaskStatus::Running
                 | TaskStatus::Probing
@@ -239,6 +280,22 @@ impl Storage {
                 | TaskStatus::Waiting
                 | TaskStatus::Canceling => {
                     record.status = TaskStatus::Paused;
+                    dirty = true;
+                }
+                TaskStatus::Finalizing if matches!(record.provider,
+                    ProviderKind::Direct | ProviderKind::Github | ProviderKind::HuggingFace
+                ) => {
+                    if self.recover_http_output(&mut record) {
+                        record.status = TaskStatus::Completed;
+                        record.output_owned = true;
+                        record.completed_at = Some(now_unix_secs());
+                        record.last_error = None;
+                        retire_progress = true;
+                    } else {
+                        record.status = TaskStatus::Paused;
+                        record.output_owned = false;
+                        record.options.output_identity = None;
+                    }
                     dirty = true;
                 }
                 TaskStatus::Finalizing => {
@@ -313,7 +370,12 @@ impl Storage {
             }
 
             if dirty {
-                let _ = self.save_task(&record);
+                let saved = self.save_task(&record);
+                if saved.is_ok() && retire_progress {
+                    crate::outputs::forget_partial(
+                        &record.progress_path, &record.output_folder, &record.task_id, "ghd",
+                    );
+                }
             }
             tasks.push(record);
         }

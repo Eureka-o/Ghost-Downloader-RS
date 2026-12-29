@@ -35,12 +35,15 @@ pub fn safe_preview(path:&Path)->bool{
     ))
 }
 
-pub fn forget_partial(path:&Path,folder:&Path,id:&str,suffix:&str){
+pub fn is_partial(path:&Path,folder:&Path,id:&str,suffix:&str)->bool {
     if path.parent()!=Some(folder)||id.is_empty()||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')){
-        return;
+        return false;
     }
-    if !path.file_name().and_then(|v|v.to_str()).is_some_and(|s|s.ends_with(&format!(".{id}.ghostdl.{suffix}"))){return;}
-    if identity(path).is_some(){let _=std::fs::remove_file(path);}
+    path.file_name().and_then(|v|v.to_str()).is_some_and(|s|s.ends_with(&format!(".{id}.ghostdl.{suffix}")))
+}
+
+pub fn forget_partial(path:&Path,folder:&Path,id:&str,suffix:&str){
+    if is_partial(path,folder,id,suffix) && identity(path).is_some(){let _=std::fs::remove_file(path);}
 }
 
 pub fn delete_owned(path:PathBuf,stamp:String,recycle:bool)->Result<(),String>{

@@ -808,18 +808,14 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
             record: ctx.record.clone(),
         });
 
-        // Zero-byte file fast completion.
-        if probe.file_size == Some(0) {
-            match finalize_empty_file(&mut ctx).await {
-                Ok(()) => return,
-                Err(err) => {
-                    fail_task(&ctx, err);
-                    return;
-                }
+        let outcome = if probe.file_size == Some(0) {
+            // Even an empty download needs the same recoverable rename as a
+            // non-empty one. Never create or truncate the final path in place.
+            match DiskWriter::open(ctx.record.partial_path.clone(), Some(0), false, true).await {
+                Ok(writer) => finish_transfer(&mut ctx, Arc::new(writer), 0).await,
+                Err(error) => TransferOutcome::Failed(error),
             }
-        }
-
-        let outcome = if ctx.record.supports_range && probe.file_size.is_some() {
+        } else if ctx.record.supports_range && probe.file_size.is_some() {
             run_ranged_transfer(
                 &mut ctx,
                 &client,
@@ -862,7 +858,10 @@ pub async fn run_download_task(mut ctx: TaskRunContext) {
                 return;
             }
             TransferOutcome::Failed(err) => {
-                if cand.is_mirror && cand_idx + 1 < plan.candidates.len() {
+                // A local publication failure must not redownload a verified body.
+                if ctx.record.status != TaskStatus::Finalizing
+                    && cand.is_mirror && cand_idx + 1 < plan.candidates.len()
+                {
                     last_err = Some(err);
                     cand_idx += 1;
                     continue;
@@ -2225,39 +2224,23 @@ async fn finish_transfer(
         }
     }
 
-    // Persist Finalizing state before committing the final file for crash recovery.
+    // Set the timestamp before taking the file stamp so it survives the move.
+    apply_modified_time(ctx, &ctx.record.partial_path);
     ctx.record.status = TaskStatus::Finalizing;
     ctx.record.received_bytes = final_size;
     ctx.record.file_size = Some(final_size);
     ctx.record.updated_at = now_unix_secs();
-    if let Err(error) = persist_transfer(ctx) {
-        return TransferOutcome::Failed(error);
-    }
-
-    if ctx.cancel.is_cancelled() {
-        ctx.record.status = TaskStatus::Paused;
-        ctx.record.updated_at = now_unix_secs();
-        let _ = ctx.save_record(&ctx.record);
-        return TransferOutcome::Paused(Vec::new());
-    }
-
-    let final_name = match commit_final_file_with_retry(
-        Some(ctx.record.partial_path.clone()),
-        ctx.record.output_folder.clone(),
-        ctx.record.name.clone(),
-        ctx.record.conflict_policy,
-    )
-    .await
-    {
-        Ok(name) => name,
-        Err(err) => return TransferOutcome::Failed(err),
+    let stamp = crate::outputs::identity(&ctx.record.partial_path);
+    let final_name = match commit_http_file(ctx, stamp.clone()).await {
+        Ok(Some(name)) => name,
+        Ok(None) => return TransferOutcome::Paused(Vec::new()),
+        Err(error) => return TransferOutcome::Failed(error),
     };
-
-    publish_output(ctx, &final_name);
-    let _ = std::fs::remove_file(&ctx.record.progress_path);
 
     let now = now_unix_secs();
     ctx.record.name = final_name;
+    ctx.files.restore_output(ctx.record.output_path(), stamp.clone());
+    ctx.record.options.output_identity = stamp;
     ctx.record.output_owned = true;
     ctx.record.status = TaskStatus::Completed;
     ctx.record.received_bytes = final_size;
@@ -2265,7 +2248,9 @@ async fn finish_transfer(
     ctx.record.last_error = None;
     ctx.record.completed_at = Some(now);
     ctx.record.updated_at = now;
-    let _ = ctx.save_record(&ctx.record);
+    if ctx.save_record(&ctx.record).is_ok() {
+        let _ = std::fs::remove_file(&ctx.record.progress_path);
+    }
 
     let _ = ctx.events_tx.send(EngineEvent::Completed {
         task_id: ctx.record.task_id.clone(),
@@ -2279,63 +2264,63 @@ async fn finish_transfer(
 /// filesystem that does not support setting it, still produces a valid file.
 pub(crate) fn publish_output(ctx:&TaskRunContext,name:&str) {
     let path=ctx.record.output_folder.join(name);
+    apply_modified_time(ctx, &path);
+    ctx.files.mark_owned(path);
+}
+
+fn apply_modified_time(ctx: &TaskRunContext, path: &Path) {
     if ctx.config.preserve_modified
         && let Some(stamp)=ctx.record.validator.last_modified.as_deref().and_then(|value|httpdate::parse_http_date(value).ok())
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_WRITE_ATTRIBUTES};
         if let Ok(file)=OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path) {
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
             let _=file.set_modified(stamp);
         }
     }
-    ctx.files.mark_owned(path);
 }
 
-async fn finalize_empty_file(ctx: &mut TaskRunContext) -> Result<(), TaskError> {
-    if ctx.cancel.is_cancelled() {
-        ctx.record.status = TaskStatus::Paused;
-        ctx.record.updated_at = now_unix_secs();
-        let _ = ctx.save_record(&ctx.record);
-        let _ = ctx.events_tx.send(EngineEvent::Paused {
-            task_id: ctx.record.task_id.clone(),
-            generation: ctx.record.generation,
-            record: ctx.record.clone(),
-            segments: Vec::new(),
-        });
-        return Ok(());
+/// Persist the exact candidate *before* the move. If a concurrent publisher
+/// takes it, choose another name and update the journal before trying again.
+async fn commit_http_file(
+    ctx: &TaskRunContext,
+    stamp: Option<String>,
+) -> Result<Option<String>, TaskError> {
+    let mut pending = ctx.record.clone();
+    pending.output_owned = false;
+    pending.options.output_identity = stamp;
+    let rename = pending.conflict_policy == ConflictPolicy::Rename;
+    let policy = if rename { ConflictPolicy::Skip } else { pending.conflict_policy };
+    for _ in 0..10_000 {
+        if ctx.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if rename {
+            pending.name = unique_filename(&pending.output_folder, &ctx.record.name);
+        }
+        ctx.save_record(&pending).map_err(|err| TaskError::permanent(
+            "task_save", format!("保存文件重命名状态失败: {err}"), None,
+        ))?;
+        if ctx.cancel.is_cancelled() {
+            return Ok(None);
+        }
+        match commit_final_file_with_retry(
+            Some(pending.partial_path.clone()),
+            pending.output_folder.clone(),
+            pending.name.clone(),
+            policy,
+        ).await {
+            Ok(name) => return Ok(Some(name)),
+            Err(error) if rename && error.code == "file_exists" => {
+                if unique_filename(&pending.output_folder, &ctx.record.name) == pending.name {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
-    if let Some(expected) = &ctx.record.expected_sha256 {
-        check_sha256(&format!("{:x}", Sha256::digest(b"")), expected)?;
-    }
-    let final_name = commit_final_file_with_retry(
-        None,
-        ctx.record.output_folder.clone(),
-        ctx.record.name.clone(),
-        ctx.record.conflict_policy,
-    )
-    .await?;
-
-    publish_output(ctx, &final_name);
-    let _ = std::fs::remove_file(&ctx.record.partial_path);
-    let _ = std::fs::remove_file(&ctx.record.progress_path);
-
-    let now = now_unix_secs();
-    ctx.record.name = final_name;
-    ctx.record.output_owned = true;
-    ctx.record.status = TaskStatus::Completed;
-    ctx.record.file_size = Some(0);
-    ctx.record.received_bytes = 0;
-    ctx.record.last_error = None;
-    ctx.record.completed_at = Some(now);
-    ctx.record.updated_at = now;
-    let _ = ctx.save_record(&ctx.record);
-    let _ = ctx.events_tx.send(EngineEvent::Completed {
-        task_id: ctx.record.task_id.clone(),
-        generation: ctx.record.generation,
-        record: ctx.record.clone(),
-    });
-    Ok(())
+    Err(TaskError::permanent("file_exists", "无法为下载文件分配唯一名称", None))
 }
 
 enum CommitErr {
