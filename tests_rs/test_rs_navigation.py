@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from concurrent.futures import Future
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QResource, Qt, QTimer, Signal
+from PySide6.QtTest import QTest
+from qfluentwidgets import Theme, qconfig, setTheme
+
+from app.config.cfg import cfg
+from app.config.paths import EXECUTABLE_DIR
+from app.rs_bridge import (
+    ConfigBridge, RsAria2Stub, RsBrowserService, RsCategoryService,
+    RsFeatureService, RsSpeedMeter, RsTaskService,
+)
+from app.rs_bridge.collection_page import RsCollectionPage
+from app.rs_bridge.tools_page import RsToolsPage
+from app.services.coroutine_runner import CoroutineRunner
+from app.view.dialogs.task_drawer import RsTransferCard
+from app.view.windows.main_window import MainWindow
+
+
+class PreviewIpc(QObject):
+    stateReceived = Signal(object)
+    eventReceived = Signal(str, object, object)
+    connected = Signal(str, str)
+    disconnected = Signal(str)
+    shuttingDown = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.isConnected = True
+        self.calls = []
+
+    def request(self, command, data=None, *, timeoutMs=10000):
+        self.calls.append((command, data))
+        replies = {
+            "ListArchive": {"type": "FileCatalog", "data": [
+                {"relativePath": "docs/guide.pdf", "url": "", "size": 2097152, "sha256": None},
+                {"relativePath": "images/cover.png", "url": "", "size": 524288, "sha256": None},
+                {"relativePath": "readme.txt", "url": "", "size": 1024, "sha256": None},
+            ]},
+            "ToolsStatus": {"type": "ToolsStatus", "data": {"status": {
+                "directory": "/preview/tools", "tools": [
+                    {"tool": "ffmpeg", "state": "ready", "origin": "officialRelease", "version": "7.1"},
+                    {"tool": "yt-dlp", "state": "missing", "origin": None, "version": None},
+                    {"tool": "aria2c", "state": "unmanaged", "origin": None, "version": None},
+                    {"tool": "kelpie", "state": "missing", "origin": None, "version": None},
+                    {"tool": "deno", "state": "missing", "origin": None, "version": None},
+                ]}, "latest": None}},
+        }
+        future = Future()
+        if command in replies:
+            future.set_result(replies[command])
+        else:
+            future.set_exception(AssertionError(f"Unexpected IPC request: {command} {data!r}"))
+        return future
+
+
+def waitFor(qapp, predicate):
+    deadline = time.monotonic() + 5
+    while not predicate() and time.monotonic() < deadline:
+        qapp.processEvents()
+        QTest.qWait(10)
+    assert predicate(), "Timed out waiting for the UI"
+
+
+def capture(widget, name):
+    directory = os.environ.get("GHOST_UI_PREVIEW_DIR")
+    if directory:
+        folder = Path(directory)
+        folder.mkdir(parents=True, exist_ok=True)
+        assert widget.grab().save(str(folder / name), "PNG")
+
+
+@pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK], ids=["light", "dark"])
+def test_navigation_and_preview(qapp, qtTrap, theme):
+    previousTheme = qconfig.theme
+    previousThemeMode = cfg.themeMode.value
+    resource = str(EXECUTABLE_DIR / "app" / "assets" / "resources.rcc")
+    registered = QResource.registerResource(resource)
+    runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
+    runner.start()
+    win = drawer = config = None
+    try:
+        setTheme(theme, save=False)
+        ipc = PreviewIpc()
+        meter = RsSpeedMeter()
+        categories = RsCategoryService()
+        tasks = RsTaskService(ipc, meter, runner)
+        browser = RsBrowserService(ipc, coroutineRunner=runner)
+        config = ConfigBridge(ipc, cfg, onPairToken=browser.applyPairToken)
+        features = RsFeatureService(ipc, tasks, categories, runner, config)
+        tasks.applySnapshot([{
+            "taskId": "preview-task", "name": "sample-archive.zip",
+            "sourceUrl": "https://example.com/sample-archive.zip",
+            "outputPath": "/preview/downloads/sample-archive.zip", "outputFolder": "/preview/downloads",
+            "provider": "github", "status": "running", "progress": 33.0,
+            "receivedBytes": 3300000, "fileSize": 10000000, "speedBps": 500000,
+            "etaSecs": 13, "activeWorkers": 2, "requestedWorkers": 8,
+            "generation": 1, "supportsRange": True, "canPause": True,
+            "canOpenFile": False, "canOpenFolder": True, "createdAt": 1700000000,
+            "completedAt": None, "activeRoute": "GitHub 直连", "headers": {},
+            "segments": [{"start": 0, "pos": 100, "end": 999, "active": True}],
+            "lastError": None,
+        }], [], 500000, 1)
+
+        assert RsCollectionPage in features.pages()
+        assert RsToolsPage in features.pages()
+        win = MainWindow(tasks, features, browser, RsAria2Stub(), categories, meter, runner, None, None)
+        win.resize(1200, 800)
+        win.setupPacks()
+        win.show()
+        qapp.processEvents()
+
+        def navigate(cls):
+            item = win.navigationInterface.widget(cls.__name__)
+            assert item is not None
+            QTest.mouseClick(item, Qt.MouseButton.LeftButton)
+            waitFor(qapp, lambda: isinstance(win.stackedWidget.currentWidget(), cls))
+            return win.stackedWidget.currentWidget()
+
+        collection = navigate(RsCollectionPage)
+        collection.folderEdit.setText("/preview/downloads")
+        collection.modeBox.setCurrentIndex(1)
+        collection.urlEdit.setText("https://example.com/sample-archive.zip")
+        collection.fetchButton.click()
+        waitFor(qapp, lambda: collection.model.rowCount() == 3)
+        assert ("ListArchive", {"url": "https://example.com/sample-archive.zip", "headers": {}}) in ipc.calls
+        collection.selectButton.click()
+        qapp.processEvents()
+        capture(win, f"collection-{theme.value.lower()}.png")
+
+        tools = navigate(RsToolsPage)
+        waitFor(qapp, lambda: tools.cards["ffmpeg"].actionButton.isEnabled())
+        assert ("ToolsStatus", None) in ipc.calls
+        assert "7.1" in tools.cards["ffmpeg"].statusLabel.text()
+        qapp.processEvents()
+        capture(win, f"tools-{theme.value.lower()}.png")
+        assert navigate(RsCollectionPage) is collection
+        assert navigate(RsToolsPage) is tools
+
+        win.showTasks()
+        task = tasks.taskById("preview-task")
+        drawer = features.createTaskDrawer(task, win)
+        drawer.show()
+        waitFor(qapp, lambda: drawer.isVisible() and drawer.refreshTimer.isActive())
+        transfer = drawer.detailCards[0]
+        assert isinstance(transfer, RsTransferCard)
+        assert "2" in transfer.workersRow.valueText.text()
+        assert "1" in transfer.segmentsRow.valueText.text()
+        QTest.qWait(350)
+        capture(win, f"task-detail-{theme.value.lower()}.png")
+        drawer.close()
+        assert not drawer.refreshTimer.isActive()
+    finally:
+        if drawer is not None:
+            drawer.close()
+        if win is not None:
+            win.deleteLater()
+        if config is not None:
+            config.deleteLater()
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        runner.stop()
+        setTheme(previousTheme, save=False)
+        cfg.set(cfg.themeMode, previousThemeMode, save=False)
+        if registered:
+            QResource.unregisterResource(resource)

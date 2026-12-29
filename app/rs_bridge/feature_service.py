@@ -116,7 +116,18 @@ class RsFeatureService:
         )
 
     def pages(self) -> list:
-        return []
+        from app.rs_bridge.collection_page import RsCollectionPage
+        from app.rs_bridge.tools_page import RsToolsPage
+        return [RsCollectionPage, RsToolsPage]
+
+    def createPage(self, cls, parent=None):
+        from app.rs_bridge.collection_page import RsCollectionPage
+        from app.rs_bridge.tools_page import RsToolsPage
+        if cls is RsCollectionPage:
+            return cls(self._ipc, self._coroutineRunner, self._categoryService, parent)
+        if cls is RsToolsPage:
+            return cls(self._ipc, self._coroutineRunner, parent)
+        raise ValueError(f"Unsupported RS page: {cls!r}")
 
     def fileTypes(self) -> list:
         return []

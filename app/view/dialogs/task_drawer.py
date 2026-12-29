@@ -4,6 +4,7 @@ from collections.abc import Callable, Hashable, Sequence
 from datetime import datetime
 from operator import attrgetter
 from typing import TYPE_CHECKING, Generic, TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 from PySide6.QtCore import QFileInfo, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QTextOption
@@ -42,6 +43,27 @@ ROW_BUTTON_SIZE = 28
 
 def toTimeText(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def toPublicUrl(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in ("magnet", "ed2k"):
+            return parsed.scheme + ":…"
+        if parsed.scheme.lower() not in ("http", "https", "ftp", "ftps") or not parsed.hostname:
+            return "…" if url else ""
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed.port is not None:
+            host = f"{host}:{parsed.port}"
+        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    except ValueError:
+        return ""
+
+
+def isRsTask(task) -> bool:
+    return all(hasattr(task, name) for name in ("rawStatus", "activeRoute", "requestedWorkers", "segments"))
 
 
 def toCaptionStyle(label: CaptionLabel) -> None:
@@ -238,6 +260,7 @@ class InfoCard(DetailCard):
     def __init__(self, task: Task, categoryService, parent=None):
         super().__init__(self.tr("信息"), parent)
         self._task = task
+        self._isRs = isRsTask(task)
         self._categoryService = categoryService
         self.urlRow = InfoRow(self.tr("下载链接"), self.card)
         self.pathRow = InfoRow(self.tr("保存位置"), self.card)
@@ -249,8 +272,12 @@ class InfoCard(DetailCard):
         self._initLayout()
 
     def _initWidget(self) -> None:
-        self.urlRow.addCopyButton()
-        self.urlRow.setValue(self._task.url)
+        if self._isRs:
+            self.urlRow.addButton(FluentIcon.COPY, self.tr("复制完整链接（包含原始参数）"),
+                                  lambda: QApplication.instance().clipboardListener.setText(self._task.url))
+        else:
+            self.urlRow.addCopyButton()
+        self.urlRow.setValue(toPublicUrl(self._task.url) if self._isRs else self._task.url)
         self.pathRow.addCopyButton()
         self.pathRow.addButton(FluentIcon.FOLDER, self.tr("在文件夹中显示"),
                                lambda: revealInFolder(self._task.outputPath))
@@ -265,7 +292,7 @@ class InfoCard(DetailCard):
             self.bodyLayout.addWidget(row)
 
     def refresh(self) -> None:
-        self.urlRow.setValue(self._task.url)
+        self.urlRow.setValue(toPublicUrl(self._task.url) if self._isRs else self._task.url)
         self.pathRow.setValue(self._task.outputPath)
         self.sizeRow.setVisible(self._task.fileSize > 0)
         self.sizeRow.setValue(toReadableSize(self._task.fileSize))
@@ -274,6 +301,64 @@ class InfoCard(DetailCard):
         self.categoryRow.setValue(toCategoryName(category) if category else self.tr("未分类"))
         self.completedRow.setVisible(bool(self._task.completedAt))
         self.completedRow.setValue(toTimeText(self._task.completedAt) if self._task.completedAt else "")
+
+
+class RsTransferCard(DetailCard):
+    def __init__(self, task, parent=None):
+        super().__init__(self.tr("下载详情"), parent)
+        self._task = task
+        self.providerRow = InfoRow(self.tr("来源类型"), self.card)
+        self.routeRow = InfoRow(self.tr("最近线路"), self.card)
+        self.workersRow = InfoRow(self.tr("连接数"), self.card)
+        self.segmentsRow = InfoRow(self.tr("分段"), self.card)
+        self.rangeRow = InfoRow(self.tr("分段续传"), self.card)
+        for row in (self.providerRow, self.routeRow, self.workersRow, self.segmentsRow, self.rangeRow):
+            self.bodyLayout.addWidget(row)
+
+    def refresh(self) -> None:
+        task = self._task
+        unknown = self.tr("未知")
+        providers = {
+            "direct": "HTTP", "github": "GitHub", "hugging_face": "Hugging Face",
+            "ftp": "FTP", "ed2k": "eD2k", "torrent": "BitTorrent",
+            "zip": "ZIP", "media": self.tr("媒体"),
+        }
+        self.providerRow.setValue(providers.get(task.provider, unknown))
+        isHttp = task.provider in ("direct", "github", "hugging_face")
+        route = task.activeRoute
+        knownRoutes = ("直连", "GitHub 直连", "HuggingFace 官方")
+        routePrefixes = ("GitHub 加速", "GitHub 自定义加速", "HF 镜像")
+        safeRoute = route if route in knownRoutes else ""
+        for prefix in routePrefixes:
+            if route.startswith(prefix + " (") and route.endswith(")"):
+                host = route[len(prefix) + 2:-1]
+                if host and all(c.isascii() and (c.isalnum() or c in ".-:") for c in host):
+                    safeRoute = route
+                break
+        if task.isDraft or task.rawStatus in ("waiting", "probing"):
+            safeRoute = ""
+        self.routeRow.setVisible(isHttp)
+        self.routeRow.setValue(safeRoute or unknown)
+        self.workersRow.setVisible(isHttp)
+        self.workersRow.setValue(self.tr("活动 {0} / 请求 {1}").format(
+            unknown if task.isDraft else task.activeWorkers, task.requestedWorkers))
+        self.segmentsRow.setVisible(isHttp)
+        segments = task.segments
+        if segments and task.rawStatus == "running":
+            active = sum(1 for segment in segments if segment.get("active") is True)
+            self.segmentsRow.setValue(self.tr("活动 {0} / 共 {1}").format(active, len(segments)))
+        elif segments:
+            self.segmentsRow.setValue(self.tr("共 {0}").format(len(segments)))
+        else:
+            self.segmentsRow.setValue(unknown)
+        self.rangeRow.setVisible(isHttp)
+        if not safeRoute or task.rawStatus not in ("running", "finalizing", "completed"):
+            rangeText = unknown
+        elif task.supportsRange:
+            rangeText = self.tr("可用")
+        else:
+            rangeText = self.tr("不可用（可能受下载策略影响）")
+        self.rangeRow.setValue(rangeText)
 
 
 class ChecksumCard(DetailCard):
@@ -492,6 +577,7 @@ class TaskDrawer(MaskDialogBase):
         super().__init__(parent)
         self._task = task
         self._taskService = taskService
+        self._isRs = isRsTask(task)
         self._tabIndexByKey: dict[str, int] = {}
         self.titleLabel = SubtitleLabel(self.tr("任务详情"), self.widget)
         self.closeButton = TransparentToolButton(FluentIcon.CLOSE, self.widget)
@@ -503,7 +589,7 @@ class TaskDrawer(MaskDialogBase):
         self.scrollWidget = QWidget()
         self.infoCard = InfoCard(task, categoryService, self.scrollWidget)
         self.checksumCard = ChecksumCard(task, self.scrollWidget)
-        self.detailCards = detailCards
+        self.detailCards = ([RsTransferCard(task, self.scrollWidget)] if self._isRs else []) + detailCards
         self.detailTabs: list[DetailTab] = [
             *([] if len(task.files or []) <= 1 else [FileListCard(task, self.stackedWidget)]),
             *detailTabs,
