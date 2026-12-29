@@ -220,8 +220,8 @@ def download(client, deadline, url, folder, name, content, *, cold=False):
     return taskId
 
 
-def checkTasks(client, deadline, expected):
-    actual = {task["taskId"] for task in client.invoke(deadline, "tasks", "--no-start")}
+def checkTasks(client, deadline, expected, *endpoint):
+    actual = {task["taskId"] for task in client.invoke(deadline, "tasks", "--no-start", *endpoint)}
     require(actual == expected, f"Unexpected task IDs: {actual}, expected {expected}")
 
 
@@ -233,6 +233,7 @@ def checkLifetime(exe, root, origin, started):
     agentPipe = desktopPipe + ".Agent"
     env = dict(os.environ, USERNAME=tag, LOCALAPPDATA=str(root / "local"),
                APPDATA=str(root / "roaming"), TEMP=str(root), TMP=str(root), TMPDIR=str(root))
+    env.pop("GHOSTDL_MODE", None)
     desktopData = Path(env["LOCALAPPDATA"]) / "GhostDownloaderRS"
     agentData = desktopData / "Agent"
     folder = root / "downloads"
@@ -243,8 +244,11 @@ def checkLifetime(exe, root, origin, started):
         "clipboardSuggestions": False, "notifyComplete": False, "notifyFailure": False,
         "updateChecks": False, "proxy": {"mode": "direct"}, "downloadFolder": str(folder),
     }
-    for profile in (desktopData, agentData):
-        (profile / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    # Agent policy is independent of desktop preferences. Use the new-install
+    # idle default on desktop and a legacy opt-out on the headless instance.
+    (agentData / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    del config["autoExitIdle"]
+    (desktopData / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
     setupDeadline = started + 50
     source = root / "host.rs"
@@ -272,6 +276,9 @@ def checkLifetime(exe, root, origin, started):
 
         first = Client(windows, streams, exe, env, root, host)
         second = Client(windows, streams, exe, env, root, host)
+        desktopRpc = ordinary.invoke(setupDeadline, "rpc-status", "--no-start")
+        require(first.invoke(setupDeadline, "rpc-status", "--no-start") == desktopRpc
+                and windows.pipePid(agentPipe) is None, "RPC status used the wrong service")
         print("Both host workers ready, submitting Agent cold download", flush=True)
         firstId = download(first, setupDeadline, url, folder, "host-one.bin", content, cold=True)
         agentPid, agent = windows.openServer(agentPipe, setupDeadline, processes)
@@ -284,6 +291,14 @@ def checkLifetime(exe, root, origin, started):
         checkTasks(first, setupDeadline, agentIds)
         checkTasks(second, setupDeadline, agentIds)
         checkTasks(ordinary, setupDeadline, {desktopId})
+        checkTasks(first, setupDeadline, {desktopId}, "--pipe", desktopPipe)
+        script = Client(windows, streams, exe, dict(env, GHOSTDL_MODE="agent"), root)
+        checkTasks(script, setupDeadline, agentIds)
+        script.close(setupDeadline)
+        manual = Client(windows, streams, exe, dict(env, GHOSTDL_MODE="desktop"), root, host)
+        checkTasks(manual, setupDeadline, {desktopId})
+        manual.close(setupDeadline)
+        print("PASS explicit pipe, script mode overrides and desktop RPC status", flush=True)
         require(windows.pipePid(agentPipe) == agentPid and windows.pipePid(desktopPipe) == desktopPid,
                 "A backend changed process during CLI reuse")
         require((desktopData / "tasks" / f"{desktopId}.json").is_file(), "Desktop task was not persisted")

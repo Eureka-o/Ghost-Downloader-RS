@@ -225,15 +225,18 @@ fn open_target(pid: u32, root: &Path, targets: &[PathBuf; 2]) -> Result<Option<P
 }
 
 async fn request_shutdown(processes: &[Process], pipe_name: String) -> Option<()> {
-    let started = Instant::now();
     let mut pipe = loop {
         match ClientOptions::new().open(&pipe_name) {
             Ok(pipe) => break pipe,
             Err(err)
                 if matches!(err.raw_os_error(), Some(code)
-                    if code == ERROR_PIPE_BUSY as i32 || (code == ERROR_FILE_NOT_FOUND as i32
-                        && started.elapsed() < Duration::from_millis(500))) =>
+                    if code == ERROR_PIPE_BUSY as i32 || code == ERROR_FILE_NOT_FOUND as i32) =>
             {
+                // A cold daemon may still be loading its task records. Give both
+                // listeners the full IPC deadline unless all matching processes exited.
+                if processes.iter().filter(|p| p.is_daemon).all(|p| p.wait(Duration::ZERO) == Ok(true)) {
+                    return None;
+                }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             Err(_) => return None,

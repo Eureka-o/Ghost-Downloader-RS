@@ -1,4 +1,4 @@
-use super::parse::Endpoint;
+use super::parse::{Endpoint, Verb};
 use super::{CliError, Result};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
@@ -52,10 +52,6 @@ impl Endpoint {
                 .arg(name)
                 .arg("--data-dir")
                 .arg(dir);
-        } else if !agent {
-            // A CLI cold start owns its idle policy. Never change a running
-            // desktop instance's settings or the saved user preference.
-            child.arg("--auto-exit");
         }
         // Stdio::null redirects the daemon's standard streams, but Windows can
         // still inherit the CLI's pipe handles and keep its caller waiting for EOF.
@@ -92,8 +88,10 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self> {
-        let agent = endpoint.pipe.is_none() && endpoint.data_dir.is_none() && crate::agent::use_agent();
+    pub(super) async fn connect(endpoint: &Endpoint, verb: Verb) -> Result<Self> {
+        // The aria2 listener belongs to the desktop, even for an agent caller.
+        let agent = verb != Verb::RpcStatus && endpoint.pipe.is_none()
+            && endpoint.data_dir.is_none() && crate::agent::use_agent();
         let name = endpoint.name(agent);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut startup = None;

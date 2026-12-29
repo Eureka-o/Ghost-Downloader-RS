@@ -71,7 +71,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 .map_err(|_| CliError::new("runtime", "Could not initialize the CLI."))
                 .and_then(|runtime| {
                     runtime.block_on(async {
-                        let mut client = client::Client::connect(&request.endpoint).await?;
+                        let mut client = client::Client::connect(&request.endpoint, request.verb).await?;
                         commands::execute(&mut client, request).await
                     })
                 });
