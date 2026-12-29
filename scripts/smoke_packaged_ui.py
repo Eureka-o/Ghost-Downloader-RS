@@ -142,6 +142,32 @@ def waitForDraft(mainWindow):
                     script.replace("__HANDLE__", str(mainWindow))], timeout=25, check=True)
 
 
+def checkDesktopExit(job, process, log, hwnd):
+    # The first close dismisses the mask opened by clickNewTask.
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    time.sleep(1)
+    if hwnd not in listWindows(job):
+        raise RuntimeError("Dismissing New Task closed the main window.")
+    win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+    if win32event.WaitForSingleObject(process, 16000) != win32event.WAIT_TIMEOUT:
+        raise RuntimeError("Desktop exited with the main window minimized.")
+    checkRunning(process, log)
+    if not win32gui.IsIconic(hwnd):
+        raise RuntimeError("Could not verify the minimized window.")
+    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    started = time.monotonic()
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    if win32event.WaitForSingleObject(process, 14000) != win32event.WAIT_TIMEOUT:
+        raise RuntimeError("Desktop did not restart its full idle delay after close.")
+    if hwnd in listWindows(job):
+        raise RuntimeError("Closing the window did not release the frontend.")
+    if (win32event.WaitForSingleObject(process, 10000) != win32event.WAIT_OBJECT_0
+            or win32process.GetExitCodeProcess(process) != 0):
+        raise RuntimeError("Idle desktop did not exit cleanly after the window closed.")
+    print(f"PASS packaged desktop stayed alive minimized and exited {time.monotonic() - started:.1f}s after close",
+          flush=True)
+
+
 def runSmoke(stage, profile, screenshots):
     daemon = stage / "Ghost-Downloader-RS.exe"
     uiExe = stage / "Ghost-Downloader-UI.exe"
@@ -170,7 +196,8 @@ def runSmoke(stage, profile, screenshots):
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
         process, thread, _, _ = win32process.CreateProcess(
-            str(daemon), subprocess.list2cmdline([str(daemon), *endpoint]),
+            # Isolated pipes disable auto-exit unless explicitly enabled.
+            str(daemon), subprocess.list2cmdline([str(daemon), "--auto-exit", *endpoint]),
             None, None, False, win32con.CREATE_SUSPENDED, env, str(stage),
             win32process.STARTUPINFO(),
         )
@@ -197,6 +224,7 @@ def runSmoke(stage, profile, screenshots):
                 checkRunning(process, log)
                 saveScreenshot(screenshots, "02-task-draft")
                 print("PASS packaged New Task opens with Batch Add and Import File controls", flush=True)
+                checkDesktopExit(job, process, log, hwnd)
             except Exception:
                 saveScreenshot(screenshots, "failure")
                 if log.exists():

@@ -135,8 +135,12 @@ class RsMediaPage(QWidget):
         if scheme != "https" or port != 443 or "#" in url:
             raise ValueError(self.tr("请输入有效的公开 HTTPS 链接。"))
         isPage = self.modeBox.currentIndex() == 1
-        if not isPage and not urlsplit(url).path.lower().endswith((".m3u8", ".mpd")):
-            raise ValueError(self.tr("请输入 M3U8 或 MPD 清单链接。"))
+        if not isPage:
+            # Some playlist endpoints omit the suffix. The gateway identifies
+            # those from the response type or the manifest header.
+            leaf = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1].lower()
+            if not leaf or ("." in leaf and not leaf.endswith((".m3u8", ".mpd"))):
+                raise ValueError(self.tr("请输入 M3U8 或 MPD 清单链接。"))
         options = {"format": self.formatBox.currentText().lower(), "page": isPage}
         if not isPage and self.liveBox.value():
             options["liveSecs"] = self.liveBox.value()

@@ -29,7 +29,7 @@ Ghost-Downloader-UI.exe (PySide6-Fluent-Widgets, exits on background close)
 Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eureka-o/Ghost-Downloader-RS/releases/latest). See the [Chinese guide](docs/Ghost-Downloader-RS-使用说明.txt) and [release notes](docs/releases/v0.2.6.md).
 
 - **In-place upgrades.** Run Setup over an existing registered installation. It verifies the old bundle, asks both the desktop and agent processes in that installation to save their progress and exit, and replaces the program files. Keep the original installation directory. For file-only extraction, use a new empty folder.
-- **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. File selection, media and tool management are available from the feature market. New Task loads torrent metadata without importing the legacy Python installer.
+- **Desktop navigation.** The sidebar follows the upstream 4.7.3 layout. The feature market opens the built-in file selection, media and tool pages. Third-party Python packs are unavailable. New Task loads torrent metadata without importing the legacy Python installer.
 - **Agent downloads.** Agents share a headless queue separate from the desktop. By default the service stays idle for 15, 120 or 300 seconds based on recent submissions. An agent can also [choose when to exit](#agent-lifetime).
 
 - **Download scheduling.** Fresh profiles request eight initial connections with a 512 KiB minimum segment. Existing settings are preserved. The scheduler accounts for file size, site feedback and global capacity. Task details show the active route, workers and segments.
@@ -43,7 +43,8 @@ Download the [Windows x64 installer and SHA-256 checksums](https://github.com/Eu
 - **Settings** include tray icon visibility, browser wake association, notifications, clipboard suggestions, User/Portable storage migration and Aria2 RPC configuration.
 - **Desktop auto-exit.** Closing the window in background mode lets active downloads finish. Choose the idle delay in Settings → Application → Background auto-exit (`后台自动退出`). The default is 15 seconds. Reopening the window or starting work cancels the countdown.
 - **Browser downloads.** New profiles ask for confirmation by default. Magnet and eD2k links from the extension always go through desktop confirmation and the existing peer permissions. HTTP(S) CLI downloads still start with `add`.
-- **Download completion.** The CLI and task summaries reserve 100% for completed files. Windows shortens long file names while preserving common compound extensions. For HLS child requests denied with HTTP 401 or 403, RS can retry once with missing public parameters such as `download` and `raw` from a same-origin parent playlist. The media gateway still rejects credentials and signed URLs.
+- **Download completion.** The CLI and task summaries reserve 100% for completed files. Windows shortens long file names while preserving common compound extensions.
+- **Playlists.** Media Download accepts extensionless playlist endpoints. For HLS child requests denied with HTTP 401 or 403, RS can retry once with missing public parameters such as `format=hls` or `quality=high` from a same-origin parent playlist. The media gateway still rejects credentials and signed URLs.
 - **Windows x64 NSIS installer**: `scripts/Ghost-Downloader-RS.nsi` installs to `%LOCALAPPDATA%\Programs\Ghost Downloader RS` with default-enabled protocol wake registration, optional `/PORTABLE` extraction, and safe association rollback on uninstall.
 
 ## Install on Windows

@@ -305,15 +305,14 @@ def main():
                    for name in settings}
     results = []
     summary = ["### HTTP loopback (median, SHA-256 verified)",
-               "Both rates start at the first request. The second includes a final OS flush.",
+               "Defaults uses the shipped RS settings. Candidate and previous use eight initial workers and 2 MiB segments.",
+               "Both rates start at the first payload request. The second includes a final OS flush.",
                "Wall time includes setup and stops at engine completion, before the extra flush.",
                "", "| Case | Engine | MiB/s | With fsync (MiB/s) | Peak requests | Wall seconds |",
                "| --- | --- | ---: | ---: | ---: | ---: |"]
     with asyncio.Runner(loop_factory=new_event_loop) as runner:
         for case in CASES:
-            engines = ["upstream", "previous", "candidate"]
-            if case in ("short", "capped"):
-                engines.append("defaults")
+            engines = ["upstream", "previous", "candidate", "defaults"]
             if case == "fast":
                 engines += ["previous8", "candidate1", "candidate2", "candidate4", "candidate8", "dense"]
             for i in range(args.rounds):

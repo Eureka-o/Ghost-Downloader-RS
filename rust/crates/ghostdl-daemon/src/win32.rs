@@ -241,9 +241,35 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(result)
 }
 
+// std::fs can create the partial file even when its checkpoint suffix puts
+// the full path beyond MAX_PATH. MoveFileExW needs an extended path too.
+fn move_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::path::{Component, Prefix};
+    let wide = path_to_wide(path);
+    if wide.len() <= 260 {
+        return Ok(wide);
+    }
+    // Normalize separators and relative components before entering the
+    // verbatim namespace. Do not resolve symlinks or require a destination.
+    let full = std::path::absolute(path)?;
+    let mut wide = path_to_wide(&full);
+    if let Some(Component::Prefix(prefix)) = full.components().next() {
+        match prefix.kind() {
+            Prefix::Disk(_) => {
+                wide.splice(..0, r"\\?\".encode_utf16());
+            }
+            Prefix::UNC(..) => {
+                wide.splice(..2, r"\\?\UNC\".encode_utf16());
+            }
+            _ => {}
+        }
+    }
+    Ok(wide)
+}
+
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let src_w = path_to_wide(src);
-    let dst_w = path_to_wide(dst);
+    let src_w = move_path(src)?;
+    let dst_w = move_path(dst)?;
     let ok = unsafe {
         MoveFileExW(
             src_w.as_ptr(),
@@ -260,13 +286,28 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Atomically moves `src` to `dst` without overwriting an existing destination file.
 pub fn move_file_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-    let src_w = path_to_wide(src);
-    let dst_w = path_to_wide(dst);
+    let src_w = move_path(src)?;
+    let dst_w = move_path(dst)?;
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if ok != 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[test]
+fn move_paths_keep_short_and_verbatim_names_and_expand_long_unc_paths() {
+    let short = Path::new(r"C:\downloads\short.zip");
+    assert_eq!(move_path(short).unwrap(), path_to_wide(short));
+    let part = format!(r"{}\{}", "dir".repeat(50), "资料".repeat(70));
+    for (plain, extended) in [
+        (format!(r"C:\{part}"), format!(r"\\?\C:\{part}")),
+        (format!(r"\\server\share\{part}"), format!(r"\\?\UNC\server\share\{part}")),
+    ] {
+        let expected = path_to_wide(Path::new(&extended));
+        assert_eq!(move_path(Path::new(&plain)).unwrap(), expected);
+        assert_eq!(move_path(Path::new(&extended)).unwrap(), expected);
     }
 }
 

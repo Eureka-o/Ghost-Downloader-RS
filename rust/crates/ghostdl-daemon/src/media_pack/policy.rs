@@ -201,6 +201,8 @@ pub(super) fn url(raw: &str) -> Result<Url, TaskError> {
                 !plain(128)
             }
             "download" | "raw" => !matches!(value.as_ref(), "true" | "false" | "0" | "1"),
+            "format" => !matches!(value.as_ref(), "hls" | "m3u8" | "dash" | "mpd"),
+            "quality" => !matches!(value.as_ref(), "auto" | "low" | "medium" | "high"),
             _ => true,
         }
     }) {
@@ -426,11 +428,14 @@ mod tests {
             "https://[::ffff:10.0.0.1]/a.mp4",
             "https://media.local/a.mp4",
             "https://media.example.com/a.mp4?signature=fixture",
+            "https://media.example.com/master?format=hls&quality=opaque",
+            "https://media.example.com/master?format=m3u8&token=fixture",
             "https://media.example.com/a.mp4#secret",
         ] {
             assert!(url(bad).is_err(), "{bad}");
         }
         assert!(url("https://media.example.com/a.mp4?download=1").is_ok());
+        assert!(url("https://media.example.com/master?format=hls&quality=high").is_ok());
         assert!(qa_loopback(
             &url("http://127.0.0.1:8100/fixture.m3u8").unwrap()
         ));

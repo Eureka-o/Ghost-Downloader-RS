@@ -987,14 +987,14 @@ mod tests {
     async fn extensionless_hls_retries_only_denied_children_on_the_same_origin() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let master = policy::url(&format!(
-            "http://{}/master?download=%31&raw=0", listener.local_addr().unwrap()
+            "http://{}/master?format=hls&quality=low", listener.local_addr().unwrap()
         )).unwrap();
         let server = tokio::spawn(async move {
             for (path, status, body) in [
-                ("/master?download=%31&raw=0", "200 OK",
-                 "#EXTM3U\n#EXTINF:2,\npart.ts?raw=1\n#EXTINF:2,\nopen.ts?raw=1&download=0\n#EXT-X-ENDLIST\n"),
-                ("/part.ts?raw=1", "403 Forbidden", ""),
-                ("/part.ts?raw=1&download=%31", "200 OK", "first"),
+                ("/master?format=hls&quality=low", "200 OK",
+                 "#EXTM3U\n#EXTINF:2,\npart.ts?quality=high&raw=1\n#EXTINF:2,\nopen.ts?raw=1&download=0\n#EXT-X-ENDLIST\n"),
+                ("/part.ts?quality=high&raw=1", "403 Forbidden", ""),
+                ("/part.ts?quality=high&raw=1&format=hls", "200 OK", "first"),
                 ("/open.ts?raw=1&download=0", "200 OK", "second"),
             ] {
                 let (mut client, _) = listener.accept().await.unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
         let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
         let response = client.get(&gateway.inputs[0]).send().await.unwrap();
         let playlist = String::from_utf8(response.bytes().await.unwrap().to_vec()).unwrap();
-        assert!(!playlist.contains("download=%31"));
+        assert!(!playlist.contains("format=hls"));
         let parts: Vec<_> = playlist.lines().filter(|line| line.starts_with("http://")).collect();
         assert_eq!(parts.len(), 2);
         for (part, expected) in parts.into_iter().zip(["first", "second"]) {

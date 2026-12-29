@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use url::Url;
 
 const MAX_CREATED: usize = 256;
-const WAIT_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_WAIT_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Kind {
@@ -339,6 +339,9 @@ async fn wait(client: &mut Client, ids: &[String]) -> Result<Output> {
     if ids.iter().any(|id| find(&app.tasks, id).is_none()) {
         return Err(missing_task());
     }
+    // Small transfers often finish just after the first snapshot. Avoid an
+    // extra half-second wait without continuously polling a large queue.
+    let mut interval = Duration::from_millis(40);
     loop {
         let observed: Vec<_> = ids.iter().map(|id| find(&app.tasks, id)).collect();
         if !observed
@@ -356,7 +359,8 @@ async fn wait(client: &mut Client, ids: &[String]) -> Result<Output> {
                 .collect();
             return Ok(Output::result(json!(values), i32::from(!ok)));
         }
-        sleep(WAIT_INTERVAL).await;
+        sleep(interval).await;
+        interval = (interval * 2).min(MAX_WAIT_INTERVAL);
         app = state(client).await?;
     }
 }

@@ -93,6 +93,16 @@ def test_manifest_inspection_and_manual_download(mediaPage, tmp_path):
     assert "已创建" in page.messageLabel.text()
 
 
+def test_extensionless_playlist_reaches_the_media_gateway(mediaPage):
+    page, ipc, _ = mediaPage
+    url = "https://example.com/api.v1/playlist?format=hls&quality=high"
+    page.urlEdit.setText(url)
+    page.inspectButton.click()
+    assert ipc.requests[-1][:2] == ("InspectMedia", {
+        "url": url, "options": {"format": "mp4", "page": False},
+    })
+
+
 def test_page_omits_live_duration_and_points_to_tools(mediaPage):
     page, ipc, runner = mediaPage
     page.liveBox.setValue(90)
@@ -108,8 +118,10 @@ def test_page_omits_live_duration_and_points_to_tools(mediaPage):
 
 def test_invalid_source_or_path_never_submits(mediaPage):
     page, ipc, _ = mediaPage
-    page.urlEdit.setText("https://example.com/file.zip")
-    page.inspectButton.click()
+    for source in ("https://example.com/file.zip", "http://example.com/master",
+                   "https://user@example.com/master", "https://example.com/master#fragment"):
+        page.urlEdit.setText(source)
+        page.inspectButton.click()
     page.urlEdit.setText("https://example.com/video.mpd")
     page.folderEdit.setText("relative")
     page.downloadButton.click()

@@ -32,6 +32,31 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[test]
+fn long_checkpoint_and_publish_paths_keep_the_download_and_no_replace_policy() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("nested".repeat(16));
+    fs::create_dir_all(&folder).unwrap();
+    let name = format!("{}.tar.gz", "资料🎉".repeat(43));
+    let checkpoint = folder.join(format!("{name}.tsk_123.ghostdl.ghd"));
+    let partial = folder.join(format!("{name}.tsk_123.ghostdl.part"));
+    let output = folder.join(name);
+    assert!(output.to_string_lossy().encode_utf16().count() >= 260);
+    for bytes in [b"first", b"later"] {
+        crate::storage::atomic_write_bytes(&checkpoint, bytes).unwrap();
+        assert_eq!(fs::read(&checkpoint).unwrap().as_slice(), bytes);
+    }
+    fs::write(&partial, b"download").unwrap();
+    fs::write(&output, b"existing").unwrap();
+    assert!(win32::move_file_no_replace(&partial, &output).is_err());
+    assert_eq!(fs::read(&output).unwrap().as_slice(), b"existing");
+    let identity = crate::outputs::identity(&partial).unwrap();
+    win32::move_file_no_replace(&partial, &output.with_extension("new")).unwrap();
+    assert_eq!(crate::outputs::identity(&output.with_extension("new")).unwrap(), identity);
+    assert!(!partial.exists());
+}
+
 fn make_payload(size: usize) -> Vec<u8> {
     (0..size)
         .map(|i| ((i.wrapping_mul(37).wrapping_add(i >> 8).wrapping_add(13)) & 0xFF) as u8)
