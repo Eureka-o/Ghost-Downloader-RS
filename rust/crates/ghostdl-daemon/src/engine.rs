@@ -28,7 +28,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const LEASE_CHUNK_BYTES: usize = 64 * 1024;
-const WRITE_BATCH_BYTES: usize = 512 * 1024;
+const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 const CHECKPOINT_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
@@ -235,6 +235,13 @@ impl GlobalLimiter {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<BodyRead, reqwest::Error> {
+        if !pending.is_empty() && !self.is_limited() {
+            // Already buffered and ready to deliver. No timer allocation on this path.
+            if cancel.is_cancelled() {
+                return Ok(BodyRead::Cancelled);
+            }
+            return Ok(BodyRead::Data(pending.split_to(pending.len().min(LEASE_CHUNK_BYTES))));
+        }
         let receive = self.receive(response, pending, cancel);
         let Some(deadline) = deadline else {
             return receive.await;
@@ -300,7 +307,7 @@ impl DiskWriter {
         sparse: bool,
         start_fresh: bool,
     ) -> Result<Self, TaskError> {
-        let file = tokio::task::spawn_blocking(move || -> io::Result<File> {
+        let output = tokio::task::spawn_blocking(move || -> io::Result<OutputFile> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -310,23 +317,25 @@ impl DiskWriter {
                 .create(start_fresh)
                 .truncate(start_fresh)
                 .open(&path)?;
+            let mut needs_sync = start_fresh;
             if let Some(total) = preallocate_size {
                 // Mark the fresh file sparse *before* extending it. NTFS then
                 // allocates ranges when payload arrives, without a zero-fill pass.
-                if sparse {
+                if start_fresh && sparse {
                     let _ = win32::set_sparse_file(&file);
                 }
                 if file.metadata()?.len() != total {
                     file.set_len(total)?;
+                    needs_sync = true;
                 }
             }
-            Ok(file)
+            Ok(OutputFile { file, needs_sync })
         })
         .await
         .map_err(|e| TaskError::permanent("disk_open_panic", format!("打开文件线程失败: {e}"), None))?
         .map_err(|e| TaskError::permanent("disk_open_error", format!("无法创建临时文件: {e}"), None))?;
         Ok(Self {
-            file: Arc::new(tokio::sync::Mutex::new(OutputFile { file, needs_sync: true })),
+            file: Arc::new(tokio::sync::Mutex::new(output)),
             #[cfg(test)]
             writes: AUDIT_WRITES.try_with(Arc::clone).ok(),
         })
@@ -1439,7 +1448,7 @@ async fn run_ranged_transfer(
 
     // Before a pause, fallback or hash verification, publish any last writes.
     // Avoid rewriting the same checkpoint when a peer stalled after a save.
-    if (dirty || pending_failure.is_some())
+    if dirty
         && let Err(error) = write_checkpoint(ctx, &writer, &slots).await
     {
         return TransferOutcome::Failed(error);
@@ -1466,7 +1475,6 @@ async fn run_ranged_transfer(
         // A 200 response to If-Range can mean that the source changed. Check
         // the fresh stream before reusing any part of the acknowledged map.
         drop(allocation);
-        ctx.record.supports_range = false;
         let states = slots.iter().map(|slot| slot.state).collect();
         run_sequential_transfer(ctx, client, cand, probe, Some(states), configured_headers).await
     } else if let Some(err) = pending_failure {
@@ -2075,10 +2083,17 @@ async fn run_sequential_transfer(
         Ok(w) => Arc::new(w),
         Err(err) => return TransferOutcome::Failed(err),
     };
-    ctx.record.file_size = total;
-    ctx.record.received_bytes = progress.received;
-    if let Err(err) = persist_transfer(ctx) {
-        return TransferOutcome::Failed(err);
+    // The initial plan was already saved. Update it only for a Range fallback
+    // or when the GET response supplied information missing from the probe.
+    if ctx.record.supports_range || ctx.record.file_size != total
+        || ctx.record.received_bytes != progress.received
+    {
+        ctx.record.supports_range = false;
+        ctx.record.file_size = total;
+        ctx.record.received_bytes = progress.received;
+        if let Err(err) = persist_transfer(ctx) {
+            return TransferOutcome::Failed(err);
+        }
     }
 
     let mut last_saved = progress.received;
