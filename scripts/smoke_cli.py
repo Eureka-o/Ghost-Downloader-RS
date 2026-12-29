@@ -148,6 +148,7 @@ def checkCli(exe, root, origin):
         require({t["taskId"] for t in invoke("tasks", "-s", "completed", "--no-start")} == set(ids),
                 "Clients do not share one queue")
         print("PASS CLI concurrent cold start, multi-task wait, Unicode, query string and SHA-256", flush=True)
+        measureCli(invoke, origin, folder)
 
         # Check the same PowerShell piping pattern that a Windows agent uses.
         script = r"""
@@ -167,15 +168,19 @@ def checkCli(exe, root, origin):
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=30, encoding="utf-8")
         require(ps.returncode == 0, f"PowerShell CLI failed: {ps.stdout} {ps.stderr}")
         renamed = Path(ps.stdout.strip())
-        require(renamed.parent == folder and renamed != previous and previous.read_bytes() == b"existing data"
-                and sha256(renamed.read_bytes()).digest() == expected, "Name conflict damaged a file")
+        print(f"PowerShell target: {renamed!r}, requested folder: {folder!r}, "
+              f"files: {[(p.name, p.stat().st_size) for p in folder.glob('*.bin')]}", flush=True)
+        require(previous.read_bytes() == b"existing data", "Original file was changed")
+        require(renamed.is_file() and renamed.parent.samefile(folder), "Wrong PowerShell output path")
+        require(not renamed.samefile(previous), "Existing path returned instead of a new file")
+        require(sha256(renamed.read_bytes()).digest() == expected, "Wrong content in the new file")
         print("PASS CLI PowerShell JSON, keep both files and resolve the final path", flush=True)
 
         item, = invoke("add", base + "/resume.bin", "-o", folder, "--no-start")
         taskId = item["taskId"]
         invoke("wait", taskId, "--timeout", "1", "--no-start", code=1, error="waitTimeout")
         status = invoke("task", taskId, "--no-start")
-        require(status["status"] == "running" and status["progress"] > 0,
+        require(status["status"] == "running" and 0 < status["progress"] < 100,
                 f"Wait timeout did not leave a live transfer: {status}")
         invoke("pause", taskId, "--no-start")
         paused, = invoke("wait", taskId, "--timeout", "10", "--no-start", code=1)
@@ -215,7 +220,6 @@ def checkCli(exe, root, origin):
                 and (folder / name).read_bytes() == origin.zipFiles[name]
                 and not (folder / "nested/unselected.txt").exists(), "Incorrect ZIP output")
         print("PASS CLI probe and selective ZIP download", flush=True)
-        measureCli(invoke, origin, folder)
         require(not openPipes, f"Cold CLI process exited but its pipes are still open: {openPipes}")
     finally:
         origin.resume.set()
