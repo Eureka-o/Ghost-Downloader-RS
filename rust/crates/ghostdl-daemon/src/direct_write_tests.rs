@@ -58,7 +58,8 @@ async fn resize_then_pause_resume_writes_every_byte_exactly_once() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("state");
     let out = tmp.path().join("target");
-    let original = make_test_record(&out, format!("http://{addr}/resize"), "resize.bin", 8);
+    // Exercise the same four-to-one transition regardless of the automatic start ceiling.
+    let original = make_test_record(&out, format!("http://{addr}/resize"), "resize.bin", 4);
     let total = payload.len() as u64;
     let final_path = original.output_path();
     let part = original.partial_path.clone();
