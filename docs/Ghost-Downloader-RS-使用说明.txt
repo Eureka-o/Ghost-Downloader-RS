@@ -62,12 +62,13 @@ Get-Item -LiteralPath $file -ErrorAction Stop
 
 Agent 如何选择后台保留时间
 
+• 调用前先运行 & $exe agent-status | ConvertFrom-Json，检查 result.defaultMode。若为 agent，可直接使用 add 和 wait。若为 desktop，自动化脚本可先在自身进程中设置 $env:GHOSTDL_MODE = "agent"，后续查询也使用同一环境。
 • 默认用 auto。每次成功添加或恢复任务时，程序统计当前调用方在近 60 秒内接受的任务数。1 个保留 15 秒，2 到 4 个保留 120 秒，5 个及以上保留 300 秒。后台空闲后才开始计时。普通查询和等待不会延长倒计时。
 • 已知这是最后一次下载时，运行 & $exe wait $taskId --timeout 600 --agent-keepalive exit。已提交的下载会继续，即使等待超时也不会被取消。已经完成的会话也可直接运行 & $exe agent-release。
 • 预计稍后还要下载时，给 add 或 wait 加 --agent-keepalive 90，表示空闲后保留 90 秒。允许 1 到 3600 秒。若需要跟随宿主运行，可用 --agent-keepalive session。宿主退出后，待下载全部收尾再空闲 60 秒后退出。未识别到宿主时，session 按空闲 60 秒处理。
 • 可在脚本内设置 $env:GHOSTDL_AGENT_KEEPALIVE = "auto" 为 add 和 start 指定策略。命令中的 --agent-keepalive 优先。策略只在当前后台生效，到期、被更改或主动释放后结束。仅 Agent 队列支持这些选项。
 • 同一宿主中的多个对话可分别设 $env:GHOSTDL_AGENT_SESSION，使用 1 到 64 个英文字母、数字、点、下划线或连字符。未设置时会自动采用有效的 CODEX_THREAD_ID。跨终端调用的脚本可使用相同会话名。不同会话只分开管理保留时间，仍共用 Agent 下载队列。
-• 用 & $exe agent-status | ConvertFrom-Json 读取 result。running 表示后台是否运行，busy 表示是否有工作尚未收尾，hostDetected 表示是否识别到宿主，policy 和 idleSeconds 是本会话的策略与空闲秒数，otherHolds 表示其他保留请求数。remainingSeconds 是整个后台的剩余空闲秒数，有任务或跟随宿主时为 null。
+• 在 agent-status 的结果中，running 表示 Agent 后台是否运行，busy 表示是否有工作尚未收尾，hostDetected 表示是否识别到宿主，policy 和 idleSeconds 是本会话的策略与空闲秒数，otherHolds 表示其他保留请求数。remainingSeconds 是整个后台的剩余空闲秒数，有任务或跟随宿主时为 null。
 • agent-status 和 agent-release 均不会启动后台。释放只影响当前会话。全部下载、校验和客户端请求结束，且没有其他会话要求保留时，Agent 后台才会退出。桌面后台独立运行。
 
 选择下载、媒体和工具

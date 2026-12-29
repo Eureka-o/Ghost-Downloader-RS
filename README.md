@@ -73,7 +73,7 @@ Use the same mode for `add`, `wait` and later queries. To override detection, se
 
 ### Agent lifetime
 
-Use `agent-status` before deciding how to manage an existing Agent process. It returns JSON even when stopped. `running` and `busy` describe the service. `hostDetected`, `policy` and `idleSeconds` describe this caller. `otherHolds` counts other reservations. `remainingSeconds` is the shared idle countdown, or `null` while busy or held by a live host.
+Use `agent-status` before deciding how to manage an existing Agent process. It returns JSON even when stopped. Check `defaultMode` to see which queue a plain `add` or `wait` would use. If it reports `desktop` for an automation script, set `GHOSTDL_MODE=agent` for all of its download commands. `running` and `busy` describe the Agent service. `hostDetected`, `policy` and `idleSeconds` describe this caller. `otherHolds` counts other reservations. `remainingSeconds` is the shared idle countdown, or `null` while busy or held by a live host.
 
 | Expected work | Agent option |
 | --- | --- |

@@ -213,6 +213,7 @@ pub enum IpcClientMsg {
     AgentHello {
         session: String,
         keep_alive: Option<AgentKeepAlive>,
+        submitting: bool,
     },
     GetState,
     StorageStatus,

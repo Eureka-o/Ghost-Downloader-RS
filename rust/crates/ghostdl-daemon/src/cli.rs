@@ -72,7 +72,12 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
                 .and_then(|runtime| {
                     runtime.block_on(async {
                         match client::Client::connect(&request.endpoint, request.verb).await? {
-                            client::Connection::Status(status) => Ok(Output::result(json!(status), 0)),
+                            client::Connection::Status(status) => {
+                                let agent = crate::agent::use_agent(Some(status.host_detected));
+                                let mut result = json!(status);
+                                result["defaultMode"] = json!(if agent { "agent" } else { "desktop" });
+                                Ok(Output::result(result, 0))
+                            }
                             client::Connection::Service(mut client) => commands::execute(&mut client, request).await,
                         }
                     })

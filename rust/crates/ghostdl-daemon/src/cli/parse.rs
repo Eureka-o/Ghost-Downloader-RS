@@ -442,7 +442,7 @@ fn help(verb: Option<Verb>) -> String {
     let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n\nAgent downloads\n  --agent-keepalive auto|session|exit|SECONDS (1..3600)\n  auto keeps the service for 15s, 120s or 300s based on accepted downloads in 60s.\n  session follows a detected host. Use exit on the final wait to release your hold.\n  GHOSTDL_MODE=agent selects the Agent queue for scripts. Use it consistently.\n  GHOSTDL_AGENT_KEEPALIVE sets the default for add/start. GHOSTDL_AGENT_SESSION separates callers.\n  agent-status and agent-release never start a service or stop active work.\n\nJSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
     if let Some(verb) = verb {
         if verb.is_agent_control() {
-            return format!("Ghost-Downloader-RS.exe {}\n\nReads the Agent service without starting it. agent-release drops only your hold.\npolicy and idleSeconds describe this caller. otherHolds counts other callers.\nremainingSeconds is the shared idle countdown, null during work or a live session.", verb.usage());
+            return format!("Ghost-Downloader-RS.exe {}\n\nReads the Agent service without starting it. agent-release drops only your hold.\ndefaultMode is the queue add/wait will use. For scripts set GHOSTDL_MODE=agent on both.\npolicy and idleSeconds describe this caller. otherHolds counts other callers.\nremainingSeconds is the shared idle countdown, null during work or a live session.\nUse --agent-keepalive auto for unknown workloads, 1..3600 for a known gap,\nsession to follow a host or exit on the final wait.", verb.usage());
         }
         let details = match verb {
             Verb::Add | Verb::Probe => {

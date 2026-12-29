@@ -19,13 +19,15 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub fn identify(peer: u32, session: String) -> (Self, Option<Host>) {
+    pub fn identify(peer: u32, session: String, connection: u64) -> (Self, Option<Host>) {
         let mut parent = None;
         let host = find_host(peer, &mut parent);
         let process = match &host {
             Some(host) => Some((host.pid, host.created)),
             // An explicit script session can span multiple short-lived shells.
-            None if session.is_empty() => parent,
+            // No verified parent and no shared label: scope this call to its
+            // own pipe. PID zero can never identify a verified user process.
+            None if session.is_empty() => Some(parent.unwrap_or((0, connection))),
             None => None,
         };
         (
@@ -84,16 +86,62 @@ impl Hold {
     }
 }
 
+struct Submission {
+    owner: Owner,
+    requested: Option<(AgentKeepAlive, Option<Host>)>,
+}
+
 #[derive(Default)]
 pub struct Lifetimes {
     holds: BTreeMap<Owner, Hold>,
+    submitting: BTreeMap<u64, Submission>,
+    startup_until: Option<Instant>,
 }
 
 impl Lifetimes {
-    pub fn configure(&mut self, owner: &Owner, policy: AgentKeepAlive, host: Option<Host>) {
+    pub fn starting(until: Instant) -> Self {
+        Self {
+            startup_until: Some(until),
+            ..Default::default()
+        }
+    }
+
+    pub fn connect(
+        &mut self,
+        id: u64,
+        owner: &Owner,
+        host: Option<Host>,
+        policy: Option<AgentKeepAlive>,
+        submitting: bool,
+    ) {
+        if submitting && policy != Some(AgentKeepAlive::Exit) {
+            self.startup_until = None;
+            // An add can spend longer than its requested idle time probing a
+            // URL. Apply that policy only when a transfer is actually accepted.
+            self.submitting.insert(
+                id,
+                Submission {
+                    owner: owner.clone(),
+                    requested: policy.map(|p| (p, host)),
+                },
+            );
+        } else if let Some(policy) = policy {
+            self.configure(owner, policy, host);
+        }
+    }
+
+    pub fn disconnect(&mut self, id: u64) {
+        self.submitting.remove(&id);
+    }
+
+    fn configure(&mut self, owner: &Owner, policy: AgentKeepAlive, host: Option<Host>) {
+        self.startup_until = None;
         match policy {
             AgentKeepAlive::Exit => {
                 self.holds.remove(owner);
+                // A previous add may still be probing or accepting a batch.
+                // Let its downloads finish without re-acquiring this hold.
+                self.submitting.retain(|_, call| &call.owner != owner);
             }
             AgentKeepAlive::Session => {
                 // An unrecognized script cannot pin the service indefinitely.
@@ -117,7 +165,15 @@ impl Lifetimes {
         }
     }
 
-    pub fn accepted(&mut self, owner: Owner, count: usize, now: Instant) {
+    pub fn accept(&mut self, id: u64, count: usize, now: Instant) {
+        let Some(call) = self.submitting.get_mut(&id) else {
+            return;
+        };
+        let owner = call.owner.clone();
+        if let Some((policy, host)) = call.requested.take() {
+            self.configure(&owner, policy, host);
+        }
+        self.startup_until = None;
         self.holds
             .entry(owner)
             .or_insert_with(|| Hold::new(AgentKeepAlive::Auto, None))
@@ -155,7 +211,9 @@ impl Lifetimes {
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         self.holds
             .values()
-            .try_fold(now, |at, hold| Some(at.max(hold.until?)))
+            .try_fold(self.startup_until.unwrap_or(now), |at, hold| {
+                Some(at.max(hold.until?))
+            })
     }
 
     pub fn status(&self, owner: &Owner, idle: bool, now: Instant) -> AgentStatus {
@@ -203,22 +261,74 @@ mod tests {
         let key = owner("thread");
         let mut service = Lifetimes::default();
         let now = Instant::now();
-        service.accepted(key.clone(), 1, now);
+        service.connect(1, &key, None, None, true);
+        service.accept(1, 1, now);
         service.sync(true, now);
         assert_eq!(service.status(&key, true, now).idle_seconds, Some(15));
-        service.accepted(key.clone(), 1, now);
+        service.connect(2, &key, None, Some(AgentKeepAlive::Auto), true);
+        service.accept(2, 1, now);
         service.sync(true, now);
         assert_eq!(service.status(&key, true, now).idle_seconds, Some(120));
-        service.accepted(key.clone(), 3, now);
+        service.accept(2, 3, now);
         service.sync(true, now);
         assert_eq!(service.status(&key, true, now).idle_seconds, Some(300));
         let later = now + Duration::from_secs(61);
-        service.accepted(key.clone(), 1, later);
+        service.accept(2, 1, later);
         service.sync(true, later);
         assert_eq!(
             service.status(&key, true, later).remaining_seconds,
             Some(15)
         );
+    }
+
+    #[test]
+    fn a_read_does_not_change_the_initial_startup_grace() {
+        let key = owner("chat");
+        let now = Instant::now();
+        let until = now + Duration::from_secs(60);
+        let mut service = Lifetimes::starting(until);
+        service.connect(1, &key, None, None, false);
+        service.sync(true, now);
+        service.disconnect(1);
+        assert_eq!(service.deadline(now), Some(until));
+        assert_eq!(service.status(&key, true, now).policy, "exit");
+    }
+
+    #[test]
+    fn late_submissions_cannot_restore_a_released_hold() {
+        let key = owner("chat");
+        let other = owner("unrelated");
+        let mut service = Lifetimes::default();
+        let now = Instant::now();
+        service.connect(1, &key, None, Some(AgentKeepAlive::Seconds(90)), true);
+        service.connect(2, &other, None, None, true);
+        service.accept(1, 1, now);
+        service.connect(3, &key, None, Some(AgentKeepAlive::Exit), false);
+        service.accept(1, 3, now);
+        service.accept(2, 1, now);
+        service.sync(true, now);
+        let status = service.status(&key, true, now);
+        assert_eq!(status.policy, "exit");
+        assert_eq!(status.other_holds, 1);
+        assert_eq!(status.remaining_seconds, Some(15));
+    }
+
+    #[test]
+    fn submission_policies_wait_for_success_even_after_a_slow_probe() {
+        let key = owner("script");
+        let now = Instant::now();
+        let mut service = Lifetimes::default();
+        let one = Some(AgentKeepAlive::Seconds(1));
+        service.connect(1, &key, None, one, true);
+        service.disconnect(1);
+        assert!(service.holds.is_empty());
+        service.connect(2, &key, None, one, true);
+        let later = now + Duration::from_secs(20);
+        service.sync(true, later);
+        service.accept(2, 1, later);
+        service.disconnect(2);
+        service.sync(true, later);
+        assert_eq!(service.status(&key, true, later).remaining_seconds, Some(1));
     }
 
     #[test]
@@ -262,6 +372,23 @@ mod tests {
         service.configure(&replacement, AgentKeepAlive::Exit, None);
         assert!(service.holds.contains_key(&original));
         assert!(!service.holds.contains_key(&replacement));
+    }
+
+    #[test]
+    fn unrecognized_parents_and_unknown_peers_do_not_share_an_empty_identity() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (key, host) = Owner::identify(child.id(), String::new(), 1);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(host.is_none());
+        assert_eq!(key.process.map(|p| p.0), Some(std::process::id()));
+        let first = Owner::identify(0, String::new(), 2).0;
+        let second = Owner::identify(0, String::new(), 3).0;
+        assert_ne!(first, second);
     }
 
     #[test]

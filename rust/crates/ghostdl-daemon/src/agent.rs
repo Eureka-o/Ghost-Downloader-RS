@@ -63,6 +63,9 @@ fn is_wrapper(image: &str) -> bool {
 }
 
 fn find_host(client_pid: u32, parent_id: &mut Option<(u32, u64)>) -> Option<Host> {
+    if client_pid == 0 {
+        return None;
+    }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return None;
@@ -86,7 +89,6 @@ fn find_host(client_pid: u32, parent_id: &mut Option<(u32, u64)>) -> Option<Host
     let mut pid = client_pid;
     let mut last_start = u64::MAX;
     for _ in 0..12 {
-        let (parent, agent) = parents.remove(&pid)?;
         let host = Host::open(pid)?;
         if host.created > last_start {
             return None; // The recorded parent PID has been reused.
@@ -94,6 +96,9 @@ fn find_host(client_pid: u32, parent_id: &mut Option<(u32, u64)>) -> Option<Host
         if pid != client_pid && parent_id.is_none() {
             *parent_id = Some((pid, host.created));
         }
+        // Use a verified direct parent for forced script mode even if it is
+        // not an allowed wrapper. Do not walk past an unknown application.
+        let (parent, agent) = parents.remove(&pid)?;
         if pid != client_pid && agent {
             return Some(host);
         }
@@ -111,11 +116,11 @@ pub fn valid_session(value: &str) -> bool {
     value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub fn use_agent() -> bool {
+pub fn use_agent(detected: Option<bool>) -> bool {
     match std::env::var("GHOSTDL_MODE").as_deref() {
         Ok("desktop") => false,
         Ok("agent") => true,
-        _ => caller(std::process::id()).is_some(),
+        _ => detected.unwrap_or_else(|| caller(std::process::id()).is_some()),
     }
 }
 

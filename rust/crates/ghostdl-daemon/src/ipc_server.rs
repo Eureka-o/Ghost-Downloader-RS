@@ -22,12 +22,13 @@ pub enum IpcCommand {
     LauncherConnected { conn_id: u64 },
     LauncherDisconnected { conn_id: u64 },
     AgentConnected {
+        conn_id: u64,
         owner: crate::agent::Owner,
         host: Option<crate::agent::Host>,
         keep_alive: Option<AgentKeepAlive>,
+        submitting: bool,
         reply: oneshot::Sender<AgentStatus>,
     },
-    AgentAccepted { owner: crate::agent::Owner, count: usize },
     PanelConnected {conn_id:u64,outbox:IpcOutbox},
     PanelDisconnected {conn_id:u64},
     PanelAction {conn_id:u64,request_id:u64,action:ghostdl_core::ipc::PanelAction},
@@ -40,6 +41,7 @@ pub enum IpcCommand {
         conn_id: u64,
     },
     Request {
+        conn_id: u64,
         command: IpcClientMsg,
         reply: oneshot::Sender<(u64, IpcServerMsg)>,
     },
@@ -332,11 +334,11 @@ async fn handle_pipe_client(
 
     let (role, agent_hello) = match first.command {
         IpcClientMsg::Hello { role, .. } => (role, None),
-        IpcClientMsg::AgentHello { session, keep_alive }
+        IpcClientMsg::AgentHello { session, keep_alive, submitting }
             if agent_mode && crate::agent::valid_session(&session)
                 && !matches!(keep_alive, Some(AgentKeepAlive::Seconds(0 | 3601..))) =>
         {
-            (ClientRole::Launcher, Some((session, keep_alive)))
+            (ClientRole::Launcher, Some((session, keep_alive, submitting)))
         }
         _ => {
             let err_frame = ServerFrame {
@@ -363,14 +365,12 @@ async fn handle_pipe_client(
     if is_launcher {
         let _ = cmd_tx.send(IpcCommand::LauncherConnected { conn_id });
     }
-    let mut track = None;
-    let greeting = if let Some((session, keep_alive)) = agent_hello {
-        let (owner, host) = crate::agent::Owner::identify(peer, session);
-        if keep_alive != Some(AgentKeepAlive::Exit) {
-            track = Some(owner.clone());
-        }
+    let greeting = if let Some((session, keep_alive, submitting)) = agent_hello {
+        let (owner, host) = crate::agent::Owner::identify(peer, session, conn_id);
         let (reply, response) = oneshot::channel();
-        let _ = cmd_tx.send(IpcCommand::AgentConnected { owner, host, keep_alive, reply });
+        let _ = cmd_tx.send(IpcCommand::AgentConnected {
+            conn_id, owner, host, keep_alive, submitting, reply,
+        });
         let Ok(status) = response.await else {
             let _ = cmd_tx.send(IpcCommand::LauncherDisconnected { conn_id });
             return;
@@ -516,14 +516,11 @@ async fn handle_pipe_client(
                 | IpcClientMsg::HashFile { .. } | IpcClientMsg::Checksums {..} | IpcClientMsg::CheckUpdate { .. } | IpcClientMsg::ToolsStatus
         );
         let is_shutdown = matches!(frame.command, IpcClientMsg::ShutdownDaemon);
-        let resumed = match &frame.command {
-            IpcClientMsg::BatchAction { action: ghostdl_core::task::TaskAction::Resume, task_ids } => task_ids.len(),
-            _ => 0,
-        };
         let req_id = frame.request_id;
         let (rtx, rrx) = oneshot::channel();
         if cmd_tx
             .send(IpcCommand::Request {
+                conn_id,
                 command: frame.command,
                 reply: rtx,
             })
@@ -547,16 +544,6 @@ async fn handle_pipe_client(
             continue;
         }
         if let Ok((rev, msg)) = rrx.await {
-            if let Some(owner) = &track {
-                let count = match &msg {
-                    IpcServerMsg::Created { drafted: false, .. } => 1,
-                    IpcServerMsg::Ack => resumed,
-                    _ => 0,
-                };
-                if count > 0 {
-                    let _ = cmd_tx.send(IpcCommand::AgentAccepted { owner: owner.clone(), count });
-                }
-            }
             outbox.send_frame(&ServerFrame {
                 version: IPC_PROTOCOL_VERSION,
                 request_id: Some(req_id),

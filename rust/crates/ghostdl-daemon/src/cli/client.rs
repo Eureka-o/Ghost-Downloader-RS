@@ -3,13 +3,12 @@ use super::{CliError, Result};
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
     AgentKeepAlive, AgentStatus, ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame,
-    agent_ipc_pipe_name, default_ipc_pipe_name,
-    encode_ipc_frame, validate_ipc_frame_len,
+    agent_ipc_pipe_name, default_ipc_pipe_name, encode_ipc_frame, validate_ipc_frame_len,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -18,7 +17,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GetLastError, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, SetHandleInformation,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, SECURITY_IDENTIFICATION};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_PIPE, GetFileType, SECURITY_IDENTIFICATION,
+};
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -31,9 +32,11 @@ impl Endpoint {
         if verb == Verb::RpcStatus || self.pipe.is_some() || self.data_dir.is_some() {
             return Ok(None);
         }
-        if !verb.is_agent_control() && !crate::agent::use_agent() {
+        if !verb.is_agent_control() && !crate::agent::use_agent(None) {
             if self.keep_alive.is_some() {
-                return Err(CliError::usage("Set GHOSTDL_MODE=agent for all commands in this script."));
+                return Err(CliError::usage(
+                    "Set GHOSTDL_MODE=agent for all commands in this script.",
+                ));
             }
             return Ok(None);
         }
@@ -41,19 +44,31 @@ impl Endpoint {
             Verb::AgentStatus => None,
             Verb::AgentRelease => Some(AgentKeepAlive::Exit),
             Verb::Add | Verb::Start if self.keep_alive.is_none() => {
-                std::env::var("GHOSTDL_AGENT_KEEPALIVE").ok().as_deref().map(keep_alive).transpose()?
+                std::env::var("GHOSTDL_AGENT_KEEPALIVE")
+                    .ok()
+                    .as_deref()
+                    .map(keep_alive)
+                    .transpose()?
             }
             _ => self.keep_alive,
         };
         let session = match std::env::var("GHOSTDL_AGENT_SESSION") {
             Ok(value) if !value.is_empty() && crate::agent::valid_session(&value) => value,
-            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return Err(CliError::usage(
-                "GHOSTDL_AGENT_SESSION expects 1 to 64 letters, digits, dots, underscores or hyphens.",
-            )),
-            Err(std::env::VarError::NotPresent) => std::env::var("CODEX_THREAD_ID").ok()
-                .filter(|value| crate::agent::valid_session(value)).unwrap_or_default(),
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(CliError::usage(
+                    "GHOSTDL_AGENT_SESSION expects 1 to 64 letters, digits, dots, underscores or hyphens.",
+                ));
+            }
+            Err(std::env::VarError::NotPresent) => std::env::var("CODEX_THREAD_ID")
+                .ok()
+                .filter(|value| crate::agent::valid_session(value))
+                .unwrap_or_default(),
         };
-        Ok(Some(IpcClientMsg::AgentHello { session, keep_alive: policy }))
+        Ok(Some(IpcClientMsg::AgentHello {
+            session,
+            keep_alive: policy,
+            submitting: matches!(verb, Verb::Add | Verb::Start),
+        }))
     }
 
     fn name(&self, agent: bool) -> String {
@@ -70,7 +85,7 @@ impl Endpoint {
         }
     }
 
-    fn start(&self, name: &str, agent: bool) -> Result<()> {
+    fn start(&self, name: &str, agent: bool) -> Result<Child> {
         let error = || CliError::new("daemon_start", "Could not start the background service.");
         let exe = std::env::current_exe().map_err(|_| error())?;
         let mut child = Command::new(exe);
@@ -107,8 +122,7 @@ impl Endpoint {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| error())?;
-        Ok(())
+            .map_err(|_| error())
     }
 }
 
@@ -126,16 +140,43 @@ impl Client {
     pub(super) async fn connect(endpoint: &Endpoint, verb: Verb) -> Result<Connection> {
         let greeting = endpoint.agent_hello(verb)?;
         let agent = greeting.is_some();
+        let hello = greeting.unwrap_or_else(|| IpcClientMsg::Hello {
+            client_id: "cli".into(),
+            role: ClientRole::Launcher,
+        });
         let name = endpoint.name(agent);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
-        let mut startup = None;
+        let mut startup: Option<(OwnedHandle, Child)> = None;
+        let mut starts = 0;
+        let mut handshakes = 0;
         let mut previous_missing = false;
-        let pipe = loop {
+        loop {
             match ClientOptions::new()
                 .security_qos_flags(SECURITY_IDENTIFICATION)
                 .open(&name)
             {
-                Ok(pipe) => break pipe,
+                Ok(pipe) => {
+                    let mut client = Self { pipe, next_id: 1 };
+                    handshakes += 1;
+                    match client.request(hello.clone()).await {
+                        Ok(IpcServerMsg::AgentStatus(status)) if verb.is_agent_control() => {
+                            return Ok(Connection::Status(status));
+                        }
+                        Ok(IpcServerMsg::AgentStatus(_)) if agent => {
+                            return Ok(Connection::Service(client));
+                        }
+                        Ok(IpcServerMsg::HelloAck { .. }) if !agent => {
+                            return Ok(Connection::Service(client));
+                        }
+                        // A just-released pipe may close before the next hello.
+                        // Never retry a transfer command or replay submitted URLs.
+                        Err(err) if agent && err.code == "daemon_connection" && handshakes < 3 => {
+                            previous_missing = false;
+                        }
+                        Err(err) => return Err(err),
+                        _ => return Err(protocol_error()),
+                    }
+                }
                 Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                     if verb.is_agent_control() {
                         return Ok(Connection::Status(AgentStatus {
@@ -147,6 +188,13 @@ impl Client {
                             busy: false,
                             other_holds: 0,
                         }));
+                    }
+                    // During a graceful exit the pipe disappears just before
+                    // the instance mutex. A new child can lose that race.
+                    if agent && starts < 3 && startup.as_mut().is_some_and(|(_, child)| {
+                        matches!(child.try_wait(), Ok(Some(status)) if status.success())
+                    }) {
+                        startup = None;
                     }
                     if startup.is_none() && previous_missing {
                         if endpoint.no_start {
@@ -162,8 +210,8 @@ impl Client {
                             ));
                         }
                         if let Some(guard) = startup_guard(&name)? {
-                            endpoint.start(&name, agent)?;
-                            startup = Some(guard);
+                            startup = Some((guard, endpoint.start(&name, agent)?));
+                            starts += 1;
                         }
                     }
                     previous_missing = true;
@@ -185,17 +233,6 @@ impl Client {
                 ));
             }
             sleep(RETRY_INTERVAL).await;
-        };
-        let mut client = Self { pipe, next_id: 1 };
-        let hello = greeting.unwrap_or_else(|| IpcClientMsg::Hello {
-            client_id: "cli".into(),
-            role: ClientRole::Launcher,
-        });
-        match client.request(hello).await? {
-            IpcServerMsg::AgentStatus(status) if verb.is_agent_control() => Ok(Connection::Status(status)),
-            IpcServerMsg::AgentStatus(_) if agent => Ok(Connection::Service(client)),
-            IpcServerMsg::HelloAck { .. } if !agent => Ok(Connection::Service(client)),
-            _ => Err(protocol_error()),
         }
     }
 

@@ -432,7 +432,9 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         keep_awake: false,
         auto_exit_override: opts.auto_exit_override,
         launchers: BTreeSet::new(),
-        agent_lifetimes: None,
+        agent_lifetimes: opts.agent_mode.then(|| {
+            crate::agent::Lifetimes::starting(Instant::now() + opts.idle_exit_delay)
+        }),
         idle_exit_delay: opts.idle_exit_delay,
         idle_exit_since: None,
         daemon_idle_since: None,
@@ -487,7 +489,6 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
             .filter(|_| !coord.idle_optimized)
             .map(|since| since + IDLE_OPTIMIZE_DELAY);
         let rpc_running = rpc.is_running();
-        coord.sync_idle_clock(rpc_running);
         let exit_deadline = coord.auto_exit_deadline(rpc_running);
         tokio::select! {
             biased;
@@ -505,20 +506,20 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
             }
             Some(cmd) = ipc_rx.recv() => {
                 match cmd {
-                    IpcCommand::Request{command:IpcClientMsg::StorageStatus,reply}=>{
+                    IpcCommand::Request{command:IpcClientMsg::StorageStatus,reply,..}=>{
                         let portable=profile.as_ref().is_some_and(|p|p.mode==crate::portable::DataMode::Portable);
                         let _=reply.send((coord.cur_state_rev(),IpcServerMsg::StorageStatus{
                             portable,switchable:profile.is_some() && coord.enable_ui_launch,directory:coord.data_dir.clone()
                         }));
                     }
-                    IpcCommand::Request{command:IpcClientMsg::SwitchStorage{portable,migrate},reply}=>{
+                    IpcCommand::Request{command:IpcClientMsg::SwitchStorage{portable,migrate},reply,..}=>{
                         let result=coord.switch_profile(profile.clone(),opts.data_dir.clone(),portable,migrate).await;
                         let _=reply.send((coord.cur_state_rev(),result));
                     }
-                    IpcCommand::Request{command:IpcClientMsg::RpcStatus,reply}=>{
+                    IpcCommand::Request{command:IpcClientMsg::RpcStatus,reply,..}=>{
                         let _=reply.send((coord.cur_state_rev(),rpc.status()));
                     }
-                    IpcCommand::Request{command:IpcClientMsg::ConfigureRpc{enabled,port,secret},reply}=>{
+                    IpcCommand::Request{command:IpcClientMsg::ConfigureRpc{enabled,port,secret},reply,..}=>{
                         let result=rpc.configure(enabled,port,secret).await;
                         let _=reply.send((coord.cur_state_rev(),result));
                     }
@@ -1024,18 +1025,16 @@ impl DaemonCoordinator {
             && matches!(self.ui_launch_state, UiLaunchState::Absent)
     }
 
-    fn sync_idle_clock(&mut self, rpc_running: bool) {
+    fn auto_exit_deadline(&mut self, rpc_running: bool) -> Option<Instant> {
         self.last_rpc_running = rpc_running;
-        if self.daemon_idle(rpc_running) {
+        let daemon_idle = self.daemon_idle(rpc_running);
+        if daemon_idle {
             self.daemon_idle_since.get_or_insert_with(Instant::now);
         } else {
             self.daemon_idle_since = None;
         }
-    }
-
-    fn auto_exit_deadline(&mut self, rpc_running: bool) -> Option<Instant> {
         let idle = self.auto_exit_override.unwrap_or(self.config.auto_exit_idle)
-            && self.daemon_idle(rpc_running) && self.ws_sessions.connected_count() == 0;
+            && daemon_idle && self.ws_sessions.connected_count() == 0;
         if let Some(agent) = &mut self.agent_lifetimes {
             let now = Instant::now();
             agent.sync(idle, now);
@@ -1709,23 +1708,19 @@ impl DaemonCoordinator {
             IpcCommand::LauncherConnected { conn_id } => {
                 self.launchers.insert(conn_id);
             }
-            IpcCommand::AgentConnected { owner, host, keep_alive, reply } => {
+            IpcCommand::AgentConnected { conn_id, owner, host, keep_alive, submitting, reply } => {
                 let now = Instant::now();
                 let idle = self.daemon_idle(false);
-                let agent = self.agent_lifetimes.get_or_insert_with(Default::default);
-                if let Some(policy) = keep_alive {
-                    agent.configure(&owner, policy, host);
-                }
+                let Some(agent) = &mut self.agent_lifetimes else { return };
+                agent.connect(conn_id, &owner, host, keep_alive, submitting);
                 agent.sync(idle, now);
                 let _ = reply.send(agent.status(&owner, idle, now));
             }
-            IpcCommand::AgentAccepted { owner, count } => {
-                if let Some(agent) = &mut self.agent_lifetimes {
-                    agent.accepted(owner, count, Instant::now());
-                }
-            }
             IpcCommand::LauncherDisconnected { conn_id } => {
                 self.launchers.remove(&conn_id);
+                if let Some(agent) = &mut self.agent_lifetimes {
+                    agent.disconnect(conn_id);
+                }
             }
             IpcCommand::PanelConnected{conn_id,outbox}=>self.panel_connect(conn_id,outbox),
             IpcCommand::PanelDisconnected{conn_id}=>self.panels.remove(conn_id),
@@ -1772,7 +1767,7 @@ impl DaemonCoordinator {
                     };
                 }
             }
-            IpcCommand::Request { command, reply } => {
+            IpcCommand::Request { conn_id, command, reply } => {
                 match command {
                     IpcClientMsg::AgentHello { .. } => {
                         let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(
@@ -1836,7 +1831,7 @@ impl DaemonCoordinator {
                         let _=reply.send((self.cur_state_rev(),result));
                     }
                     IpcClientMsg::BatchAction{task_ids,action}=>{
-                        let result=self.batch_action(task_ids,action);
+                        let result=self.batch_action(task_ids,action,conn_id);
                         let _=reply.send((self.cur_state_rev(),result));
                     }
                     IpcClientMsg::SetCategory{task_ids,category_id}=>{
@@ -1849,6 +1844,11 @@ impl DaemonCoordinator {
                     }
                     IpcClientMsg::CreateTransfer { spec, options }=>{
                         let msg=self.create_transfer(spec,options);
+                        if let Some(agent) = &mut self.agent_lifetimes
+                            && matches!(msg, IpcServerMsg::Created { drafted: false, .. })
+                        {
+                            agent.accept(conn_id, 1, Instant::now());
+                        }
                         let _=reply.send((self.cur_state_rev(),msg));
                     }
                     IpcClientMsg::ListFiles {url,ftp_login}=>self.inspect_transfer(url,ftp_login,false,None,false,reply),
