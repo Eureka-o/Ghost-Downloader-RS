@@ -112,6 +112,7 @@ class MainWindow(MSFluentWindow):
         self._updateService = updateService
         self._plan = plan
         self._session = session
+        self._isRemote = bool(getattr(taskService, "isRemote", False))
         self.setMicaEffectEnabled(False)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
@@ -156,6 +157,8 @@ class MainWindow(MSFluentWindow):
             routeKey="addTaskButton", icon=FluentIcon.ADD, text=self.tr("新建任务"),
             selectable=False, onClick=lambda: self.addUrls([]), position=NavigationItemPosition.TOP,
         )
+        if self._isRemote:
+            self._updateMarketNav(cfg.showMarketInNav.value)
         self.navigationInterface.addItem(
             routeKey="SettingPage", icon=FluentIcon.SETTING, text=self.tr("设置"),
             onClick=self.showSettings, position=NavigationItemPosition.BOTTOM,
@@ -163,6 +166,9 @@ class MainWindow(MSFluentWindow):
         self.showTasks()
 
     def setupPacks(self) -> None:
+        if self._isRemote:
+            self._updateMarketNav(cfg.showMarketInNav.value)
+            return
         for PageClass in self._featureService.pages():
             routeKey = PageClass.__name__
             self.navigationInterface.addItem(
@@ -174,18 +180,42 @@ class MainWindow(MSFluentWindow):
                 position=NavigationItemPosition.TOP,
             )
 
+    def _updateMarketNav(self, isVisible: bool) -> None:
+        nav = self.navigationInterface
+        if isVisible:
+            if "PackPage" not in nav.items:
+                nav.insertItem(
+                    2, routeKey="PackPage", icon=FluentIcon.APPLICATION,
+                    text=self.tr("功能市场"), onClick=lambda: self.showPacks(),
+                    position=NavigationItemPosition.TOP,
+                )
+            if self._pages.get("PackPage") is self.stackedWidget.currentWidget():
+                nav.setCurrentItem("PackPage")
+        elif "PackPage" in nav.items:
+            if nav.currentItem() is nav.widget("PackPage"):
+                nav.setCurrentItem("TaskPage")
+            nav.widget("PackPage").hide()
+            nav.removeWidget("PackPage")
+
     def showTasks(self) -> None:
         self._showPage("TaskPage", lambda: TaskPage(
             self._taskService, self._featureService,
             self._categoryService, self._speedMeter, self._plan, parent=self,
         ))
 
+    def showPacks(self, tab: str | None = None) -> None:
+        from app.view.pages.pack_page import PackPage
+
+        self._showPage("PackPage", lambda: PackPage(self._featureService, parent=self))
+        if tab is not None:
+            self._pages["PackPage"].showTab(tab)
+
     def showSettings(self) -> None:
         from app.view.pages.setting_page import createSettingPage
         self._showPage("SettingPage", lambda: createSettingPage(
             self._featureService, self._browserService, self._aria2RpcService,
             self._coroutineRunner, self._categoryService, self._taskService,
-            self._updateService, parent=self,
+            self._updateService, parent=self, onOpenPacks=self.showPacks if self._isRemote else None,
         ))
 
     def _normalBackgroundColor(self):
@@ -248,6 +278,8 @@ class MainWindow(MSFluentWindow):
             self._draft.addFailed.connect(self.addTasks, owner=self)
         self._draft.parseFailed.connect(self._onDraftParseFailed, owner=self)
         cfg.themeChanged.connect(self._setTheme)
+        if self._isRemote:
+            cfg.showMarketInNav.valueChanged.connect(self._updateMarketNav)
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._onSystemColorSchemeChanged)
         self.searchEdit.textChanged.connect(self._onSearchTextChanged)
 

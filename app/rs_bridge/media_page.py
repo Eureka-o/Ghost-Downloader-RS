@@ -21,6 +21,7 @@ from app.rs_bridge.protocol import cmdCreateTransfer, conflictToRust
 class RsMediaPage(QWidget):
     icon = FluentIcon.VIDEO
     title = "媒体下载"
+    marketSummary = "检查并下载公开媒体清单或单视频。"
 
     def __init__(self, ipc, coroutineRunner, categoryService, parent=None):
         super().__init__(parent)

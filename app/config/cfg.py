@@ -307,6 +307,7 @@ class Config(QConfig):
         shouldShowMenuBarSpeed = ConfigItem("Personalization", "ShowMenuBarSpeed", True, BoolValidator())
     else:
         shouldShowTrayIcon = ConfigItem("Personalization", "ShowTrayIcon", True, BoolValidator())
+    showMarketInNav = ConfigItem("Market", "ShowInNav", True, BoolValidator())
     language = LanguageConfigItem("Personalization", "Language", "Auto", restart=True)
 
     # 软件
@@ -378,6 +379,7 @@ class Config(QConfig):
         ("Personalization", "BackgroundEffect"),
         ("Personalization", "DpiScale"),
         ("Personalization", "Language"),
+        ("Market", "ShowInNav"),
         ("Software", "CloseMode"),
         ("Software", "Geometry"),
         ("Software", "ClipboardListener"),

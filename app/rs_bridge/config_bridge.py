@@ -28,6 +28,7 @@ UI_ONLY_CONFIG_KEYS: frozenset[tuple[str, str]] = frozenset({
     ("Personalization", "BackgroundEffect"),
     ("Personalization", "DpiScale"),
     ("Personalization", "Language"),
+    ("Market", "ShowInNav"),
     ("Software", "CloseMode"),
     ("Software", "Geometry"),
     ("Software", "ClipboardListener"),

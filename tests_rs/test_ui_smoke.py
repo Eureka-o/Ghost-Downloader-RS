@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, QTranslator, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, QTranslator, Qt, Signal
+from PySide6.QtTest import QTest
 from qfluentwidgets import InfoBar, SettingCard
 
 from app.config.cfg import cfg
@@ -26,6 +28,7 @@ from app.startup import loadResources
 from app.view.cards.draft_cards import DraftCard
 from app.view.components.option_cards import SubworkerCountCard
 from app.view.components.setting_cards import SpinBoxSettingCard
+from app.view.pages.pack_page import PackPage
 from app.view.pages.setting_page import SettingPage
 from app.view.windows.main_window import MainWindow
 from app.view.shell.clipboard_listener import ClipboardListener
@@ -106,6 +109,9 @@ class FakeUiIpc(QObject):
 def test_ui_smoke_and_no_banned_imports(qapp, qtTrap, tmp_path):
     loadResources(qapp)
     previousDisplayName = qapp.applicationDisplayName()
+    previousMarketNav = cfg.showMarketInNav.value
+    previousExpandedGroups = list(cfg.expandedSettingGroups.value)
+    cfg.set(cfg.showMarketInNav, True, save=False)
     runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
     runner.start()
     try:
@@ -169,7 +175,7 @@ def test_ui_smoke_and_no_banned_imports(qapp, qtTrap, tmp_path):
 
         # Deferred SettingPage construction including virtual GitHub/HF packs
         win.show()
-        win.showSettings()
+        QTest.mouseClick(win.navigationInterface.widget("SettingPage"), Qt.MouseButton.LeftButton)
         settingWrapper = win._pages["SettingPage"]
         deadline = time.monotonic() + 5.0
         while getattr(settingWrapper, "_loadingView", None) is not None and time.monotonic() < deadline:
@@ -184,6 +190,39 @@ def test_ui_smoke_and_no_banned_imports(qapp, qtTrap, tmp_path):
         cfgBridge.flush()
         savedConfig = next(data["config"] for cmd, data in ipc.calls if cmd == "SaveConfig")
         assert savedConfig["maxGlobalWorkers"] == 80
+
+        settings = settingWrapper.findChild(SettingPage)
+        nav = win.navigationInterface
+        switch = settings.showMarketInNavCard.switchButton.indicator
+        settings.personalGroup.setCollapsed(False, animate=False)
+        qapp.processEvents()
+        settings.scrollArea.ensureWidgetVisible(switch)
+        qapp.processEvents()
+        assert switch.isVisible() and switch.isChecked()
+        QTest.mouseClick(switch, Qt.MouseButton.LeftButton)
+        assert not cfg.showMarketInNav.value
+        assert "PackPage" not in nav.items
+        assert json.loads(Path(cfg.file).read_text(encoding="utf-8"))["Market"]["ShowInNav"] is False
+
+        settings.aboutGroup.setCollapsed(False, animate=False)
+        qapp.processEvents()
+        packButton = settings.packInfoCard.button
+        settings.scrollArea.ensureWidgetVisible(packButton)
+        qapp.processEvents()
+        assert packButton.isVisible()
+        QTest.mouseClick(packButton, Qt.MouseButton.LeftButton)
+        market = win.stackedWidget.currentWidget()
+        assert isinstance(market, PackPage)
+        assert market.contentStack.currentWidget() is market.installedStack
+        assert set(market.installedCards) == set(featSvc.pages())
+        assert "PackPage" not in nav.items
+
+        QTest.mouseClick(nav.widget("SettingPage"), Qt.MouseButton.LeftButton)
+        settings.scrollArea.ensureWidgetVisible(switch)
+        qapp.processEvents()
+        QTest.mouseClick(switch, Qt.MouseButton.LeftButton)
+        assert cfg.showMarketInNav.value
+        assert nav.topLayout.itemAt(2).widget() is nav.widget("PackPage")
 
         dialog = win._draftDialog
         connectionCard = dialog.findChild(SubworkerCountCard)
@@ -263,6 +302,8 @@ def test_ui_smoke_and_no_banned_imports(qapp, qtTrap, tmp_path):
     finally:
         runner.stop()
         qapp.setApplicationDisplayName(previousDisplayName)
+        cfg.set(cfg.showMarketInNav, previousMarketNav, save=False)
+        cfg.set(cfg.expandedSettingGroups, previousExpandedGroups, save=False)
 
 
 def test_rs_setting_names_keep_existing_english_translations(qapp):

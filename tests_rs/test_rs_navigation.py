@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtTest import QTest
-from qfluentwidgets import Theme, qconfig, setTheme
+from qfluentwidgets import BreadcrumbBar, Theme, qconfig, setTheme
 
 from app.config.cfg import cfg
 from app.rs_bridge import (
@@ -24,6 +24,8 @@ from app.rs_bridge.tools_page import RsToolsPage
 from app.services.coroutine_runner import CoroutineRunner
 from app.startup import loadResources
 from app.view.dialogs.task_drawer import RsTransferCard
+from app.view.pages.pack_page import PackPage
+from app.view.pages.task_page import TaskPage
 from app.view.windows.main_window import MainWindow
 
 
@@ -83,13 +85,16 @@ def capture(widget, name):
 
 
 @pytest.mark.parametrize("theme", [Theme.LIGHT, Theme.DARK], ids=["light", "dark"])
-def test_navigation_and_preview(qapp, qtTrap, theme):
+def test_navigation_and_preview(qapp, qtTrap, theme, monkeypatch):
     font = os.environ.get("GHOST_UI_PREVIEW_FONT")
     if font:
         assert QFontDatabase.addApplicationFont(font) >= 0
     previousTheme = qconfig.theme
     previousThemeMode = cfg.themeMode.value
     previousLanguage = cfg.language.value
+    previousMarketNav = cfg.showMarketInNav.value
+    assert cfg.showMarketInNav.defaultValue is True
+    cfg.set(cfg.showMarketInNav, True, save=False)
     cfg.set(cfg.language, "zh_CN", save=False)
     loadResources(qapp)
     runner = CoroutineRunner(lambda fn: QTimer.singleShot(0, qapp, fn), loop=asyncio.new_event_loop())
@@ -127,12 +132,72 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         win.resize(960, 540)
         qapp.processEvents()
 
-        def navigate(cls):
-            item = win.navigationInterface.widget(cls.__name__)
-            assert item is not None
-            QTest.mouseClick(item, Qt.MouseButton.LeftButton)
-            waitFor(qapp, lambda: isinstance(win.stackedWidget.currentWidget(), cls))
-            return win.stackedWidget.currentWidget()
+        nav = win.navigationInterface
+        topRoutes = ("TaskPage", "addTaskButton", "PackPage")
+        assert set(nav.items) == {*topRoutes, "SettingPage"}
+        assert [nav.topLayout.itemAt(i).widget() for i in range(nav.topLayout.count())] == [
+            nav.widget(route) for route in topRoutes
+        ]
+        assert nav.bottomLayout.count() == 1
+        assert nav.bottomLayout.itemAt(0).widget() is nav.widget("SettingPage")
+        assert [nav.widget(route).text() for route in (*topRoutes, "SettingPage")] == [
+            "下载任务", "新建任务", "功能市场", "设置",
+        ]
+        assert isinstance(win.stackedWidget.currentWidget(), TaskPage)
+        assert nav.currentItem() is nav.widget("TaskPage")
+        capture(win, f"task-home-{theme.value.lower()}.png")
+
+        dialog = win._draftDialog
+        monkeypatch.setattr(dialog, "_clipboardUrls", lambda: [])
+        draftOpened = []
+
+        draftTimer = QTimer(win)
+
+        def captureDraft():
+            if not dialog.isActive:
+                return
+            draftTimer.stop()
+            try:
+                draftOpened.append(dialog.urlEdit.isVisible())
+                capture(dialog.widget if dialog.isWindow() else win, f"new-task-{theme.value.lower()}.png")
+            finally:
+                dialog.reject()
+
+        # 新建任务进入模态事件循环，截图后从该循环关闭。
+        draftTimer.timeout.connect(captureDraft)
+        draftTimer.start(10)
+        try:
+            QTest.mouseClick(nav.widget("addTaskButton"), Qt.MouseButton.LeftButton)
+        finally:
+            draftTimer.stop()
+        assert draftOpened == [True]
+        assert isinstance(win.stackedWidget.currentWidget(), TaskPage)
+
+        QTest.mouseClick(nav.widget("PackPage"), Qt.MouseButton.LeftButton)
+        waitFor(qapp, lambda: isinstance(win.stackedWidget.currentWidget(), PackPage))
+        market = win.stackedWidget.currentWidget()
+        assert list(market.marketCards) == features.pages()
+        waitFor(qapp, lambda: all(card.isVisible() for card in market.marketCards.values()))
+        capture(win, f"feature-market-{theme.value.lower()}.png")
+
+        win.searchEdit.setText("媒体下载")
+        assert not market.marketCards[RsCollectionPage].isVisible()
+        assert market.marketCards[RsMediaPage].isVisible()
+        assert not market.marketCards[RsToolsPage].isVisible()
+        win.searchEdit.clear()
+
+        def navigate(cls, *, tab="market"):
+            if market.stack.currentWidget() is not market.listView:
+                breadcrumb = market.stack.currentWidget().findChild(BreadcrumbBar)
+                QTest.mouseClick(breadcrumb.item("root"), Qt.MouseButton.LeftButton)
+                waitFor(qapp, lambda: market.stack.currentWidget() is market.listView)
+            QTest.mouseClick(market.tabSegment.widget(tab), Qt.MouseButton.LeftButton)
+            cards = market.installedCards if tab == "installed" else market.marketCards
+            button = cards[cls].actionButton
+            assert button.isVisible()
+            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            waitFor(qapp, lambda: market.stack.currentWidget().findChild(cls) is not None)
+            return market.stack.currentWidget().findChild(cls)
 
         collection = navigate(RsCollectionPage)
         collection.folderEdit.setText("/preview/downloads")
@@ -171,9 +236,10 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         qapp.processEvents()
         capture(win, f"tools-{theme.value.lower()}.png")
         assert navigate(RsCollectionPage) is collection
-        assert navigate(RsToolsPage) is tools
+        assert navigate(RsToolsPage, tab="installed") is tools
 
-        win.showTasks()
+        QTest.mouseClick(nav.widget("TaskPage"), Qt.MouseButton.LeftButton)
+        waitFor(qapp, lambda: isinstance(win.stackedWidget.currentWidget(), TaskPage))
         win.resize(1200, 800)
         task = tasks.taskById("preview-task")
         drawer = features.createTaskDrawer(task, win)
@@ -203,3 +269,4 @@ def test_navigation_and_preview(qapp, qtTrap, theme):
         setTheme(previousTheme, save=False)
         cfg.set(cfg.themeMode, previousThemeMode, save=False)
         cfg.set(cfg.language, previousLanguage, save=False)
+        cfg.set(cfg.showMarketInNav, previousMarketNav, save=False)

@@ -134,6 +134,7 @@ class CollectionRow:
 class RsCollectionPage(QWidget):
     icon = FluentIcon.ZIP_FOLDER
     title = "选择下载"
+    marketSummary = "获取目录或压缩包清单，下载勾选的文件。"
 
     def __init__(self, ipc, coroutineRunner, categoryService, parent=None):
         super().__init__(parent)

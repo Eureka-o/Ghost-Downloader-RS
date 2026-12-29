@@ -115,7 +115,7 @@ class LoadingPage(QWidget):
 
 class SettingPage(QWidget):
 
-    def __init__(self, featureService, browserService, aria2RpcService, coroutineRunner, categoryService, taskService, updateService, parent=None):
+    def __init__(self, featureService, browserService, aria2RpcService, coroutineRunner, categoryService, taskService, updateService, parent=None, *, onOpenPacks: Callable[[str], None] | None = None):
         super().__init__(parent)
         self._featureService = featureService
         self._browserService = browserService
@@ -124,6 +124,7 @@ class SettingPage(QWidget):
         self._categoryService = categoryService
         self._taskService = taskService
         self._updateService = updateService
+        self._onOpenPacks = onOpenPacks
         self._isRemote = bool(getattr(taskService, "isRemote", False))
         self._ipc = (
             getattr(taskService, "_ipc", None)
@@ -466,6 +467,13 @@ class SettingPage(QWidget):
                                   self.tr("关闭后可重新启动程序再次打开主窗口"),
                                   cfg.shouldShowTrayIcon),
             )
+        if self._onOpenPacks is not None:
+            self.showMarketInNavCard = SwitchSettingCard(
+                FluentIcon.APPLICATION, self.tr("在侧边栏显示功能市场"),
+                self.tr("关闭后仍可在 关于 -> 功能包 中打开"),
+            )
+            self.showMarketInNavCard.setChecked(cfg.showMarketInNav.value)
+            personalCards.append(self.showMarketInNavCard)
         personalCards.append(
             ComboBoxSettingCard(cfg.language, FluentIcon.LANGUAGE, self.tr("语言"),
                                 self.tr("设置界面的首选语言"),
@@ -572,10 +580,6 @@ class SettingPage(QWidget):
 
         aboutCards = []
         if self._updateService is not None and not self._isRemote:
-            self.packInfoCard = PrimaryPushSettingCard(
-                self.tr("查看详情"), FluentIcon.IOT, self.tr("功能包"),
-                self.tr("管理已安装的功能包"),
-            )
             self.aboutCard = PrimaryPushSettingCard(
                 self.tr("检查更新"), FluentIcon.INFO, self.tr("关于"),
                 f"© Copyright {YEAR}, {AUTHOR}. Version {VERSION}",
@@ -585,7 +589,6 @@ class SettingPage(QWidget):
                                   self.tr("新版本将更稳定，并具有更多功能"),
                                   cfg.shouldCheckUpdateAtStartup),
                 self.aboutCard,
-                self.packInfoCard,
             ])
         else:
             aboutCards.append(
@@ -594,6 +597,19 @@ class SettingPage(QWidget):
                     f"{APP_NAME} v{VERSION} · © {YEAR} {AUTHOR} (based on Ghost-Downloader-3 GPL-3.0)",
                 ),
             )
+
+        if self._onOpenPacks is not None:
+            self.packInfoCard = PrimaryPushSettingCard(
+                self.tr("管理功能包"), FluentIcon.IOT, self.tr("功能包"),
+                self.tr("管理已安装的功能包"),
+            )
+            aboutCards.append(self.packInfoCard)
+        elif self._updateService is not None and not self._isRemote:
+            self.packInfoCard = PrimaryPushSettingCard(
+                self.tr("查看详情"), FluentIcon.IOT, self.tr("功能包"),
+                self.tr("管理已安装的功能包"),
+            )
+            aboutCards.append(self.packInfoCard)
 
         aboutCards.extend([
             self.feedbackCard,
@@ -659,7 +675,11 @@ class SettingPage(QWidget):
             self.autoRunCard.checkedChanged.connect(self._onRunAtLoginChanged)
         if hasattr(self, "commandLineToolCard"):
             self.commandLineToolCard.clicked.connect(self._onCommandLineToolClicked)
-        if hasattr(self, "packInfoCard"):
+        if self._onOpenPacks is not None:
+            cfg.showMarketInNav.valueChanged.connect(self.showMarketInNavCard.setChecked)
+            self.showMarketInNavCard.checkedChanged.connect(self._setMarketInNav)
+            self.packInfoCard.clicked.connect(lambda: self._onOpenPacks("installed"))
+        elif hasattr(self, "packInfoCard"):
             self.packInfoCard.clicked.connect(self._onPackInfoClicked)
         if hasattr(self, "aboutCard"):
             self.aboutCard.clicked.connect(self._onAboutCardClicked)
@@ -1008,6 +1028,9 @@ class SettingPage(QWidget):
         QApplication.instance().aboutToQuit.connect(lambda: migrate(target))
         QApplication.instance().quit()
 
+    def _setMarketInNav(self, isVisible: bool) -> None:
+        cfg.set(cfg.showMarketInNav, isVisible)
+
     def _onPackInfoClicked(self) -> None:
         from app.view.dialogs.pack_info import PackInfoDialog
         dialog = PackInfoDialog(self._featureService.packs, self._updateService, self.window())
@@ -1077,9 +1100,11 @@ class SettingPage(QWidget):
 def createSettingPage(
     featureService, browserService, aria2RpcService,
     coroutineRunner, categoryService, taskService, updateService, parent=None,
+    *, onOpenPacks: Callable[[str], None] | None = None,
 ) -> QWidget:
     page = SettingPage(
         featureService, browserService, aria2RpcService,
         coroutineRunner, categoryService, taskService, updateService,
+        onOpenPacks=onOpenPacks,
     )
     return LoadingPage(page, page.buildSteps(), parent=parent)

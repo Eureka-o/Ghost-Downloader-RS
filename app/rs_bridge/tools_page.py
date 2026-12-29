@@ -53,6 +53,7 @@ class ToolCard(CardWidget):
 class RsToolsPage(QWidget):
     icon = FluentIcon.APPLICATION
     title = "下载工具"
+    marketSummary = "查看工具状态并安装或导入下载所需的工具。"
 
     def __init__(self, ipc, coroutineRunner, parent=None):
         super().__init__(parent)
