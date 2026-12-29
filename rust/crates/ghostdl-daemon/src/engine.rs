@@ -28,10 +28,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const LEASE_CHUNK_BYTES: usize = 64 * 1024;
+const WRITE_BATCH_BYTES: usize = 512 * 1024;
+const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(50);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
-// Limit synchronous data + metadata flushes on fast links. The time limit
-// and explicit pause/failure/completion barriers still apply independently.
-const CHECKPOINT_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
+const CHECKPOINT_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_GHD_SEGMENTS: usize = 512;
 const MAX_WORKER_RETRIES: u32 = 5;
@@ -239,12 +239,24 @@ fn bucket_capacity(rate_bps: u64) -> u64 {
     (rate_bps / 4).clamp(4 * 1024, 1024 * 1024)
 }
 
+// Keep the limiter's granularity and commit the first block promptly. Fast
+// responses can then amortize the worker round trip and blocking disk writes.
+fn batch_ready(len: usize, first: bool, started: Instant) -> bool {
+    len >= WRITE_BATCH_BYTES
+        || (len >= LEASE_CHUNK_BYTES && (first || started.elapsed() >= WRITE_BATCH_WINDOW))
+}
+
+struct OutputFile {
+    file: File,
+    needs_sync: bool,
+}
+
 /// Every worker writes directly into the final directory's one .part file.
 /// Queue on the async side *before* taking a blocking-pool thread. An idle
 /// transfer or a task waiting for quota must not strand a blocking thread
 /// needed to open files, checkpoint progress, or complete other downloads.
 struct DiskWriter {
-    file: Arc<tokio::sync::Mutex<File>>,
+    file: Arc<tokio::sync::Mutex<OutputFile>>,
     #[cfg(test)]
     writes: Option<WriteAudit>,
 }
@@ -290,17 +302,20 @@ impl DiskWriter {
         .map_err(|e| TaskError::permanent("disk_open_panic", format!("打开文件线程失败: {e}"), None))?
         .map_err(|e| TaskError::permanent("disk_open_error", format!("无法创建临时文件: {e}"), None))?;
         Ok(Self {
-            file: Arc::new(tokio::sync::Mutex::new(file)),
+            file: Arc::new(tokio::sync::Mutex::new(OutputFile { file, needs_sync: true })),
             #[cfg(test)]
             writes: AUDIT_WRITES.try_with(Arc::clone).ok(),
         })
     }
 
     async fn write_at(&self, offset: u64, data: Bytes) -> Result<(), TaskError> {
-        let file = self.file.clone().lock_owned().await;
+        let mut output = self.file.clone().lock_owned().await;
         #[cfg(test)]
         let len = data.len() as u64;
-        tokio::task::spawn_blocking(move || write_all_at(&file, offset, &data))
+        tokio::task::spawn_blocking(move || {
+            output.needs_sync = true;
+            write_all_at(&output.file, offset, &data)
+        })
             .await
             .map_err(|e| TaskError::permanent("disk_write_panic", format!("磁盘写入已中断: {e}"), None))?
             .map_err(|e| TaskError::permanent("disk_write_error", format!("写入磁盘失败: {e}"), None))?;
@@ -314,13 +329,13 @@ impl DiskWriter {
     // A fallback stream replays saved spans. Check them read-only even
     // if the current response has an ETag that the old checkpoint lacked.
     async fn check_existing(&self, offset: u64, data: Bytes) -> Result<(), TaskError> {
-        let file = self.file.clone().lock_owned().await;
+        let output = self.file.clone().lock_owned().await;
         let matches = tokio::task::spawn_blocking(move || -> io::Result<bool> {
             use std::os::windows::fs::FileExt;
             let mut bytes = vec![0; data.len()];
             let mut pos = 0;
             while pos < bytes.len() {
-                let n = file.seek_read(&mut bytes[pos..], offset + pos as u64)?;
+                let n = output.file.seek_read(&mut bytes[pos..], offset + pos as u64)?;
                 if n == 0 {
                     return Ok(false);
                 }
@@ -340,8 +355,16 @@ impl DiskWriter {
     }
 
     async fn sync_barrier(&self) -> Result<(), TaskError> {
-        let file = self.file.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || file.sync_data())
+        let mut output = self.file.clone().lock_owned().await;
+        // Closing immediately after a checkpoint must not sync unchanged bytes again.
+        if !output.needs_sync {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            output.file.sync_data()?;
+            output.needs_sync = false;
+            Ok(())
+        })
             .await
             .map_err(|e| TaskError::permanent("disk_sync_panic", format!("磁盘同步已中断: {e}"), None))?
             .map_err(|e| TaskError::permanent("disk_sync_error", format!("同步磁盘失败: {e}"), None))
@@ -1705,8 +1728,8 @@ async fn run_segment_worker(args: WorkerLaunchArgs) {
 
                     // The final lease can complete the task. Wait for EOF first:
                     // a chunked 206 may still send extra data or a framing error.
-                    while buf.len() >= LEASE_CHUNK_BYTES
-                        && response_end - cur_offset > LEASE_CHUNK_BYTES as u64
+                    while batch_ready(buf.len(), cur_offset == request_start, batch_started)
+                        && (buf.len() as u64) < response_end - cur_offset
                     {
                         let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                         match flush_worker_buffer(&args, &mut buf, &mut cur_offset, elapsed_ms).await {
@@ -1836,7 +1859,7 @@ async fn flush_worker_buffer(
     cur_offset: &mut u64,
     elapsed_ms: u64,
 ) -> FlushOutcome {
-    let wanted = buf.len().min(LEASE_CHUNK_BYTES);
+    let wanted = buf.len().min(WRITE_BATCH_BYTES);
     let (rtx, rrx) = oneshot::channel();
     if args
         .tx
@@ -2033,6 +2056,7 @@ async fn run_sequential_transfer(
     let mut speed_bps = 0u64;
     let mut last_sec = Instant::now();
     let mut last_emit = Instant::now();
+    let mut batch_started = Instant::now();
     let mut pending = Bytes::new();
     let mut buf = BytesMut::with_capacity(LEASE_CHUNK_BYTES);
     let stopped = loop {
@@ -2060,10 +2084,11 @@ async fn run_sequential_transfer(
                 continue;
             }
         }
-        if !buf.is_empty() && (eof || buf.len() >= LEASE_CHUNK_BYTES) {
+        if !buf.is_empty() && (eof || batch_ready(buf.len(), progress.offset == 0, batch_started)) {
             if let Err(err) = progress.accept(&writer, buf.split().freeze()).await {
                 return TransferOutcome::Failed(err);
             }
+            batch_started = Instant::now();
         }
         if eof {
             if let Some(expected) = total && progress.offset != expected {

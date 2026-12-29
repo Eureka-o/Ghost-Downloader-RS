@@ -4,6 +4,30 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 #[test]
+fn commit_small_first_and_slow_batches_without_waiting_for_a_full_write() {
+    let started = Instant::now();
+    assert!(batch_ready(LEASE_CHUNK_BYTES, true, started));
+    assert!(batch_ready(WRITE_BATCH_BYTES, false, started));
+    assert!(batch_ready(LEASE_CHUNK_BYTES, false, started - WRITE_BATCH_WINDOW));
+    assert!(!batch_ready(LEASE_CHUNK_BYTES - 1, false, started - WRITE_BATCH_WINDOW));
+}
+
+#[tokio::test]
+async fn only_skip_sync_when_no_new_data_has_been_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let writer = DiskWriter::open(tmp.path().join("out.part"), Some(5), false, true).await.unwrap();
+    assert!(writer.file.lock().await.needs_sync);
+    writer.sync_barrier().await.unwrap();
+    assert!(!writer.file.lock().await.needs_sync);
+    writer.write_at(2, Bytes::from_static(b"abc")).await.unwrap();
+    assert!(writer.file.lock().await.needs_sync);
+    writer.sync_barrier().await.unwrap();
+    writer.check_existing(2, Bytes::from_static(b"abc")).await.unwrap();
+    assert!(!writer.file.lock().await.needs_sync);
+    writer.close().await.unwrap();
+}
+
+#[test]
 fn account_for_delayed_and_short_speed_samples() {
     assert_eq!(bytes_per_second(1500, Duration::from_millis(1500)), 1000);
     assert_eq!(bytes_per_second(500, Duration::from_millis(500)), 1000);
