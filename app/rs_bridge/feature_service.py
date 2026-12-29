@@ -147,13 +147,15 @@ class RsFeatureService:
 
     def pages(self) -> list:
         from app.rs_bridge.collection_page import RsCollectionPage
+        from app.rs_bridge.media_page import RsMediaPage
         from app.rs_bridge.tools_page import RsToolsPage
-        return [RsCollectionPage, RsToolsPage]
+        return [RsCollectionPage, RsMediaPage, RsToolsPage]
 
     def createPage(self, cls, parent=None):
         from app.rs_bridge.collection_page import RsCollectionPage
+        from app.rs_bridge.media_page import RsMediaPage
         from app.rs_bridge.tools_page import RsToolsPage
-        if cls is RsCollectionPage:
+        if cls in (RsCollectionPage, RsMediaPage):
             page = cls(self._ipc, self._coroutineRunner, self._categoryService, parent)
             self.uiClosing.connect(page._onShuttingDown, owner=page)
             return page
