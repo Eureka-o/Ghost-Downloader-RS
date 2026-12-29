@@ -228,6 +228,8 @@ pub enum IpcClientMsg {
         headers: Option<BTreeMap<String, String>>,
         #[serde(default)]
         category_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        torrent_files: Option<Vec<u32>>,
     },
     PinDraft{draft_id:DraftId,pinned:bool},
     DismissDraft {

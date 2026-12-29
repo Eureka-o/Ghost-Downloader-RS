@@ -208,6 +208,60 @@ async fn edited_url_rechecks_existing_bytes_even_if_two_servers_share_an_etag(){
 }
 
 #[tokio::test]
+async fn confirm_torrent_draft_preserves_global_options_and_checks_consent() {
+    for enabled in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("downloads");
+        let data = tmp.path().join("profile");
+        let store = Storage::open(data.clone()).unwrap();
+        let mut config = store.load_or_init_config().unwrap();
+        config.torrent_enabled = enabled;
+        config.torrent.sequential = true;
+        config.torrent.upload_bps = Some(128 * 1024);
+        store.save_config(&config).unwrap();
+        let (name, quit, worker) = start_test_daemon(data, dir.clone(), 1).await;
+        let mut pipe = connect(&name).await;
+
+        let url = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
+        assert!(matches!(
+            send(&mut pipe, 2, IpcClientMsg::OpenUrls { urls: vec![url] }).await,
+            IpcServerMsg::Ack
+        ));
+        let IpcServerMsg::State(state) = send(&mut pipe, 3, IpcClientMsg::GetState).await else {
+            panic!("missing state");
+        };
+        let draft = &state.drafts[0];
+        let reply = send(&mut pipe, 4, IpcClientMsg::ConfirmDraft {
+            draft_id: draft.draft_id.clone(),
+            filename: draft.suggested_name.clone(),
+            folder: dir,
+            workers: draft.workers,
+            auto_start: false,
+            conflict_policy: None,
+            headers: None,
+            category_id: None,
+            torrent_files: Some(vec![2]),
+        }).await;
+        if enabled {
+            assert!(matches!(reply, IpcServerMsg::Created { task_id, drafted: false, .. } if task_id == draft.task_id));
+            let record = store.load_and_recover_tasks().pop().unwrap();
+            let mut expected = config.torrent;
+            expected.files = vec![2];
+            assert_eq!(record.options.torrent, Some(expected));
+        } else {
+            assert!(matches!(reply, IpcServerMsg::Error(error) if error.code == "torrent_disabled"));
+            let IpcServerMsg::State(state) = send(&mut pipe, 5, IpcClientMsg::GetState).await else {
+                panic!("missing state");
+            };
+            assert_eq!(state.drafts[0].draft_id, draft.draft_id);
+            assert!(state.tasks.is_empty());
+        }
+        quit.cancel();
+        worker.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn category_tri_state_confirm_draft_and_set_category(){
     let tmp=tempfile::tempdir().unwrap();
     let dir=tmp.path().join("downloads");
@@ -269,7 +323,16 @@ async fn category_tri_state_confirm_draft_and_set_category(){
     let confirm=|draft_id:String,filename:&str,cat:Option<&str>|IpcClientMsg::ConfirmDraft{
         draft_id,filename:filename.into(),folder:dir.clone(),workers:1,auto_start:false,
         conflict_policy:Some(ConflictPolicy::Rename),headers:None,category_id:cat.map(str::to_string),
+        torrent_files:None,
     };
+    let mut wrong_protocol = confirm(d_audio.clone(), "track.mp3", Some("cat_audio"));
+    if let IpcClientMsg::ConfirmDraft { torrent_files, .. } = &mut wrong_protocol {
+        *torrent_files = Some(vec![1]);
+    }
+    assert!(matches!(
+        send(&mut pipe, 27, wrong_protocol).await,
+        IpcServerMsg::Error(error) if error.code == "invalid_torrent_selection"
+    ));
     assert!(matches!(send(&mut pipe,22,confirm(d_audio.clone(),"track.mp3",Some("cat_missing"))).await,IpcServerMsg::Error(e) if e.code=="invalid_category"));
     let IpcServerMsg::Created{task_id:t_audio,drafted:false,..}=send(&mut pipe,23,confirm(d_audio,"track.mp3",Some("cat_audio"))).await else{panic!()};
     let IpcServerMsg::Created{task_id:t_uncat,drafted:false,..}=send(&mut pipe,24,confirm(d_uncat,"song.mp3",Some(""))).await else{panic!()};

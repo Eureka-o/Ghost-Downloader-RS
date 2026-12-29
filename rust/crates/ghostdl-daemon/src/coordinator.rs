@@ -1921,6 +1921,7 @@ impl DaemonCoordinator {
                         conflict_policy,
                         headers,
                         category_id,
+                        torrent_files,
                     } => {
                         let msg = self.handle_confirm_draft(
                             &draft_id,
@@ -1931,6 +1932,7 @@ impl DaemonCoordinator {
                             conflict_policy,
                             headers,
                             category_id,
+                            torrent_files,
                         );
                         let _ = reply.send((self.cur_state_rev(), msg));
                     }
@@ -2231,6 +2233,7 @@ impl DaemonCoordinator {
         conflict_policy: Option<ConflictPolicy>,
         headers: Option<BTreeMap<String, String>>,
         category_id: Option<String>,
+        torrent_files: Option<Vec<u32>>,
     ) -> IpcServerMsg {
         let Some(draft) = self.drafts.get(draft_id).cloned() else {
             return IpcServerMsg::Error(TaskError::permanent(
@@ -2239,6 +2242,15 @@ impl DaemonCoordinator {
                 None,
             ));
         };
+
+        let torrent = transfers::implicit_torrent(&draft.url);
+        if torrent_files.as_ref().is_some_and(|files| !torrent || files.is_empty()) {
+            return IpcServerMsg::Error(TaskError::permanent(
+                "invalid_torrent_selection",
+                "请选择有效的种子文件。",
+                None,
+            ));
+        }
 
         let task_id = draft.task_id.clone();
         // Idempotent recovery if the task was already persisted before draft deletion.
@@ -2265,7 +2277,6 @@ impl DaemonCoordinator {
 
         let policy = conflict_policy.unwrap_or(self.config.conflict_policy);
         let eff_headers = headers.unwrap_or(draft.headers);
-        let torrent=transfers::implicit_torrent(&draft.url);
         if torrent&&!self.config.torrent_enabled{return IpcServerMsg::Error(transfers::bt_consent());}
         if torrent&&!eff_headers.is_empty(){return IpcServerMsg::Error(TaskError::permanent("invalid_torrent_headers","种子任务不支持自定义请求头。",None));}
         let (mut entry, _) = match self.build_new_task_entry(
@@ -2295,7 +2306,14 @@ impl DaemonCoordinator {
             };
         entry.record.options.category_id = resolved_category;
         entry.record.options.auto_directory = false;
-        if torrent{entry.record.provider=ProviderKind::Torrent;entry.record.options.torrent=Some(self.config.torrent.clone());}
+        if torrent {
+            let mut options = self.config.torrent.clone();
+            if let Some(files) = torrent_files {
+                options.files = files;
+            }
+            entry.record.provider = ProviderKind::Torrent;
+            entry.record.options.torrent = Some(options);
+        }
         // Commit the task durably BEFORE removing the draft from memory or disk.
         if let Err(e) = self.storage.save_task(&entry.record) {
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));

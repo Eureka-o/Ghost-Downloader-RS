@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from collections.abc import Callable
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -11,9 +12,19 @@ from app.config.cfg import saveLastOutputFolder
 from app.models.task import TaskError, TaskOptions, toTaskError
 from app.rs_bridge.ipc import IpcCommandError
 from app.rs_bridge.protocol import cmdDismissDraft
+from app.rs_bridge.sources import sourceKind
 from app.rs_bridge.task import RsTask
 from app.services.task_draft import DraftItem
 from app.signal import Signal
+
+
+def isAssociatedTorrent(task: RsTask) -> bool:
+    return bool(task.draftId and task.source == "cli" and sourceKind(task.url) == "torrent")
+
+
+@dataclass(kw_only=True)
+class AssociatedTorrentItem(DraftItem):
+    remoteTask: RsTask
 
 
 class RsTaskDraft:
@@ -64,7 +75,7 @@ class RsTaskDraft:
         return sum(1 for item in self._items if item.error is not None)
 
     def canConfirm(self) -> bool:
-        if self._confirming:
+        if self._confirming or self._isListingAssociatedTorrent():
             return False
         return any(item.parseId or item.task is not None for item in self._items)
 
@@ -72,10 +83,15 @@ class RsTaskDraft:
         return self._confirming
 
     def hasActiveDraftId(self, draftId: str) -> bool:
-        return any(
-            item.task is not None and getattr(item.task, "draftId", None) == draftId
-            for item in self._items
-        )
+        return any(self._draftId(item) == draftId for item in self._items)
+
+    def hasDraftForUrl(self, url: str) -> bool:
+        item = self.itemByUrl(url)
+        return item is not None and bool(self._draftId(item))
+
+    def _draftId(self, item: DraftItem) -> str | None:
+        task = item.remoteTask if isinstance(item, AssociatedTorrentItem) else item.task
+        return getattr(task, "draftId", None)
 
     def update(self, url: str, mutate: Callable[[RsTask], None]) -> None:
         item = self.itemByUrl(url)
@@ -90,7 +106,9 @@ class RsTaskDraft:
         if not applyChanges or not changed:
             return
         for item in self._items:
-            if item.task is not None:
+            if isinstance(item, AssociatedTorrentItem):
+                item.remoteTask.setOptions(changed)
+            elif item.task is not None:
                 item.task.setOptions(changed)
         self.itemsChanged.emit()
 
@@ -99,7 +117,9 @@ class RsTaskDraft:
         if item is None:
             return
         item.categoryOverride = categoryId
-        if item.task is not None:
+        if isinstance(item, AssociatedTorrentItem):
+            item.remoteTask.category = categoryId
+        elif item.task is not None:
             item.task.category = categoryId
         self.itemsChanged.emit()
 
@@ -108,6 +128,7 @@ class RsTaskDraft:
         urls = [u for u in urls if u not in seen and not seen.add(u)]
 
         previous = self._items
+        associated = {item.url: item for item in previous if isinstance(item, AssociatedTorrentItem)}
         previousUrls = [item.url for item in previous]
         nextItems: list[DraftItem] = []
         submitErrors: list[tuple[str, TaskError]] = []
@@ -118,10 +139,17 @@ class RsTaskDraft:
                 nextItems.extend(previous[oldStart:oldEnd])
                 continue
             for item in previous[oldStart:oldEnd]:
+                if isinstance(item, AssociatedTorrentItem) and item.url in seen:
+                    continue
                 if item.parseId:
                     self._coroutineRunner.cancel(item.parseId)
                     item.parseId = ""
+                if isinstance(item, AssociatedTorrentItem):
+                    self._dismiss(item)
             for url in urls[newStart:newEnd]:
+                if url in associated:
+                    nextItems.append(associated[url])
+                    continue
                 item = DraftItem(url=url)
                 self._submit(item)
                 if item.error is not None:
@@ -153,16 +181,24 @@ class RsTaskDraft:
 
     def _submit(self, item: DraftItem) -> None:
         item.error = None
+        if isinstance(item, AssociatedTorrentItem) and item.task is not None:
+            return
+        work = None
         try:
+            if isinstance(item, AssociatedTorrentItem):
+                options = TaskOptions(url=item.url, outputFolder=item.remoteTask.outputFolder, headers={})
+            else:
+                options = TaskOptions.fromOptions({**self._baseOptions, "url": item.url})
+            work = self._featureService.parse(options)
             item.parseId = self._coroutineRunner.submit(
-                self._featureService.parse(
-                    TaskOptions.fromOptions({**self._baseOptions, "url": item.url})
-                ),
+                work,
                 done=self._onParsed,
                 failed=self._onParseFailed,
                 item=item,
             )
         except Exception as e:
+            if work is not None:
+                work.close()
             logger.opt(exception=e).error("提交解析请求失败 {}", item.url)
             item.error = toTaskError(e)
 
@@ -176,6 +212,24 @@ class RsTaskDraft:
         for task in tasks:
             url = task.url
             item = byUrl.get(url)
+            if isinstance(item, AssociatedTorrentItem):
+                continue
+            if isAssociatedTorrent(task):
+                remoteItem = AssociatedTorrentItem(url=url, remoteTask=task)
+                if item is None:
+                    self._items.append(remoteItem)
+                else:
+                    if item.parseId:
+                        self._coroutineRunner.cancel(item.parseId)
+                        item.parseId = ""
+                    self._items[self._items.index(item)] = remoteItem
+                byUrl[url] = remoteItem
+                self._submit(remoteItem)
+                if remoteItem.error is not None:
+                    self.parseFailed.emit(url, remoteItem.error)
+                elif item is None:
+                    newUrls.append(url)
+                continue
             if item is not None:
                 if item.parseId:
                     self._coroutineRunner.cancel(item.parseId)
@@ -197,7 +251,7 @@ class RsTaskDraft:
         return newUrls
 
     def confirm(self, autoStart: bool = True) -> None:
-        if self._confirming:
+        if self._confirming or self._isListingAssociatedTorrent():
             return
         ready: list[tuple[DraftItem, RsTask]] = []
         waitingParse = False
@@ -239,9 +293,12 @@ class RsTaskDraft:
             return
 
         def onDone(f: concurrent.futures.Future[Any]) -> None:
-            exc = f.exception()
-            res = None if exc is not None else f.result()
-            self._coroutineRunner.post(self._onConfirmResult, key, res, exc)
+            try:
+                res = f.result()
+            except Exception as exc:
+                self._coroutineRunner.post(self._onConfirmResult, key, None, exc)
+            else:
+                self._coroutineRunner.post(self._onConfirmResult, key, res, None)
 
         future.add_done_callback(onDone)
 
@@ -250,6 +307,8 @@ class RsTaskDraft:
         if entry is None:
             return
         item, task = entry
+        if exc is None and isinstance(item, AssociatedTorrentItem) and (result or {}).get("type") != "Created":
+            exc = TaskError("{detail}", detail="后端未确认种子草稿已创建")
         if exc is None and ((result or {}).get("data") or {}).get("drafted"):
             # The daemon routes a replacement draft when the save name needs confirmation.
             self._confirmHadFailure = True
@@ -284,10 +343,8 @@ class RsTaskDraft:
             if item.parseId:
                 self._coroutineRunner.cancel(item.parseId)
                 item.parseId = ""
-            draftId = getattr(item.task, "draftId", None) if item.task is not None else None
-            if dismissRemote and draftId and self._ipc is not None:
-                cmd, data = cmdDismissDraft(draftId)
-                self._ipc.request(cmd, data)
+            if dismissRemote:
+                self._dismiss(item)
         self._items.clear()
         self._pendingConfirmations.clear()
         if self._confirming:
@@ -295,6 +352,12 @@ class RsTaskDraft:
             self.confirmingChanged.emit(False)
         self.itemsCleared.emit()
         self.parsingBusyChanged.emit(self._isParsing())
+
+    def _dismiss(self, item: DraftItem) -> None:
+        draftId = self._draftId(item)
+        if draftId and self._ipc is not None:
+            cmd, data = cmdDismissDraft(draftId)
+            self._ipc.request(cmd, data)
 
     def _buildOptions(self, item: DraftItem) -> dict[str, Any]:
         options = self._baseOptions.copy()
@@ -305,10 +368,25 @@ class RsTaskDraft:
     def _isParsing(self) -> bool:
         return any(item.parseId for item in self._items)
 
+    def _isListingAssociatedTorrent(self) -> bool:
+        return any(isinstance(item, AssociatedTorrentItem) and item.parseId for item in self._items)
+
     def _onParsed(self, task: RsTask, item: DraftItem) -> None:
         # Ignore stale probe replies for removed or replaced items.
-        if item not in self._items or not item.parseId:
+        if self.itemByUrl(item.url) is not item or not item.parseId:
             return
+        if isinstance(item, AssociatedTorrentItem):
+            if not task.files:
+                self._onParseFailed(TaskError("{detail}", detail="种子未返回文件列表"), item)
+                return
+            remote = item.remoteTask
+            remote.provider = task.provider
+            remote.packId = task.packId
+            remote.files = task.files
+            remote.fileSize = task.fileSize
+            remote.isOutputFolder = task.isOutputFolder
+            remote.torrentOptions = task.torrentOptions
+            task = remote
         item.parseId = ""
 
         if item.confirmedOptions is not None:
@@ -319,14 +397,15 @@ class RsTaskDraft:
             self._submitConfirmation(item, task, autoStart)
             return
 
-        task.setOptions(self._buildOptions(item))
+        if not isinstance(item, AssociatedTorrentItem):
+            task.setOptions(self._buildOptions(item))
         item.task = task  # type: ignore[assignment]
         self.parseSucceeded.emit(item.url, task)
         self.parsingBusyChanged.emit(self._isParsing())
         self.itemsChanged.emit()
 
     def _onParseFailed(self, error: BaseException, item: DraftItem) -> None:
-        if item not in self._items or not item.parseId:
+        if self.itemByUrl(item.url) is not item or not item.parseId:
             return
         item.parseId = ""
         taskErr = toTaskError(error)

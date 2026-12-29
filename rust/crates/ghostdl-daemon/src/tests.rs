@@ -1924,6 +1924,7 @@ async fn failed_confirm_draft_preserves_draft_on_disk() {
             conflict_policy: Some(ConflictPolicy::Skip),
             headers: None,
             category_id: None,
+            torrent_files: None,
         },
     )
     .await;
@@ -1947,6 +1948,7 @@ async fn failed_confirm_draft_preserves_draft_on_disk() {
             conflict_policy: Some(ConflictPolicy::Rename),
             headers: Some(hdrs.clone()),
             category_id: None,
+            torrent_files: None,
         },
     )
     .await;

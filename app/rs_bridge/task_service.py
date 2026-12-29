@@ -245,6 +245,11 @@ class RsTaskService:
         headers = dict(task.headers or {}) if useHeaders else {}
         draftId = getattr(task, "draftId", None)
         if draftId:
+            torrentFiles = None
+            if kind == "torrent":
+                torrentFiles = [file.index for file in task.files or [] if file.selected]
+                if not torrentFiles:
+                    raise TaskError("{detail}", detail="请至少选择一个种子文件")
             cmd, data = cmdConfirmDraft(
                 draftId=draftId,
                 filename=task.name,
@@ -254,6 +259,7 @@ class RsTaskService:
                 conflictPolicy=policy,
                 headers=headers,
                 categoryId=wireCategoryId,
+                torrentFiles=torrentFiles,
             )
         else:
             spec = {

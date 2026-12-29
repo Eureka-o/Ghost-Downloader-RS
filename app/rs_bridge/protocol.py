@@ -271,6 +271,7 @@ def cmdConfirmDraft(
     conflictPolicy: str | None = None,
     headers: dict[str, str] | None = None,
     categoryId: str | None = None,
+    torrentFiles: list[int] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     payload: dict[str, Any] = {
         "draftId": draftId,
@@ -283,6 +284,8 @@ def cmdConfirmDraft(
     }
     if categoryId is not None:
         payload["categoryId"] = categoryId
+    if torrentFiles is not None:
+        payload["torrentFiles"] = list(torrentFiles)
     return ("ConfirmDraft", payload)
 
 

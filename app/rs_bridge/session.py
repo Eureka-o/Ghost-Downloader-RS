@@ -23,7 +23,7 @@ from app.rs_bridge.speed_meter import RsSpeedMeter
 from app.rs_bridge.stubs import RsAria2Stub
 from app.rs_bridge.category_service import RsCategoryService
 from app.rs_bridge.task import RsTask
-from app.rs_bridge.task_draft import RsTaskDraft
+from app.rs_bridge.task_draft import RsTaskDraft, isAssociatedTorrent
 from app.rs_bridge.task_service import RsTaskService
 
 
@@ -199,6 +199,8 @@ class RsAppSession(QObject):
     # ── Route Handling ───────────────────────────────────────────────────
 
     def handleRoute(self, route: dict[str, Any], *, routeId: int | None = None) -> None:
+        if self._exiting:
+            return
         kind = str(route.get("kind") or "main")
         targetId = route.get("id")
         if kind == "main":
@@ -210,7 +212,9 @@ class RsAppSession(QObject):
             win = self._showMainWindow(activate=True)
             win.addUrls([])
         elif kind == "draft" and targetId:
-            self._presentBrowserDraft(str(targetId))
+            if self._presentDraft(str(targetId)):
+                # Keep the route recoverable until ConfirmDraft or DismissDraft removes it.
+                return
         elif kind == "clipboard":
             self._useClipboardLink()
         elif kind == "pair" and targetId:
@@ -267,37 +271,40 @@ class RsAppSession(QObject):
         self._standaloneDraftDialog = dialog
         return dialog
 
-    def _presentBrowserDraft(self, draftId: str) -> None:
+    def _presentDraft(self, draftId: str) -> bool:
         rawDraft = self._browserService.draftById(draftId)
         if rawDraft is None:
             logger.debug("Draft {} not found in current state", draftId)
-            return
+            return False
         task = RsTask.fromDraft(rawDraft)
+        keepPending = isAssociatedTorrent(task)
 
-        # If main window is already visible, attach draft there without stealing focus.
-        if self._window is not None and self._window.isVisible():
+        # Association drafts use the standalone dialog so duplicate URLs can queue during metadata lookup.
+        if not keepPending and self._window is not None and self._window.isVisible():
             self._window.addTasks([task], activate=False)
-            return
+            return False
 
         dialog = self._ensureStandaloneDraftDialog()
         if self._standaloneDraft.hasActiveDraftId(draftId):
-            return
+            return keepPending
         # Serialize drafts that share the same URL because draft items are keyed by URL.
-        existing = self._standaloneDraft.taskByUrl(task.url)
-        if existing is not None and existing.draftId:
+        if self._standaloneDraft.hasDraftForUrl(task.url):
             if draftId not in self._queuedDraftIds:
                 self._queuedDraftIds.append(draftId)
-            return
+            return keepPending
         dialog.addParsedTasks([task])
         dialog.showStandalone(activate=False)
+        return keepPending
 
     def _onStandaloneDraftClosed(self) -> None:
+        if self._exiting:
+            return
         if self._standaloneDraftDialog is not None and self._standaloneDraftDialog.isActive:
             return
         while self._queuedDraftIds:
             nextId = self._queuedDraftIds.popleft()
             if self._browserService.draftById(nextId) is not None:
-                self._presentBrowserDraft(nextId)
+                self._presentDraft(nextId)
                 return
         self._maybeAutoExitTempUi()
 
@@ -409,6 +416,8 @@ class RsAppSession(QObject):
         self._shutdownLocalAndQuit()
 
     def _shutdownLocalAndQuit(self) -> None:
+        if self._standaloneDraft is not None:
+            self._standaloneDraft.clear(dismissRemote=False)
         if self._standaloneDraftDialog is not None:
             self._standaloneDraftDialog.deleteLater()
             self._standaloneDraftDialog = None
