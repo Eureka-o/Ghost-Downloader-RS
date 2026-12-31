@@ -2651,6 +2651,232 @@ async fn app_state_idle_secs_tracks_idle_state_with_ws_session_connected() {
     daemon.await.unwrap().unwrap();
 }
 
+async fn connect_launcher(pipe: &str) -> NamedPipeClient {
+    let mut cli = ipc_connect(pipe).await;
+    ipc_send(
+        &mut cli,
+        1,
+        IpcClientMsg::Hello {
+            client_id: "cli".into(),
+            role: ClientRole::Launcher,
+        },
+    )
+    .await;
+    assert!(matches!(
+        ipc_recv_reply(&mut cli, 1).await.message,
+        IpcServerMsg::HelloAck { .. }
+    ));
+    cli
+}
+
+#[tokio::test]
+async fn release_idle_respects_auto_exit_flag_and_exits_promptly_when_enabled() {
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pipe, _shut, daemon) = start_desktop_test_daemon(
+            tmp.path().join("data"),
+            tmp.path().join("dl"),
+            Some(Duration::from_secs(30)),
+            |cfg| cfg.auto_exit_idle = true,
+        )
+        .await;
+        let mut cli = connect_launcher(&pipe).await;
+        ipc_send(&mut cli, 2, IpcClientMsg::ReleaseIdle).await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 2).await.message, IpcServerMsg::Ack));
+        drop(cli);
+        tokio::time::timeout(Duration::from_secs(2), daemon)
+            .await
+            .expect("daemon did not exit promptly after ReleaseIdle")
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pipe, shut, daemon) = start_desktop_test_daemon(
+            tmp.path().join("data"),
+            tmp.path().join("dl"),
+            Some(Duration::from_millis(80)),
+            |cfg| cfg.auto_exit_idle = false,
+        )
+        .await;
+        let mut cli = connect_launcher(&pipe).await;
+        ipc_send(&mut cli, 2, IpcClientMsg::ReleaseIdle).await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 2).await.message, IpcServerMsg::Ack));
+        drop(cli);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(!daemon.is_finished(), "ReleaseIdle must not stop daemon when auto_exit_idle=false");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn release_idle_waits_for_other_clients_ui_and_tasks_and_clears_on_new_work() {
+    // Active second CLI and UI connection both defer immediate exit; UI resets the flag.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pipe, shut, daemon) = start_desktop_test_daemon(
+            tmp.path().join("data"),
+            tmp.path().join("dl"),
+            Some(Duration::from_secs(30)),
+            |cfg| cfg.auto_exit_idle = true,
+        )
+        .await;
+        let mut cli1 = connect_launcher(&pipe).await;
+        let cli2 = connect_launcher(&pipe).await;
+        ipc_send(&mut cli1, 2, IpcClientMsg::ReleaseIdle).await;
+        assert!(matches!(ipc_recv_reply(&mut cli1, 2).await.message, IpcServerMsg::Ack));
+        drop(cli1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!daemon.is_finished(), "second CLI kept daemon alive");
+
+        let mut ui = ipc_connect(&pipe).await;
+        ipc_send(&mut ui, 1, IpcClientMsg::Hello {
+            client_id: "ui".into(),
+            role: ClientRole::Ui,
+        }).await;
+        assert!(matches!(ipc_recv_reply(&mut ui, 1).await.message, IpcServerMsg::HelloAck { .. }));
+        drop(cli2);
+        drop(ui);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!daemon.is_finished(), "UI connect must clear immediate_idle_exit");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+
+    // Active transfer delays immediate exit until completion; creating a new task clears it.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let (pipe, _shut, daemon) = start_desktop_test_daemon(
+            tmp.path().join("data"),
+            dl_dir.clone(),
+            Some(Duration::from_secs(30)),
+            |cfg| {
+                cfg.auto_exit_idle = true;
+                cfg.initial_workers = 1;
+            },
+        )
+        .await;
+        let payload = Arc::new(make_payload(256 * 1024));
+        let throttle = Arc::new(AtomicBool::new(true));
+        let (addr, http_cancel) = start_mock_http_server(
+            payload,
+            false,
+            Some(Duration::from_millis(100)),
+            throttle.clone(),
+        )
+        .await;
+        let mut cli = connect_launcher(&pipe).await;
+        ipc_send(
+            &mut cli,
+            2,
+            IpcClientMsg::CreateTask(CreateTaskSpec {
+                url: format!("http://{addr}/job.bin"),
+                filename: Some("job.bin".into()),
+                folder: Some(dl_dir),
+                headers: BTreeMap::new(),
+                workers: Some(1),
+                conflict_policy: Some(ConflictPolicy::Overwrite),
+                draft_id: None,
+                auto_start: true,
+            }),
+        )
+        .await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 2).await.message, IpcServerMsg::Created { drafted: false, .. }));
+        ipc_send(&mut cli, 3, IpcClientMsg::ReleaseIdle).await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 3).await.message, IpcServerMsg::Ack));
+        drop(cli);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!daemon.is_finished(), "ReleaseIdle must not interrupt an active transfer");
+        throttle.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), daemon)
+            .await
+            .expect("daemon did not exit promptly after task completed")
+            .unwrap()
+            .unwrap();
+        http_cancel.cancel();
+    }
+
+    // Creating a new task after ReleaseIdle clears immediate_idle_exit.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let (pipe, shut, daemon) = start_desktop_test_daemon(
+            tmp.path().join("data"),
+            dl_dir.clone(),
+            Some(Duration::from_secs(30)),
+            |cfg| cfg.auto_exit_idle = true,
+        )
+        .await;
+        let mut cli = connect_launcher(&pipe).await;
+        ipc_send(&mut cli, 2, IpcClientMsg::ReleaseIdle).await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 2).await.message, IpcServerMsg::Ack));
+        ipc_send(
+            &mut cli,
+            3,
+            IpcClientMsg::CreateTask(CreateTaskSpec {
+                url: "http://127.0.0.1:1/paused.bin".into(),
+                filename: Some("paused.bin".into()),
+                folder: Some(dl_dir),
+                headers: BTreeMap::new(),
+                workers: Some(1),
+                conflict_policy: Some(ConflictPolicy::Overwrite),
+                draft_id: None,
+                auto_start: false,
+            }),
+        )
+        .await;
+        assert!(matches!(ipc_recv_reply(&mut cli, 3).await.message, IpcServerMsg::Created { drafted: false, .. }));
+        drop(cli);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!daemon.is_finished(), "new task must clear immediate_idle_exit");
+        shut.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn agent_instance_daemon_exits_on_release_idle_even_if_config_disables_auto_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("instance-data");
+    let storage = Storage::open(data_dir.clone()).unwrap();
+    let mut cfg = storage.load_or_init_config().unwrap();
+    cfg.auto_exit_idle = false;
+    cfg.download_folder = tmp.path().join("dl");
+    storage.save_config(&cfg).unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\GhostDownloaderRS.Test.{}", win32::generate_id("inst"));
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(run_daemon(CoordinatorOptions {
+        data_dir,
+        pipe_name: pipe_name.clone(),
+        enable_ui_launch: false,
+        enable_autostart_sync: false,
+        agent_mode: true,
+        auto_exit_override: Some(true),
+        idle_exit_override: Some(Duration::from_secs(30)),
+        ws_port_override: Some(0),
+        startup_route: None,
+        startup_urls: Vec::new(),
+        tray_rx: None,
+        tray_handle: None,
+        shutdown_token: shutdown.clone(),
+    }));
+
+    let mut cli = connect_launcher(&pipe_name).await;
+    ipc_send(&mut cli, 2, IpcClientMsg::ReleaseIdle).await;
+    assert!(matches!(ipc_recv_reply(&mut cli, 2).await.message, IpcServerMsg::Ack));
+    drop(cli);
+    tokio::time::timeout(Duration::from_secs(2), daemon)
+        .await
+        .expect("agent instance daemon did not exit promptly after ReleaseIdle")
+        .unwrap()
+        .unwrap();
+}
+
 include!("browser_regression_tests.rs");
 
 #[path = "direct_write_tests.rs"]

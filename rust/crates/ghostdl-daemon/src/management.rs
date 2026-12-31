@@ -76,7 +76,7 @@ impl DaemonCoordinator{
 
     /// One bounded message keeps large selections from filling the pipe or
     /// starting the next waiting task midway through a batch of pauses.
-    pub(super) fn batch_action(&mut self,ids:Vec<String>,action:TaskAction,conn_id:u64)->IpcServerMsg{
+    pub(super) fn batch_action(&mut self,ids:Vec<String>,action:TaskAction)->IpcServerMsg{
         if ids.is_empty()||ids.len()>10000||matches!(action,TaskAction::OpenFile|TaskAction::OpenFolder){
             return invalid("请选择 1 至 10000 个任务。")
         }
@@ -86,19 +86,9 @@ impl DaemonCoordinator{
             return invalid("有任务已移除或仍在等待浏览器交接，请刷新后再试。")
         }
         self.batching=true;
-        let mut resumed = 0;
         let result = jobs.iter().try_for_each(|id| {
-            let was_stopped = action == TaskAction::Resume && self.agent_lifetimes.is_some()
-                && matches!(self.tasks[*id].record.status, TaskStatus::Paused | TaskStatus::Failed);
-            self.execute_task_action(id, action.into(), false)?;
-            if was_stopped && self.tasks[*id].record.status == TaskStatus::Waiting {
-                resumed += 1;
-            }
-            Ok::<_, String>(())
+            self.execute_task_action(id, action.into(), false)
         });
-        if resumed > 0 && let Some(agent) = &mut self.agent_lifetimes {
-            agent.accept(conn_id, resumed, Instant::now());
-        }
         self.batching=false;
         self.persist_waiting_order();
         self.schedule_tasks();

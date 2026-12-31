@@ -5,6 +5,7 @@ mod commands;
 mod mcp;
 mod parse;
 
+use ghostdl_core::ipc::IpcClientMsg;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
@@ -58,7 +59,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         attach_parent_if_needed();
         return Some(mcp::run());
     }
-    let output = run_once(args, false)?;
+    let output = run_once(args)?;
     attach_parent_if_needed();
     let mut stdout = io::stdout().lock();
     if stdout
@@ -71,10 +72,9 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     Some(output.code)
 }
 
-fn run_once(args: &[String], force_agent: bool) -> Option<Output> {
+fn run_once(args: &[String]) -> Option<Output> {
     let parsed = parse::parse(args)?.and_then(|invocation| match invocation {
         parse::Invocation::Request(mut request) => {
-            request.endpoint.force_agent = force_agent;
             commands::validate_request(&request)?;
             request.read_login()?;
             Ok(parse::Invocation::Request(request))
@@ -90,19 +90,23 @@ fn run_once(args: &[String], force_agent: bool) -> Option<Output> {
                 .map_err(|_| CliError::new("runtime", "Could not initialize the CLI."))
                 .and_then(|runtime| {
                     runtime.block_on(async {
-                        match client::Client::connect(&request.endpoint, request.verb).await? {
-                            client::Connection::Status(status) => {
-                                let agent = request.endpoint.forces_agent()
-                                    || crate::agent::use_agent(Some(status.host_detected));
-                                let mut result = json!(status);
-                                result["defaultMode"] = json!(if agent { "agent" } else { "desktop" });
-                                if let Some(instance) = &request.endpoint.instance {
-                                    result["instance"] = json!(instance);
-                                }
-                                Ok(Output::result(result, 0))
+                        let no_start = request.endpoint.no_start || request.verb.is_agent_control();
+                        let mut client = match client::Client::connect(&request.endpoint, no_start).await {
+                            Ok(client) => client,
+                            Err(err) if request.verb.is_agent_control() && err.code == "daemon_unavailable" => {
+                                return Ok(commands::status_output(&request.endpoint, None, false));
                             }
-                            client::Connection::Service(mut client) => commands::execute(&mut client, request).await,
+                            Err(err) => return Err(err),
+                        };
+                        if request.verb.is_agent_control() {
+                            return commands::agent_control(&mut client, &request).await;
                         }
+                        let exit_on_idle = request.endpoint.exit_on_idle;
+                        let result = commands::execute(&mut client, request).await;
+                        if exit_on_idle {
+                            let _ = client.request(IpcClientMsg::ReleaseIdle).await;
+                        }
+                        result
                     })
                 });
             result.unwrap_or_else(Output::error)

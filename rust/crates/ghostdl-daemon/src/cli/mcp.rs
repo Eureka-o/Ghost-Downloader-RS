@@ -23,7 +23,7 @@ const TOOLS: [(&str, &str, &str, &[&str]); 6] = [
     (
         "ghost_probe",
         "probe",
-        "Inspect one HTTP(S) URL using an already running Agent. For mainland China mirrors, use no_proxy=true.",
+        "Inspect one HTTP(S) URL using an already running backend. For mainland China mirrors, use no_proxy=true.",
         &["url", "no_proxy", "instance"],
     ),
     (
@@ -41,13 +41,13 @@ const TOOLS: [(&str, &str, &str, &[&str]); 6] = [
     (
         "ghost_agent_status",
         "agent-status",
-        "Read Agent status without starting the backend.",
+        "Read backend status and idle exit countdown without starting the backend.",
         &["instance"],
     ),
     (
         "ghost_agent_release",
         "agent-release",
-        "Release this client's Agent hold without starting the backend or stopping active tasks.",
+        "Request immediate idle exit once work finishes, without starting the backend or stopping active tasks (respects desktop autoExitIdle).",
         &["instance"],
     ),
 ];
@@ -183,9 +183,6 @@ fn build_args(
     }
     if verb == "add" {
         args.push("--conflict=keep".into());
-        if !arguments.contains_key("keepalive") {
-            args.push("--agent-keepalive=auto".into());
-        }
     } else {
         args.push("--no-start".into());
     }
@@ -232,7 +229,7 @@ fn call_tool(params: &Value, structured: bool) -> Result<Value, &'static str> {
         Ok(args) => args,
         Err(message) => return Ok(tool_error("usage", &message, structured)),
     };
-    if let Some(output) = super::run_once(&args, true) {
+    if let Some(output) = super::run_once(&args) {
         if let Ok(payload) = serde_json::from_slice::<Value>(&output.bytes) {
             if payload.is_object() {
                 let is_error = output.code != 0 || payload.get("error").is_some();

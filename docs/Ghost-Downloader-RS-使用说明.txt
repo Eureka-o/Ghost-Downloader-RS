@@ -15,7 +15,7 @@ Windows x64 · 支持 Windows 10 或 11
 • 在“设置 → 应用 → 后台自动退出”中可开关此功能并设置 1 到 3600 秒。升级保留旧设置。若“关闭主窗口时”选的是“退出程序”，关闭窗口会立即退出。如需继续下载，请选择“继续在后台运行”。
 • 可在“设置 → 个性化 → 显示系统托盘图标”中隐藏或恢复系统托盘图标。隐藏后再次启动主程序即可打开界面。
 • 排队中、待确认的草稿、扩展配对、命令行连接、剪贴板监听和运行中的 RPC 服务会保留后台。空闲浏览器扩展连接不会阻止退出。关闭扩展唤醒后，可能需要从开始菜单重新启动程序。
-• 桌面后台完全退出后，可用 --auto-exit 或 --no-auto-exit 临时覆盖开关，--idle-exit-secs 30 可将本次启动的等待时间设为 30 秒。桌面设置不会修改 Agent 独立队列的保留策略。
+• 桌面后台完全退出后，可用 --auto-exit 或 --no-auto-exit 临时覆盖开关，--idle-exit-secs 30 可将本次启动的等待时间设为 30 秒。
 
 浏览器扩展与设置
 
@@ -41,12 +41,11 @@ Windows x64 · 支持 Windows 10 或 11
 
 命令行下载
 
-• 在安装目录中打开 PowerShell 7。运行 .\Ghost-Downloader-RS.exe help 可查看命令。脚本或 Agent 下载普通 HTTP/HTTPS 文件时，可按以下步骤操作。
-• Agent 需要主动调用本程序。默认会沿调用链识别 codex.exe、codex-app-server.exe、claude.exe、gemini.exe、agy.exe 和 opencode.exe，可经过 PowerShell、cmd 或 Python 等常用脚本进程。仅打开普通终端不会被当作 Agent。
-• Agent 共用独立的无窗口后台，任务和配置保存在 %LOCALAPPDATA%\GhostDownloaderRS\Agent。此进程不显示托盘，也不开启浏览器扩展或 RPC 监听。
-• 添加、等待和查询同一任务时，请使用相同模式。对于无法自动识别的宿主，可在调用脚本中设 $env:GHOSTDL_MODE = "agent"。设为 "desktop" 可访问桌面队列，移除此环境变量恢复自动识别。显式指定 --pipe 或 --data-dir 时以指定目标为准。默认的 rpc-status 仍查询桌面服务。
-• 提交任务时用 add，指定 --folder 保存目录和 --conflict keep。后台未启动时程序会尝试自动启动。附加 --no-start 后只连接已有后台。--data-dir 指的是后台数据目录。
-• 保存 add 返回的 result 中的 taskId，再用 wait 任务编号 --timeout 600 等待。退出码为 0 且状态为 completed 后，使用返回的 outputFolder 和 name 组合实际路径。重名时会保留原文件，新文件名可能改变。
+• 在安装目录中打开 PowerShell 7。运行 .\Ghost-Downloader-RS.exe help 可查看命令。
+• 默认情况下，所有 CLI 和 MCP 命令都直接复用已在运行的桌面后台（界面打开、托盘驻留或空闲倒计时期间均不额外启动第二个进程），共享同一任务队列和配置。
+• 桌面后台未运行时，agent-status、agent-release、--no-start、help 和 version 不会启动后台。其他命令在不加 --no-start 时会静默启动桌面后台（--silent）。显式指定 --pipe 或 --data-dir 时以指定目标为准。
+• 并行下载优先共用默认队列。确需独立无头进程、配置和队列时，每次 CLI 调用均加 --instance build1（数据目录为 %LOCALAPPDATA%\GhostDownloaderRS\Agent\instances\profile-build1），不开启托盘、浏览器扩展或 RPC 监听。
+• 提交任务用 add，指定 --folder 保存目录和 --conflict keep。保存 add 返回的 result 中的 taskId，再用 wait 任务编号 --timeout 600 等待。退出码为 0 且状态为 completed 后，使用返回的 outputFolder 和 name 组合实际路径。重名时会保留原文件，新文件名可能改变。
 • 收到 waitTimeout 时，下载仍可能进行。可用 task 任务编号查询，或对同一编号再次 wait。批量提交返回非零退出码时，按 inputIndex 逐项核对结果，避免重新提交已获得编号的任务。
 • 后台已经退出时，去掉 --no-start 再用原任务编号查询。程序会启动相应的后台并加载已有任务记录。
 
@@ -65,22 +64,18 @@ Get-Item -LiteralPath $file -ErrorAction Stop
 
 • 在客户端添加 stdio 服务 ghost-downloader。命令使用安装目录中 Ghost-Downloader-RS.exe 的完整路径，参数单独填 mcp。无需添加开机启动项。使用 Magpie 时，按前文取得 $exe，根据需要选择客户端，执行以下命令即可。
 magpie library mcp add ghost-downloader "$exe" mcp 'agents=codex,opencode,dsh,gemini,antigravity' idle=90 call-timeout=120 --local
-• 新会话调用 ghost_agent_status 检查连接。列出工具和查看状态不会启动下载后台。首次 ghost_add 按需启动后台，后续下载共用队列。关闭标准输入时 MCP 退出，已提交的下载继续。
+• 新会话调用 ghost_agent_status 检查连接。列出工具和查看状态不会启动下载后台。首次 ghost_add 复用运行中的桌面后台，未运行时按需静默启动。关闭标准输入时 MCP 退出，已提交的下载继续。
 • ghost_add 传 url、绝对目录 folder，按需传 name。保存 result[0].taskId，作为 task_id 传给 ghost_wait。默认等待 20 秒，超时后继续等待同一任务。检查 isError、完成状态和实际文件。最后一次等待可传 keepalive="exit"。
-• ghost_task 可查已有任务，ghost_probe 可在后台运行时探测链接，ghost_agent_release 可释放保留请求。空闲退出后，可在同一 Agent 队列用 CLI 的 task ID 读取已保存记录。
+• ghost_task 可查已有任务，ghost_probe 可在后台运行时探测链接，ghost_agent_release 可在空闲时请求提前退出。空闲退出后，可在同一队列去掉 --no-start 用 CLI 的 task ID 读取已保存记录。
 • 新配置默认跟随系统代理。国内镜像可传 no_proxy=true，或给 CLI 的 add 和 probe 加 --no-proxy。显式指定系统代理用 --proxy system。仅影响本次探测或任务及后续重试、断点续传。带凭据和签名的链接使用原站。
 • 并行下载优先共用默认队列。需要独立进程、配置和队列时，每次 CLI 调用均加 --instance build1，MCP 每次传 instance="build1"。不同名称可同时运行。名称限 1～32 个英文字母、数字、下划线或连字符，以字母或数字开头，不区分大小写。
 
-Agent 如何选择后台保留时间
+空闲回收与状态查询
 
-• 调用前先运行 & $exe agent-status | ConvertFrom-Json，检查 result.defaultMode。若为 agent，可直接使用 add 和 wait。若为 desktop，自动化脚本可先在自身进程中设置 $env:GHOSTDL_MODE = "agent"，后续查询也使用同一环境。
-• 默认用 auto。每次成功添加或恢复任务时，程序统计当前调用方在近 60 秒内接受的任务数。1 个保留 15 秒，2 到 4 个保留 120 秒，5 个及以上保留 300 秒。后台空闲后才开始计时。普通查询和等待不会延长倒计时。
-• 已知这是最后一次下载时，运行 & $exe wait $taskId --timeout 600 --agent-keepalive exit。已提交的下载会继续，即使等待超时也不会被取消。已经完成的会话也可直接运行 & $exe agent-release。
-• 预计稍后还要下载时，给 add 或 wait 加 --agent-keepalive 90，表示空闲后保留 90 秒。允许 1 到 3600 秒。若需要跟随宿主运行，可用 --agent-keepalive session。宿主退出后，待下载全部收尾再空闲 60 秒后退出。未识别到宿主时，session 按空闲 60 秒处理。
-• 可在脚本内设置 $env:GHOSTDL_AGENT_KEEPALIVE = "auto" 为 add 和 start 指定策略。命令中的 --agent-keepalive 优先。策略只在当前后台生效，到期、被更改或主动释放后结束。仅 Agent 队列支持这些选项。
-• 同一宿主中的多个对话可分别设 $env:GHOSTDL_AGENT_SESSION，使用 1 到 64 个英文字母、数字、点、下划线或连字符。未设置时会自动采用有效的 CODEX_THREAD_ID。跨终端调用的脚本可使用相同会话名。不同会话只分开管理保留时间，仍共用 Agent 下载队列。
-• 在 agent-status 的结果中，running 表示 Agent 后台是否运行，busy 表示是否有工作尚未收尾，hostDetected 表示是否识别到宿主，policy 和 idleSeconds 是本会话的策略与空闲秒数，otherHolds 表示其他保留请求数。remainingSeconds 是整个后台的剩余空闲秒数，有任务或跟随宿主时为 null。
-• agent-status 和 agent-release 均不会启动后台。释放只影响当前会话。全部下载、校验和客户端请求结束，且没有其他会话要求保留时，Agent 后台才会退出。桌面后台独立运行。
+• 后台回收统一复用内置的“后台自动退出”机制（默认空闲 15 秒后退出，可在桌面设置中开关和调整秒数）。独立 --instance 进程始终开启空闲自动退出。
+• 运行 & $exe agent-status | ConvertFrom-Json 可在不启动后台的情况下查看状态：mode 为 desktop 或 instance，running 表示是否运行，busy 表示是否有界面、任务、草稿、RPC 或剪贴板监听等活动，autoExitIdle 和 idleSeconds 为自动退出开关与等待秒数，remainingSeconds 为剩余空闲秒数（忙或关闭自动退出时为 null）。
+• 已知这是最后一次下载时，可传 --agent-keepalive exit（或在 MCP 传 keepalive="exit"），也可单独运行 & $exe agent-release。两者都不会中断进行中的下载或已打开的界面；开启了自动退出（或独立 --instance 进程）且任务、界面、其他命令行连接全部结束后，后台会立即退出。桌面用户关闭了“后台自动退出”时，桌面后台会保持运行。
+• 为兼容现有脚本，--agent-keepalive 仍接受 auto、session、1..3600 和 exit（非法的取值返回退出码 2）。
 
 选择下载、媒体和工具
 

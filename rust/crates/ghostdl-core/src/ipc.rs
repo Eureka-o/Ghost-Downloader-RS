@@ -182,27 +182,6 @@ pub struct ClientFrame {
     pub command: IpcClientMsg,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentKeepAlive {
-    Auto,
-    Session,
-    Exit,
-    Seconds(u16),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStatus {
-    pub running: bool,
-    pub host_detected: bool,
-    pub policy: String,
-    pub idle_seconds: Option<u64>,
-    pub remaining_seconds: Option<u64>,
-    pub busy: bool,
-    pub other_holds: usize,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all_fields = "camelCase")]
 pub enum IpcClientMsg {
@@ -210,12 +189,8 @@ pub enum IpcClientMsg {
         client_id: String,
         role: ClientRole,
     },
-    AgentHello {
-        session: String,
-        keep_alive: Option<AgentKeepAlive>,
-        submitting: bool,
-    },
     GetState,
+    ReleaseIdle,
     /// Only changes inspections and transfers on this launcher connection.
     LauncherProxy { direct: bool },
     StorageStatus,
@@ -348,7 +323,6 @@ pub enum IpcServerMsg {
         daemon_id: String,
         app_version: String,
     },
-    AgentStatus(AgentStatus),
     State(AppState),
     Site(crate::site::SiteReply),
     Upgrade(crate::upgrade::UpgradeReply),

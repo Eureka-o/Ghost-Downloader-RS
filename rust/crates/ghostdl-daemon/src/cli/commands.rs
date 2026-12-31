@@ -1,5 +1,5 @@
 use super::client::{Client, protocol_error};
-use super::parse::{Request, Transfer, Verb, absolute_path, valid_task_id};
+use super::parse::{Endpoint, Request, Transfer, Verb, absolute_path, valid_task_id};
 use super::{CliError, Output, Result};
 use ghostdl_core::config::ConflictPolicy;
 use ghostdl_core::filename::sanitize_windows_filename;
@@ -165,6 +165,62 @@ async fn state(client: &mut Client) -> Result<AppState> {
     }
 }
 
+pub(super) fn status_output(endpoint: &Endpoint, state: Option<&AppState>, released: bool) -> Output {
+    let mode = if endpoint.instance.is_some() { "instance" } else { "desktop" };
+    let mut result = match state {
+        None => json!({
+            "running": false,
+            "busy": false,
+            "autoExitIdle": null,
+            "idleSeconds": null,
+            "remainingSeconds": 0,
+            "policy": "exit",
+            "mode": mode,
+        }),
+        Some(app) => {
+            let busy = app.idle_secs.is_none();
+            let auto_exit_idle = endpoint.instance.is_some() || app.config.auto_exit_idle;
+            let idle_seconds = app.config.idle_exit_secs;
+            let remaining = if busy || !auto_exit_idle {
+                Value::Null
+            } else if released {
+                json!(0)
+            } else {
+                json!(idle_seconds.saturating_sub(app.idle_secs.unwrap_or(0)))
+            };
+            let policy = if released {
+                "exit"
+            } else if auto_exit_idle {
+                "auto"
+            } else {
+                "off"
+            };
+            json!({
+                "running": true,
+                "busy": busy,
+                "autoExitIdle": auto_exit_idle,
+                "idleSeconds": idle_seconds,
+                "remainingSeconds": remaining,
+                "policy": policy,
+                "mode": mode,
+            })
+        }
+    };
+    if let Some(instance) = &endpoint.instance {
+        result["instance"] = json!(instance);
+    }
+    Output::result(result, 0)
+}
+
+pub(super) async fn agent_control(client: &mut Client, request: &Request) -> Result<Output> {
+    let released = request.verb == Verb::AgentRelease;
+    if released && !matches!(client.request(IpcClientMsg::ReleaseIdle).await?, IpcServerMsg::Ack) {
+        return Err(protocol_error());
+    }
+    let app = state(client).await?;
+    Ok(status_output(&request.endpoint, Some(&app), released))
+}
+
 pub(super) async fn execute(client: &mut Client, request: Request) -> Result<Output> {
     if let Some(direct) = request.transfer.direct {
         // Require acknowledgement before any URL or credential is sent.
@@ -173,7 +229,7 @@ pub(super) async fn execute(client: &mut Client, request: Request) -> Result<Out
         }
     }
     match request.verb {
-        Verb::AgentStatus | Verb::AgentRelease => unreachable!("handled during the Agent handshake"),
+        Verb::AgentStatus | Verb::AgentRelease => unreachable!("handled by agent_control"),
         Verb::Add => add(client, &request).await,
         Verb::Probe => {
             let source = Source::parse(&request.operands[0])?;

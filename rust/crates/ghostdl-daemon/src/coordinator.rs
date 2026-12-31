@@ -354,7 +354,7 @@ pub struct DaemonCoordinator {
     keep_awake: bool,
     auto_exit_override: Option<bool>,
     launchers: BTreeMap<u64, LauncherState>,
-    agent_lifetimes: Option<crate::agent::Lifetimes>,
+    immediate_idle_exit: bool,
     idle_exit_override: Option<Duration>,
     idle_exit_since: Option<Instant>,
     daemon_idle_since: Option<Instant>,
@@ -495,9 +495,7 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
         keep_awake: false,
         auto_exit_override: opts.auto_exit_override,
         launchers: BTreeMap::new(),
-        agent_lifetimes: opts.agent_mode.then(|| {
-            crate::agent::Lifetimes::starting(Instant::now() + Duration::from_secs(60))
-        }),
+        immediate_idle_exit: false,
         idle_exit_override: opts.idle_exit_override,
         idle_exit_since: None,
         daemon_idle_since: None,
@@ -540,8 +538,6 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
 
     let mut rpc=rpc_control::Service::load(&coord.data_dir, !opts.agent_mode);
     let mut tray_rx = opts.tray_rx;
-    let mut host_check = tokio::time::interval(Duration::from_secs(2));
-    host_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -614,13 +610,6 @@ pub async fn run_daemon(opts: CoordinatorOptions) -> Result<Option<u16>, String>
                 }
             } => {
                 coord.handle_tray_command(tcmd);
-            }
-            // Poll retained handles only while a known host is alive. No new
-            // process snapshots are needed between CLI calls.
-            _ = host_check.tick(), if coord.agent_lifetimes.as_ref().is_some_and(|a| a.watches_hosts()) => {
-                if let Some(agent) = &mut coord.agent_lifetimes {
-                    agent.check_hosts();
-                }
             }
             // A quiet tray process waits for one deadline and then only for
             // real events. Poll solely for pending snapshots and child exits.
@@ -999,6 +988,7 @@ impl DaemonCoordinator {
         self.storage
             .save_draft(&draft)
             .map_err(|err| format!("无法保存下载草稿: {err}"))?;
+        self.immediate_idle_exit = false;
         self.drafts.insert(draft.draft_id.clone(), draft);
         Ok(())
     }
@@ -1108,15 +1098,14 @@ impl DaemonCoordinator {
             self.daemon_idle_since = None;
         }
         let idle = self.auto_exit_override.unwrap_or(self.config.auto_exit_idle) && daemon_idle;
-        if let Some(agent) = &mut self.agent_lifetimes {
-            let now = Instant::now();
-            agent.sync(idle, now);
-            return if idle && self.launchers.is_empty() { agent.deadline(now) } else { None };
-        }
         if idle && self.launchers.is_empty() {
-            let delay = self.idle_exit_override
-                .unwrap_or_else(|| Duration::from_secs(self.config.idle_exit_secs));
-            let deadline = *self.idle_exit_since.get_or_insert_with(Instant::now) + delay;
+            let deadline = if self.immediate_idle_exit {
+                Instant::now()
+            } else {
+                let delay = self.idle_exit_override
+                    .unwrap_or_else(|| Duration::from_secs(self.config.idle_exit_secs));
+                *self.idle_exit_since.get_or_insert_with(Instant::now) + delay
+            };
             // Passive extension subscriptions can wake us later. Protect an
             // actual handoff until the browser has had time to confirm it.
             let handoff = self.tasks.values().filter_map(|task| task.handoff_at).max();
@@ -1517,6 +1506,7 @@ impl DaemonCoordinator {
             return;
         }
         entry.handoff_at = None;
+        self.immediate_idle_exit = false;
         if entry.pending_redownload {
             entry.record.status = TaskStatus::Waiting;
             entry.record.updated_at = now_unix_secs();
@@ -1740,6 +1730,7 @@ impl DaemonCoordinator {
                 entry.speed_bps = 0;
                 entry.active_workers = 0;
                 entry.segments.clear();
+                self.immediate_idle_exit = false;
 
                 if let Some(j) = old_join {
                     // Wait for the previous generation worker to exit and close files before deleting partials.
@@ -1814,19 +1805,8 @@ impl DaemonCoordinator {
                     self.launchers.remove(&conn_id);
                 }
             }
-            IpcCommand::AgentConnected { conn_id, owner, host, keep_alive, submitting, reply } => {
-                let now = Instant::now();
-                let idle = self.daemon_idle(false);
-                let Some(agent) = &mut self.agent_lifetimes else { return };
-                agent.connect(conn_id, &owner, host, keep_alive, submitting);
-                agent.sync(idle, now);
-                let _ = reply.send(agent.status(&owner, idle, now));
-            }
             IpcCommand::LauncherDisconnected { conn_id } => {
                 self.launchers.remove(&conn_id);
-                if let Some(agent) = &mut self.agent_lifetimes {
-                    agent.disconnect(conn_id);
-                }
             }
             IpcCommand::PanelConnected{conn_id,outbox}=>self.panel_connect(conn_id,outbox),
             IpcCommand::PanelDisconnected{conn_id}=>self.panels.remove(conn_id),
@@ -1836,6 +1816,7 @@ impl DaemonCoordinator {
                 outbox,
                 reply,
             } => {
+                self.immediate_idle_exit = false;
                 self.ui_clients.insert(conn_id, outbox);
                 let prev = std::mem::replace(&mut self.ui_launch_state, UiLaunchState::Absent);
                 let child = match prev {
@@ -1876,10 +1857,9 @@ impl DaemonCoordinator {
                         };
                         let _ = reply.send((self.cur_state_rev(), message));
                     }
-                    IpcClientMsg::AgentHello { .. } => {
-                        let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Error(
-                            TaskError::permanent("agent_only", "Use the Agent pipe handshake.", None),
-                        )));
+                    IpcClientMsg::ReleaseIdle => {
+                        self.immediate_idle_exit = true;
+                        let _ = reply.send((self.cur_state_rev(), IpcServerMsg::Ack));
                     }
                     IpcClientMsg::Hello { .. } => {
                         let _ = reply.send((
@@ -1938,7 +1918,7 @@ impl DaemonCoordinator {
                         let _=reply.send((self.cur_state_rev(),result));
                     }
                     IpcClientMsg::BatchAction{task_ids,action}=>{
-                        let result=self.batch_action(task_ids,action,conn_id);
+                        let result=self.batch_action(task_ids,action);
                         let _=reply.send((self.cur_state_rev(),result));
                     }
                     IpcClientMsg::SetCategory{task_ids,category_id}=>{
@@ -1957,11 +1937,6 @@ impl DaemonCoordinator {
                             launcher.probe.take()
                         });
                         let msg=self.create_transfer(spec,options,pending);
-                        if let Some(agent) = &mut self.agent_lifetimes
-                            && matches!(msg, IpcServerMsg::Created { drafted: false, .. })
-                        {
-                            agent.accept(conn_id, 1, Instant::now());
-                        }
                         let _=reply.send((self.cur_state_rev(),msg));
                     }
                     IpcClientMsg::ListFiles {url,ftp_login}=>self.inspect_transfer(conn_id,url,ftp_login,false,None,false,reply),
@@ -2385,6 +2360,7 @@ impl DaemonCoordinator {
             return IpcServerMsg::Error(TaskError::permanent("storage_error", e, None));
         }
         let probe = pending.and_then(|value| value.take(&self.config, &entry.record));
+        self.immediate_idle_exit = false;
         self.tasks.insert(task_id.clone(), entry);
         if spec.auto_start {
             self.schedule_queue(Some(task_id.clone()), probe);
@@ -2500,6 +2476,7 @@ impl DaemonCoordinator {
             .retain(|r| r.route != UiRoute::Draft(draft_id.to_string()));
         self.broadcast_drafts();
 
+        self.immediate_idle_exit = false;
         self.tasks.insert(task_id.clone(), entry);
         if auto_start {
             self.schedule_queue(Some(task_id.clone()), None);
@@ -2719,6 +2696,7 @@ impl DaemonCoordinator {
                 reply,
             } => {
                 self.daemon_idle_since = None;
+                self.immediate_idle_exit = false;
                 if let Some(existing) = self.pending_pair.as_ref() {
                     if existing.session_id != session_id {
                         let _ = reply.send(BrowserServerMsg::PairResult {
@@ -2814,6 +2792,7 @@ impl DaemonCoordinator {
                 reply,
             } => {
                 self.daemon_idle_since = None;
+                self.immediate_idle_exit = false;
                 if !self.config.browser.enabled || !self.ws_sessions.is_authenticated(session_id) {
                     let _ = reply.send(BrowserServerMsg::Error {
                         request_id: Some(request_id), code: "unauthorized".into(),

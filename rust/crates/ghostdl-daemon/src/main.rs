@@ -151,8 +151,8 @@ mod launcher_tests {
         let parse = |args: &[&str]| {
             parse_agent_daemon(&args.iter().copied().map(std::ffi::OsString::from).collect::<Vec<_>>())
         };
-        assert_eq!(parse(&["--agent-daemon"]), Ok(None));
-        assert_eq!(parse(&["--agent-daemon", "--instance", "RePaIr"]), Ok(Some("repair".into())));
+        assert!(parse(&["--agent-daemon"]).is_err());
+        assert_eq!(parse(&["--agent-daemon", "--instance", "RePaIr"]), Ok("repair".into()));
         assert!(parse(&["--agent-daemon", "--instance"]).is_err());
         assert!(parse(&["--agent-daemon", "--instance", "../repair"]).is_err());
         assert!(parse(&["--agent-daemon", "--instance", "repair", "--shutdown"]).is_err());
@@ -383,11 +383,10 @@ async fn acquire_desktop_instance<G>(
     }
 }
 
-fn parse_agent_daemon(args: &[std::ffi::OsString]) -> Result<Option<String>, ()> {
+fn parse_agent_daemon(args: &[std::ffi::OsString]) -> Result<String, ()> {
     match args {
-        [mode] if mode == "--agent-daemon" => Ok(None),
         [mode, flag, name] if mode == "--agent-daemon" && flag == "--instance" => {
-            name.to_str().and_then(agent::instance_name).map(Some).ok_or(())
+            name.to_str().and_then(agent::instance_name).ok_or(())
         }
         _ => Err(()),
     }
@@ -399,7 +398,7 @@ fn main() {
     let agent_mode = raw.first().is_some_and(|arg| arg == "--agent-daemon");
     let instance = if agent_mode {
         match parse_agent_daemon(&raw) {
-            Ok(instance) => instance,
+            Ok(instance) => Some(instance),
             Err(()) => std::process::exit(2),
         }
     } else {
@@ -450,7 +449,7 @@ fn main() {
     }
 
     let _instance_guard = if !isolated_mode {
-        match SingleInstanceGuard::acquire(agent_mode, instance.as_deref()) {
+        match SingleInstanceGuard::acquire(instance.as_deref()) {
             Ok(Some(g)) => Some(g),
             Ok(None) if agent_mode || (cli.silent && cli.urls.is_empty()) => return,
             Ok(None) => {
@@ -463,7 +462,7 @@ fn main() {
                     return;
                 };
                 let Some(guard) = rt.block_on(acquire_desktop_instance(
-                    || SingleInstanceGuard::acquire(false, None),
+                    || SingleInstanceGuard::acquire(None),
                     &pipe_name,
                     command,
                 )) else {

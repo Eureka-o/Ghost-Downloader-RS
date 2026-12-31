@@ -1,12 +1,11 @@
 use crate::win32::PipeSecurity;
 use ghostdl_core::IPC_PROTOCOL_VERSION;
 use ghostdl_core::ipc::{
-    AgentKeepAlive, AgentStatus, AppState, ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, encode_ipc_frame,
+    AppState, ClientFrame, ClientRole, IpcClientMsg, IpcServerMsg, ServerFrame, encode_ipc_frame,
     validate_ipc_frame_len,
 };
 use ghostdl_core::task::TaskError;
 use std::collections::{BTreeMap, VecDeque};
-use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,14 +20,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum IpcCommand {
     LauncherConnected { conn_id: u64, ready: oneshot::Sender<()> },
     LauncherDisconnected { conn_id: u64 },
-    AgentConnected {
-        conn_id: u64,
-        owner: crate::agent::Owner,
-        host: Option<crate::agent::Host>,
-        keep_alive: Option<AgentKeepAlive>,
-        submitting: bool,
-        reply: oneshot::Sender<AgentStatus>,
-    },
     PanelConnected {conn_id:u64,outbox:IpcOutbox},
     PanelDisconnected {conn_id:u64},
     PanelAction {conn_id:u64,request_id:u64,action:ghostdl_core::ipc::PanelAction},
@@ -296,13 +287,6 @@ async fn handle_pipe_client(
     cmd_tx: mpsc::UnboundedSender<IpcCommand>,
     cancel: CancellationToken,
 ) {
-    // Use the kernel's pipe peer PID. Never trust a process ID from the wire.
-    let mut peer = 0;
-    if agent_mode {
-        unsafe {
-            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut peer);
-        }
-    }
     let (mut reader, mut writer) = tokio::io::split(pipe);
 
     // 3-second initial handshake expecting ClientFrame with Hello.
@@ -332,14 +316,8 @@ async fn handle_pipe_client(
         return;
     }
 
-    let (role, agent_hello) = match first.command {
-        IpcClientMsg::Hello { role, .. } => (role, None),
-        IpcClientMsg::AgentHello { session, keep_alive, submitting }
-            if agent_mode && crate::agent::valid_session(&session)
-                && !matches!(keep_alive, Some(AgentKeepAlive::Seconds(0 | 3601..))) =>
-        {
-            (ClientRole::Launcher, Some((session, keep_alive, submitting)))
-        }
+    let role = match first.command {
+        IpcClientMsg::Hello { role, .. } => role,
         _ => {
             let err_frame = ServerFrame {
                 version: IPC_PROTOCOL_VERSION,
@@ -372,22 +350,9 @@ async fn handle_pipe_client(
             return;
         }
     }
-    let greeting = if let Some((session, keep_alive, submitting)) = agent_hello {
-        let (owner, host) = crate::agent::Owner::identify(peer, session, conn_id);
-        let (reply, response) = oneshot::channel();
-        let _ = cmd_tx.send(IpcCommand::AgentConnected {
-            conn_id, owner, host, keep_alive, submitting, reply,
-        });
-        let Ok(status) = response.await else {
-            let _ = cmd_tx.send(IpcCommand::LauncherDisconnected { conn_id });
-            return;
-        };
-        IpcServerMsg::AgentStatus(status)
-    } else {
-        IpcServerMsg::HelloAck {
-            daemon_id: daemon_id.clone(),
-            app_version: ghostdl_core::APP_VERSION.to_string(),
-        }
+    let greeting = IpcServerMsg::HelloAck {
+        daemon_id: daemon_id.clone(),
+        app_version: ghostdl_core::APP_VERSION.to_string(),
     };
     let outbox = IpcOutbox::default();
     let writer_cancel = cancel.child_token();
@@ -475,7 +440,7 @@ async fn handle_pipe_client(
 
         // An agent process has no desktop, browser bridge or configurable RPC listener.
         if agent_mode && !matches!(frame.command,
-            IpcClientMsg::GetState | IpcClientMsg::LauncherProxy { .. }
+            IpcClientMsg::GetState | IpcClientMsg::ReleaseIdle | IpcClientMsg::LauncherProxy { .. }
             | IpcClientMsg::ProbeUrl { .. } | IpcClientMsg::ProbeFtp { .. }
             | IpcClientMsg::ListArchive { .. } | IpcClientMsg::ListFiles { .. }
             | IpcClientMsg::ListTorrent { .. } | IpcClientMsg::CreateTransfer { .. }

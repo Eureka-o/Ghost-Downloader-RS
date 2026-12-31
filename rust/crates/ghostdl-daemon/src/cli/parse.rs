@@ -1,5 +1,4 @@
 use super::{CliError, Result};
-use ghostdl_core::ipc::AgentKeepAlive;
 use ghostdl_core::task::{FtpLogin, TaskStatus};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,23 +83,22 @@ pub(super) struct Endpoint {
     pub pipe: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub no_start: bool,
-    pub keep_alive: Option<AgentKeepAlive>,
     pub instance: Option<String>,
-    pub force_agent: bool,
+    pub exit_on_idle: bool,
 }
 
-pub(super) fn keep_alive(value: &str) -> Result<AgentKeepAlive> {
+fn parse_keep_alive(value: &str) -> Result<bool> {
     match value {
-        "auto" => Ok(AgentKeepAlive::Auto),
-        "session" => Ok(AgentKeepAlive::Session),
-        "exit" => Ok(AgentKeepAlive::Exit),
-        raw if raw.bytes().all(|b| b.is_ascii_digit()) => {
-            if let Ok(secs @ 1..=3600) = raw.parse::<u16>() {
-                return Ok(AgentKeepAlive::Seconds(secs));
-            }
-            Err(CliError::usage("Use 1 to 3600 seconds for Agent keepalive."))
+        "exit" => Ok(true),
+        "auto" | "session" => Ok(false),
+        raw if raw.bytes().all(|b| b.is_ascii_digit())
+            && raw.parse::<u16>().is_ok_and(|secs| (1..=3600).contains(&secs)) =>
+        {
+            Ok(false)
         }
-        _ => Err(CliError::usage("Agent keepalive expects auto, session, exit or 1 to 3600 seconds.")),
+        _ => Err(CliError::usage(
+            "Agent keepalive expects auto, session, exit or 1 to 3600 seconds.",
+        )),
     }
 }
 
@@ -263,7 +261,7 @@ fn parse_request(verb: Verb, args: &[String]) -> Result<Invocation> {
             "--data-dir" => request.endpoint.data_dir = Some(absolute_path(value()?)?),
             "--no-start" if joined.is_none() => request.endpoint.no_start = true,
             "--agent-keepalive" if !verb.is_agent_control() && verb != Verb::RpcStatus => {
-                request.endpoint.keep_alive = Some(keep_alive(value()?)?);
+                request.endpoint.exit_on_idle = parse_keep_alive(value()?)?;
             }
             "--folder" if verb == Verb::Add => {
                 request.transfer.folder = Some(absolute_path(value()?)?)
@@ -325,12 +323,12 @@ fn parse_request(verb: Verb, args: &[String]) -> Result<Invocation> {
     if seen.contains("--proxy") && seen.contains("--no-proxy") {
         return Err(CliError::usage("Choose either --no-proxy or --proxy."));
     }
-    validate(&request)?;
+    validate(&request, seen.contains("--agent-keepalive"))?;
     Ok(Invocation::Request(request))
 }
 
-fn validate(request: &Request) -> Result<()> {
-    if (request.verb.is_agent_control() || request.endpoint.keep_alive.is_some() || request.endpoint.instance.is_some())
+fn validate(request: &Request, has_keep_alive: bool) -> Result<()> {
+    if (request.verb.is_agent_control() || has_keep_alive || request.endpoint.instance.is_some())
         && (request.endpoint.pipe.is_some() || request.endpoint.data_dir.is_some())
     {
         return Err(CliError::usage("Agent controls and --instance cannot be combined with --pipe or --data-dir."));
@@ -458,10 +456,10 @@ fn selection(raw: &str) -> Result<Vec<usize>> {
 }
 
 fn help(verb: Option<Verb>) -> String {
-    let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n  --instance NAME  isolated Agent queue, repeat this option for every call\n\nHTTP routing for add and probe\n  --no-proxy (alias --proxy direct)  --proxy system\n  Overrides this request only. New profiles follow the system proxy.\n\nAgent downloads\n  --agent-keepalive auto|session|exit|SECONDS (1..3600)\n  auto keeps the service for 15s, 120s or 300s based on accepted downloads in 60s.\n  session follows a detected host. Use exit on the final wait to release your hold.\n  GHOSTDL_MODE=agent selects the Agent queue for scripts. Use it consistently.\n  GHOSTDL_AGENT_KEEPALIVE sets the default for add/start. GHOSTDL_AGENT_SESSION separates callers.\n  agent-status and agent-release never start a service or stop active work.\n\nJSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
+    let shared = "Endpoint options (after the command)\n  --pipe NAME  --data-dir DIRECTORY  --no-start\n  --instance NAME  isolated headless queue, repeat this option for every call\n\nHTTP routing for add and probe\n  --no-proxy (alias --proxy direct)  --proxy system\n  Overrides this request only. New profiles follow the system proxy.\n\nIdle recycling\n  CLI and MCP reuse the running desktop backend by default, or auto-start it silently.\n  Idle exit follows the backend's autoExitIdle and idleExitSecs settings.\n  --agent-keepalive exit (or agent-release) requests immediate idle exit once work finishes.\n  Other valid values (auto|session|1..3600) are accepted for compatibility.\n  agent-status and agent-release never start a service or stop active work.\n\nJSON output has a result or an error object. Exit 0 succeeds, 1 fails, 2 indicates invalid usage.";
     if let Some(verb) = verb {
         if verb.is_agent_control() {
-            return format!("Ghost-Downloader-RS.exe {}\n\nUse --instance NAME for a named queue.\nReads the Agent service without starting it. agent-release drops only your hold.\ndefaultMode is the queue add/wait will use. For scripts set GHOSTDL_MODE=agent on both.\npolicy and idleSeconds describe this caller. otherHolds counts other callers.\nremainingSeconds is the shared idle countdown, null during work or a live session.\nUse --agent-keepalive auto for unknown workloads, 1..3600 for a known gap,\nsession to follow a host or exit on the final wait.", verb.usage());
+            return format!("Ghost-Downloader-RS.exe {}\n\nUse --instance NAME for an isolated headless queue.\nReads the target backend without starting it.\nagent-release requests immediate idle exit once work finishes (respects desktop autoExitIdle).\nmode is desktop or instance. remainingSeconds is null while busy or when auto-exit is disabled.", verb.usage());
         }
         let details = match verb {
             Verb::Add | Verb::Probe => {
@@ -479,7 +477,7 @@ fn help(verb: Option<Verb>) -> String {
         return format!("Ghost-Downloader-RS.exe {}\n\n{shared}{details}", verb.usage());
     }
     format!(
-        "Ghost Downloader RS terminal commands\n\n  add            Create and start transfers\n  probe          Inspect a URL or file list\n  tasks          List tasks\n  task           Show a task\n  pause          Pause tasks\n  start          Resume paused or failed tasks\n  remove         Remove tasks\n  wait           Wait for terminal task states\n  rpc-status     Show aria2 RPC state\n  agent-status   Inspect Agent holds and shared idle countdown\n  agent-release  Release only this caller's hold after work\n  mcp            Serve MCP over stdio for an Agent client\n  help           Show help for a command\n  version        Print the version\n\n{shared}"
+        "Ghost Downloader RS terminal commands\n\n  add            Create and start transfers\n  probe          Inspect a URL or file list\n  tasks          List tasks\n  task           Show a task\n  pause          Pause tasks\n  start          Resume paused or failed tasks\n  remove         Remove tasks\n  wait           Wait for terminal task states\n  rpc-status     Show aria2 RPC state\n  agent-status   Inspect backend status and idle exit countdown\n  agent-release  Request immediate idle exit once work finishes\n  mcp            Serve MCP over stdio\n  help           Show help for a command\n  version        Print the version\n\n{shared}"
     )
 }
 
@@ -524,15 +522,17 @@ mod tests {
 
     #[test]
     fn agent_policy_options_are_bounded_and_unambiguous() {
-        assert_eq!(keep_alive("1").ok(), Some(AgentKeepAlive::Seconds(1)));
-        assert_eq!(keep_alive("3600").ok(), Some(AgentKeepAlive::Seconds(3600)));
-        for invalid in ["", "0", "3601", "65536", "-1", "+5", "never", "1h"] {
-            assert!(keep_alive(invalid).is_err());
+        assert_eq!(parse_keep_alive("exit").ok(), Some(true));
+        for compatible in ["auto", "session", "1", "3600"] {
+            assert_eq!(parse_keep_alive(compatible).ok(), Some(false), "{compatible}");
         }
-        for policy in ["auto", "session", "exit", "90"] {
+        for invalid in ["", "0", "3601", "65536", "-1", "+5", "never", "1h"] {
+            assert!(parse_keep_alive(invalid).is_err(), "{invalid}");
+        }
+        for (policy, expected) in [("auto", false), ("session", false), ("exit", true), ("90", false)] {
             let args = ["wait".into(), "id".into(), format!("--agent-keepalive={policy}")];
             let Some(Ok(Invocation::Request(request))) = parse(&args) else { panic!("expected wait") };
-            assert_eq!(request.endpoint.keep_alive, keep_alive(policy).ok());
+            assert_eq!(request.endpoint.exit_on_idle, expected);
         }
     }
 
@@ -548,10 +548,6 @@ mod tests {
         ] {
             let args = input.split_whitespace().map(String::from).collect::<Vec<_>>();
             assert!(matches!(parse(&args), Some(Err(_))), "{input}");
-        }
-        assert!(crate::agent::valid_session("01.codex_12-test"));
-        for invalid in ["a/b", "a b", "a:b", &"x".repeat(65)] {
-            assert!(!crate::agent::valid_session(invalid));
         }
     }
 }
